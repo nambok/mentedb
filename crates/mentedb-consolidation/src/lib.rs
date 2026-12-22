@@ -60,6 +60,7 @@ pub(crate) mod test_helpers {
             valid_until: None,
             context: None,
             provenance: None,
+            event_time: None,
         }
     }
 }

@@ -39,6 +39,20 @@ struct PostingList {
     entries: Vec<(MemoryId, u32)>,
 }
 
+/// How well one document matches a query by its words, see
+/// [`Bm25Index::evidence`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeywordEvidence {
+    /// Share of the query's total term weight (rare terms weigh more) the
+    /// document holds, in `[0, 1]`.
+    pub coverage: f32,
+    /// Distinct query terms the document holds.
+    pub matched_terms: usize,
+    /// How many documents would be expected to match this well by chance.
+    /// Grows with the number of documents, so it accounts for store size.
+    pub expected_by_chance: f32,
+}
+
 /// BM25 full-text search index.
 pub struct Bm25Index {
     inner: RwLock<Bm25Inner>,
@@ -60,6 +74,13 @@ struct Bm25Inner {
 }
 
 impl Bm25Inner {
+    /// Inverse document frequency of `term`; highest for a term no document holds.
+    fn idf(&self, term: &str) -> f32 {
+        let n = self.doc_count as f32;
+        let df = self.inverted.get(term).map_or(0, |p| p.entries.len()) as f32;
+        ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+    }
+
     /// Remove a document's entire contribution from the index. Cheap: visits only
     /// the terms this document actually contains, via the forward index. A no-op
     /// if the document is not indexed.
@@ -231,6 +252,52 @@ impl Bm25Index {
         results.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         results.truncate(k);
         results
+    }
+
+    /// The score of a document of average length holding every query term
+    /// once. Terms no document contains count too, so a query that matches
+    /// only on its least telling word scores well below this.
+    pub fn ideal_score(&self, query: &str) -> f32 {
+        let inner = self.inner.read();
+        Self::tokenize(query).iter().map(|t| inner.idf(t)).sum()
+    }
+
+    /// How strongly each of `ids` matches `query` by its words alone.
+    pub fn evidence(&self, query: &str, ids: &[MemoryId]) -> Vec<(MemoryId, KeywordEvidence)> {
+        let mut terms = Self::tokenize(query);
+        terms.sort_unstable();
+        terms.dedup();
+        let inner = self.inner.read();
+        let total: f32 = terms.iter().map(|t| inner.idf(t)).sum();
+        if total <= 0.0 {
+            return Vec::new();
+        }
+        let docs = inner.doc_count.max(1) as f64;
+        ids.iter()
+            .filter_map(|id| {
+                let held = inner.doc_terms.get(id)?;
+                let matched: Vec<&String> = terms.iter().filter(|t| held.contains(t)).collect();
+                if matched.is_empty() {
+                    return None;
+                }
+                let covered: f32 = matched.iter().map(|t| inner.idf(t)).sum();
+                // Documents expected to hold this many of the query's terms
+                // if terms were spread independently.
+                let mut expected = docs;
+                for (i, t) in matched.iter().enumerate() {
+                    let df = inner.inverted.get(*t).map_or(0, |p| p.entries.len()) as f64;
+                    expected *= (df / docs) * (terms.len() - i) as f64 / (i + 1) as f64;
+                }
+                Some((
+                    *id,
+                    KeywordEvidence {
+                        coverage: covered / total,
+                        matched_terms: matched.len(),
+                        expected_by_chance: expected as f32,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Returns the number of indexed documents.

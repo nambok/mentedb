@@ -80,6 +80,11 @@ impl ConsolidationEngine {
                 {
                     continue;
                 }
+                // A global fact and a project fact, or facts of two projects,
+                // are different statements.
+                if scope_tags(&memories[i]) != scope_tags(&memories[j]) {
+                    continue;
+                }
                 let sim = cosine_similarity(&memories[i].embedding, &memories[j].embedding);
                 if sim > similarity_threshold {
                     union(&mut parent, &mut rank, i, j);
@@ -207,6 +212,19 @@ impl Default for ConsolidationEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The scope tags of a memory in a stable order.
+fn scope_tags(m: &MemoryNode) -> Vec<&str> {
+    let mut tags: Vec<&str> = m
+        .tags
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.starts_with("scope:"))
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    tags
 }
 
 /// Cosine similarity between two vectors.

@@ -797,6 +797,27 @@ impl HnswIndex {
         results
     }
 
+    /// True cosine similarity between `query` and each live vector in `ids`,
+    /// whatever metric the index searches by. Ids without a live vector of the
+    /// query's dimension are left out.
+    pub fn similarities(
+        &self,
+        query: &[f32],
+        ids: &[MemoryId],
+    ) -> std::collections::HashMap<MemoryId, f32> {
+        let inner = self.inner.read();
+        ids.iter()
+            .filter_map(|id| {
+                let idx = inner.id_to_idx.get(id)?;
+                let vector = &inner.nodes[*idx].vector;
+                if inner.deleted.contains(idx) || query.is_empty() || vector.len() != query.len() {
+                    return None;
+                }
+                Some((*id, 1.0 - cosine_distance(query, vector)))
+            })
+            .collect()
+    }
+
     /// True when the id is indexed and not tombstoned.
     pub fn contains(&self, id: MemoryId) -> bool {
         let inner = self.inner.read();

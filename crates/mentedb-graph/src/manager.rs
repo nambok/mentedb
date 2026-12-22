@@ -35,11 +35,15 @@ struct EdgeLog {
 const EDGE_LOG_FILE: &str = "edges.jsonl";
 
 impl EdgeLog {
-    fn append(&mut self, record: &LogRecord) -> MenteResult<()> {
-        let mut line =
-            serde_json::to_vec(record).map_err(|e| MenteError::Serialization(e.to_string()))?;
-        line.push(b'\n');
-        self.file.write_all(&line)?;
+    /// Append records with one write and one flush for all of them.
+    fn append(&mut self, records: &[LogRecord]) -> MenteResult<()> {
+        let mut lines = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut lines, record)
+                .map_err(|e| MenteError::Serialization(e.to_string()))?;
+            lines.push(b'\n');
+        }
+        self.file.write_all(&lines)?;
         self.file.sync_data()?;
         Ok(())
     }
@@ -185,9 +189,13 @@ impl GraphManager {
         })
     }
 
-    fn log_record(&self, record: &LogRecord) {
+    fn log_record(&self, record: LogRecord) {
+        self.log_records(&[record]);
+    }
+
+    fn log_records(&self, records: &[LogRecord]) {
         if let Some(log) = self.log.lock().as_mut()
-            && let Err(e) = log.append(record)
+            && let Err(e) = log.append(records)
         {
             warn!("failed to append to graph edge log: {e}");
         }
@@ -195,36 +203,56 @@ impl GraphManager {
 
     /// Register a memory node in the graph.
     pub fn add_memory(&self, id: MemoryId) {
-        let is_new = {
+        self.add_memories(&[id]);
+    }
+
+    /// Register several memory nodes, logged together.
+    pub fn add_memories(&self, ids: &[MemoryId]) {
+        let mut new = Vec::new();
+        {
             let mut g = self.graph.write();
-            let existed = g.contains_node(id);
-            g.add_node(id);
-            !existed
-        };
-        if is_new {
-            self.log_record(&LogRecord::AddNode(id));
+            for &id in ids {
+                if !g.contains_node(id) {
+                    g.add_node(id);
+                    new.push(LogRecord::AddNode(id));
+                }
+            }
+        }
+        if !new.is_empty() {
+            self.log_records(&new);
         }
     }
 
     /// Remove a memory node and all its edges.
     pub fn remove_memory(&self, id: MemoryId) {
         self.graph.write().remove_node(id);
-        self.log_record(&LogRecord::RemoveNode(id));
+        self.log_record(LogRecord::RemoveNode(id));
     }
 
     /// Add a relationship (edge) between two memory nodes.
     pub fn add_relationship(&self, edge: &MemoryEdge) -> MenteResult<()> {
+        self.add_relationships(std::slice::from_ref(edge))
+    }
+
+    /// Add several edges, logged together. An edge naming a memory that is not
+    /// in the graph fails the call before any is added.
+    pub fn add_relationships(&self, edges: &[MemoryEdge]) -> MenteResult<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
         {
             let mut g = self.graph.write();
-            if !g.contains_node(edge.source) {
-                return Err(MenteError::MemoryNotFound(edge.source));
+            for id in edges.iter().flat_map(|e| [e.source, e.target]) {
+                if !g.contains_node(id) {
+                    return Err(MenteError::MemoryNotFound(id));
+                }
             }
-            if !g.contains_node(edge.target) {
-                return Err(MenteError::MemoryNotFound(edge.target));
+            for edge in edges {
+                g.add_edge(edge);
             }
-            g.add_edge(edge);
         }
-        self.log_record(&LogRecord::AddEdge(edge.clone()));
+        let records: Vec<LogRecord> = edges.iter().cloned().map(LogRecord::AddEdge).collect();
+        self.log_records(&records);
         Ok(())
     }
 

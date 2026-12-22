@@ -21,6 +21,11 @@ pub struct ArchivalConfig {
     pub max_salience: f32,
     /// Minimum access count to avoid deletion.
     pub min_access_count: u32,
+    /// Whether faded conversation turns and other episodic memories may be
+    /// archived or deleted. Off by default: they are the only full record of
+    /// what was said, and a summary made from them is not a replacement.
+    #[serde(default)]
+    pub remove_episodic: bool,
 }
 
 impl Default for ArchivalConfig {
@@ -29,6 +34,7 @@ impl Default for ArchivalConfig {
             min_age_us: 7 * 24 * 3600 * 1_000_000, // 7 days
             max_salience: 0.1,
             min_access_count: 2,
+            remove_episodic: false,
         }
     }
 }
@@ -66,9 +72,8 @@ impl ArchivalPipeline {
     /// salience, so lifecycle decisions reflect the memory's current strength
     /// rather than a stored base that decay never re-reads.
     ///
-    /// Decay never deletes curated knowledge. Only raw `Episodic` turns, which
-    /// exist to be distilled into semantic facts and then cleaned up, are ever
-    /// archived or deleted here. Semantic facts, procedures, corrections,
+    /// Everything is kept by default. With `ArchivalConfig::remove_episodic`
+    /// on, faded `Episodic` memories are archived and later deleted. Semantic facts, procedures, corrections,
     /// anti-patterns and reasoning are kept regardless of salience: low salience
     /// demotes them in recall, it does not destroy them. That is what stops an
     /// account that went idle for months from returning to an empty memory.
@@ -82,7 +87,7 @@ impl ArchivalPipeline {
         access_count: u32,
         now: Timestamp,
     ) -> ArchivalDecision {
-        if memory_type != MemoryType::Episodic {
+        if memory_type != MemoryType::Episodic || !self.config.remove_episodic {
             return ArchivalDecision::Keep;
         }
 
@@ -127,9 +132,30 @@ mod tests {
 
     const DAY_US: u64 = 24 * 3600 * 1_000_000;
 
+    fn removing() -> ArchivalPipeline {
+        ArchivalPipeline::new(ArchivalConfig {
+            remove_episodic: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn turns_are_kept_unless_removal_is_turned_on() {
+        let now = 400 * DAY_US;
+        let mut m = make_memory("what was said", vec![1.0]);
+        m.salience = 0.0;
+        m.created_at = 0;
+        m.access_count = 0;
+        assert_eq!(
+            ArchivalPipeline::default().evaluate(&m, now),
+            ArchivalDecision::Keep
+        );
+        assert_eq!(removing().evaluate(&m, now), ArchivalDecision::Delete);
+    }
+
     #[test]
     fn test_keep_recent_memory() {
-        let pipeline = ArchivalPipeline::default();
+        let pipeline = removing();
         let now = 100 * DAY_US;
         let mut m = make_memory("recent", vec![1.0]);
         m.salience = 0.8;
@@ -139,7 +165,7 @@ mod tests {
 
     #[test]
     fn test_archive_old_low_salience() {
-        let pipeline = ArchivalPipeline::default();
+        let pipeline = removing();
         let now = 100 * DAY_US;
         let mut m = make_memory("old", vec![1.0]);
         m.salience = 0.05;
@@ -150,7 +176,7 @@ mod tests {
 
     #[test]
     fn test_delete_very_old_unused() {
-        let pipeline = ArchivalPipeline::default();
+        let pipeline = removing();
         let now = 100 * DAY_US;
         let mut m = make_memory("ancient", vec![1.0]);
         m.salience = 0.01;
@@ -161,7 +187,7 @@ mod tests {
 
     #[test]
     fn test_evaluate_batch() {
-        let pipeline = ArchivalPipeline::default();
+        let pipeline = removing();
         let now = 100 * DAY_US;
         let mut m1 = make_memory("keep", vec![1.0]);
         m1.salience = 0.9;
@@ -187,7 +213,7 @@ mod tests {
     fn effective_salience_governs_archival_not_stored_base() {
         use crate::decay::DecayEngine;
         let decay = DecayEngine::default();
-        let pipe = ArchivalPipeline::default();
+        let pipe = removing();
 
         // 8 days old, base 1.0, never reinforced. Derived ~0.45 > 0.1 archive
         // threshold, so keep, even though it is older than the 7-day min age.
@@ -224,7 +250,7 @@ mod tests {
     #[test]
     fn curated_memories_are_never_archived_by_decay() {
         use crate::decay::DecayEngine;
-        let pipe = ArchivalPipeline::default();
+        let pipe = removing();
         let now = 90 * DAY_US;
         let created = now - 60 * DAY_US; // idle 2 months
         let eff = DecayEngine::default().compute_decay(1.0, created, created, 0, now);

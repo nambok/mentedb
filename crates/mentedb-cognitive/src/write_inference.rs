@@ -262,7 +262,8 @@ fn is_value_update(new: &str, old: &str, frame_share: f32, max_value: usize) -> 
 /// Decide which of two value-frame-matching memories supersedes the other, and
 /// which is left stale. Order-independent: a `Correction` supersedes a plain
 /// fact whichever was stored first (the extractor types a correction explicitly,
-/// so it is the authoritative value); otherwise the later-created memory wins.
+/// so it is the authoritative value); otherwise the one that took effect later
+/// wins (`MemoryNode::effective_time`), then the later-created one.
 /// Returns `(winner_id, loser_id, loser_confidence)`, or `None` when there is no
 /// correction signal and the timestamps are equal, in which case the two are
 /// kept as coexisting facts rather than guessing a direction.
@@ -278,13 +279,12 @@ fn value_update_resolution(
     if old_correction && !new_correction {
         return Some((existing.id, new.id, new.confidence));
     }
-    if new.created_at > existing.created_at {
-        return Some((new.id, existing.id, existing.confidence));
+    let version = |m: &MemoryNode| (m.effective_time(), m.created_at);
+    match version(new).cmp(&version(existing)) {
+        std::cmp::Ordering::Greater => Some((new.id, existing.id, existing.confidence)),
+        std::cmp::Ordering::Less => Some((existing.id, new.id, new.confidence)),
+        std::cmp::Ordering::Equal => None,
     }
-    if existing.created_at > new.created_at {
-        return Some((existing.id, new.id, new.confidence));
-    }
-    None
 }
 
 pub struct WriteInferenceEngine {
@@ -315,6 +315,25 @@ impl WriteInferenceEngine {
             self.config.value_update_prefix_share,
             self.config.value_update_max_tail,
         )
+    }
+
+    /// Which of two memories is the newer version of one fact, or None when
+    /// they are not versions of the same fact or neither is newer. Uses the
+    /// value update test and the version order of write inference, so recall
+    /// and writes agree on the winner.
+    pub fn newer_version(&self, a: &MemoryNode, b: &MemoryNode) -> Option<MemoryId> {
+        if !self.config.value_update_enabled
+            || a.agent_id != b.agent_id
+            || a.user_id != b.user_id
+            || !self.looks_like_value_update(&a.content, &b.content)
+            || (!a.embedding.is_empty()
+                && !b.embedding.is_empty()
+                && cosine_similarity(&a.embedding, &b.embedding)
+                    < self.config.value_update_min_similarity)
+        {
+            return None;
+        }
+        value_update_resolution(a, b).map(|(winner, _, _)| winner)
     }
 
     pub fn infer_on_write(
@@ -349,7 +368,13 @@ impl WriteInferenceEngine {
             // which read the actual text. Flagging contradictions from bare
             // similarity here produced ~0% precision (every reworded re-save
             // looked like a contradiction), so it was removed.
-            if existing.content == new_memory.content
+            //
+            // A conversation turn records what was said, and "I ran on Monday"
+            // does not undo "I ran on Tuesday". Turns only get links here;
+            // which of two is newer is settled when they are recalled.
+            let keeps_turns = new_memory.is_raw_turn() || existing.is_raw_turn();
+            if !keeps_turns
+                && existing.content == new_memory.content
                 && sim > self.config.obsolete_threshold
                 && new_memory.created_at > existing.created_at
             {
@@ -357,7 +382,8 @@ impl WriteInferenceEngine {
                     duplicate: existing.id,
                     keeper: new_memory.id,
                 });
-            } else if self.config.value_update_enabled
+            } else if !keeps_turns
+                && self.config.value_update_enabled
                 && existing.agent_id == new_memory.agent_id
                 && existing.user_id == new_memory.user_id
                 && is_value_update(
@@ -399,6 +425,11 @@ impl WriteInferenceEngine {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_micros() as u64;
+                    let replaced_at = if winner == new_memory.id {
+                        existing.replaced_at(new_memory, now)
+                    } else {
+                        new_memory.replaced_at(existing, now)
+                    };
                     self.resolve_contradiction(
                         &mut actions,
                         existing.id,
@@ -406,7 +437,7 @@ impl WriteInferenceEngine {
                         loser,
                         winner,
                         loser_confidence,
-                        now,
+                        replaced_at,
                         "value update: same sentence frame with a different value",
                     );
                 }
@@ -428,7 +459,11 @@ impl WriteInferenceEngine {
         if new_memory.memory_type == MemoryType::Correction
             && let Some(original) = existing_memories
                 .iter()
-                .filter(|m| m.id != new_memory.id && !value_update_handled.contains(&m.id))
+                .filter(|m| {
+                    m.id != new_memory.id
+                        && !m.is_raw_turn()
+                        && !value_update_handled.contains(&m.id)
+                })
                 .max_by(|a, b| {
                     cosine_similarity(&new_memory.embedding, &a.embedding)
                         .partial_cmp(&cosine_similarity(&new_memory.embedding, &b.embedding))
@@ -480,7 +515,11 @@ impl WriteInferenceEngine {
 
             // Only consult LLM for memories with moderate+ similarity (> 0.5)
             // to avoid burning tokens on completely unrelated pairs
-            if sim > 0.5 && existing.agent_id == new_memory.agent_id {
+            if sim > 0.5
+                && existing.agent_id == new_memory.agent_id
+                && !new_memory.is_raw_turn()
+                && !existing.is_raw_turn()
+            {
                 let old_summary = memory_to_summary(existing);
 
                 // LLM invalidation check
@@ -496,7 +535,7 @@ impl WriteInferenceEngine {
                                 existing.id,
                                 new_memory.id,
                                 existing.confidence,
-                                new_memory.created_at,
+                                existing.replaced_at(new_memory, new_memory.created_at),
                                 &reason,
                             );
                             // Skip contradiction check since we already know the relationship
@@ -534,17 +573,18 @@ impl WriteInferenceEngine {
                         }
                         ContradictionVerdict::Supersedes { winner, reason } => {
                             let winner_is_new = winner == new_memory.id.to_string();
-                            let (obsolete, superseder) = if winner_is_new {
-                                (existing.id, new_memory.id)
+                            let (loser, newer) = if winner_is_new {
+                                (existing, new_memory)
                             } else {
-                                (new_memory.id, existing.id)
+                                (new_memory, existing)
                             };
                             match self.config.contradiction_policy {
                                 ContradictionPolicy::Supersede => {
                                     actions.push(InferredAction::InvalidateMemory {
-                                        memory: obsolete,
-                                        superseded_by: superseder,
-                                        valid_until: new_memory.created_at,
+                                        memory: loser.id,
+                                        superseded_by: newer.id,
+                                        valid_until: loser
+                                            .replaced_at(newer, new_memory.created_at),
                                     });
                                 }
                                 ContradictionPolicy::Flag => {
@@ -576,7 +616,7 @@ impl WriteInferenceEngine {
         if new_memory.memory_type == MemoryType::Correction
             && let Some(original) = existing_memories
                 .iter()
-                .filter(|m| m.id != new_memory.id)
+                .filter(|m| m.id != new_memory.id && !m.is_raw_turn())
                 .max_by(|a, b| {
                     cosine_similarity(&new_memory.embedding, &a.embedding)
                         .partial_cmp(&cosine_similarity(&new_memory.embedding, &b.embedding))
@@ -588,7 +628,7 @@ impl WriteInferenceEngine {
                 actions.push(InferredAction::InvalidateMemory {
                     memory: original.id,
                     superseded_by: new_memory.id,
-                    valid_until: new_memory.created_at,
+                    valid_until: original.replaced_at(new_memory, new_memory.created_at),
                 });
                 self.push_confidence_change(
                     &mut actions,
@@ -690,7 +730,7 @@ fn memory_to_summary(m: &MemoryNode) -> MemorySummary {
         content: m.content.clone(),
         memory_type: m.memory_type,
         confidence: m.confidence,
-        created_at: m.created_at,
+        created_at: m.effective_time(),
     }
 }
 

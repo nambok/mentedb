@@ -25,8 +25,11 @@ mod atomic;
 pub(crate) use atomic::write_atomic;
 
 pub use bitmap::BitmapIndex;
-pub use bm25::Bm25Index;
+pub use bm25::{Bm25Index, KeywordEvidence};
 pub use hnsw::{DistanceMetric, HnswIndex};
-pub use manager::{FusionConfig, IndexManager, IndexManagerConfig};
+pub use manager::{
+    FusionConfig, IndexManager, IndexManagerConfig, RankScale, RankedHit, RankedSearch,
+    SimilaritySpread,
+};
 pub use salience::SalienceIndex;
 pub use temporal::TemporalIndex;

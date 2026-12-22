@@ -57,33 +57,109 @@ pub fn source_index_key(source: &str) -> String {
     format!("\0source:{source}")
 }
 
-/// How the hybrid-search legs (vector, keyword) are fused into one ranking.
+/// How the hybrid-search legs (vector, keyword) are fused into one relevance
+/// score in `[0, 1]`.
 #[derive(Debug, Clone)]
 pub struct FusionConfig {
-    /// When true, fuse the legs by normalized score magnitude (min-max per leg)
-    /// instead of rank-only Reciprocal Rank Fusion. RRF keeps only the rank, so
-    /// a 0.95 and a 0.55 cosine hit collapse to adjacent ranks and the small
-    /// salience term can reorder them. The magnitude-aware path keeps that spread
-    /// so a clearly stronger match cannot fall below a weaker one. Off by default,
-    /// enable to A/B against RRF before making it the default.
+    /// When true (the default), fuse the legs by score magnitude: a clearly
+    /// closer vector or a clearly better keyword match keeps its lead. When
+    /// false, use rank only Reciprocal Rank Fusion, which reduces a 0.95 and a
+    /// 0.55 cosine to neighbouring ranks.
     pub magnitude_aware: bool,
-    /// Weight on the normalized vector-similarity leg (magnitude-aware path).
+    /// Weight on the vector similarity leg (magnitude aware path).
     pub w_vector: f32,
-    /// Weight on the normalized BM25 keyword leg (magnitude-aware path).
+    /// Weight on the BM25 keyword leg (magnitude aware path).
     pub w_bm25: f32,
-    /// Weight on salience (magnitude-aware path): a nudge for ties, not a driver.
+    /// Weight on the salience recorded at index time. Zero by default: the
+    /// engine applies salience once, at recall, as a bounded tie breaker
+    /// computed from the memory's current state.
     pub w_salience: f32,
 }
 
 impl Default for FusionConfig {
     fn default() -> Self {
         Self {
-            magnitude_aware: false,
+            magnitude_aware: true,
             w_vector: 1.0,
             w_bm25: 1.0,
-            w_salience: 0.1,
+            w_salience: 0.0,
         }
     }
+}
+
+/// What counts as a full step from the best vector match to the worst, in
+/// cosine, on the magnitude aware path. The step is the spread of the matches
+/// found, held between these limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimilaritySpread {
+    /// Keeps a pool of nearly equal matches from being stretched until noise
+    /// looks like a decisive gap.
+    pub min: f32,
+    /// Keeps one far away candidate from squeezing the differences between
+    /// the good ones.
+    pub max: f32,
+}
+
+impl Default for SimilaritySpread {
+    fn default() -> Self {
+        Self { min: 0.2, max: 0.5 }
+    }
+}
+
+/// Fraction of the ideal keyword score (every query term present once in a
+/// document of average length) below which the best keyword match is not
+/// treated as a full match.
+const KEYWORD_FULL_MATCH_SHARE: f32 = 0.5;
+
+/// Largest filtered candidate set scanned directly instead of filtered out of
+/// a global search.
+const PREFILTER_MAX_CANDIDATES: usize = 500_000;
+
+/// Rank constant of Reciprocal Rank Fusion.
+const RRF_K: f32 = 60.0;
+
+/// One ranked candidate, with the parts of its relevance kept separate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankedHit {
+    /// The memory.
+    pub id: MemoryId,
+    /// Fused relevance in `[0, 1]`, comparable only within one search.
+    pub relevance: f32,
+    /// True cosine similarity to the query vector, whichever leg found the
+    /// memory. `None` when the memory has no vector of the query's dimension.
+    pub similarity: Option<f32>,
+}
+
+/// The scale one search normalized its candidates by, so a memory outside the
+/// candidate pool can be scored on the same scale.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RankScale {
+    best_similarity: Option<f32>,
+    similarity_spread: f32,
+    keyword_full: f32,
+}
+
+impl RankScale {
+    /// The share of the best similarity that a full step of relevance stands
+    /// for. `1 - share * (1 - relevance)` turns a relevance, which has no true
+    /// zero, into a fraction of the best match, so it can be multiplied.
+    pub fn spread_share(&self) -> f32 {
+        match self.best_similarity {
+            Some(best) if best > self.similarity_spread => self.similarity_spread / best,
+            _ => 1.0,
+        }
+    }
+}
+
+/// The result of [`IndexManager::ranked_search`].
+#[derive(Debug, Clone, Default)]
+pub struct RankedSearch {
+    /// Candidates, most relevant first.
+    pub hits: Vec<RankedHit>,
+    /// The normalization scale of this search.
+    pub scale: RankScale,
+    /// Whether more candidates may exist than were returned.
+    pub saturated: bool,
 }
 
 /// Configuration for the composite index manager.
@@ -109,6 +185,8 @@ pub struct IndexManager {
     pub salience: SalienceIndex,
     /// Hybrid-search fusion strategy.
     fusion: FusionConfig,
+    /// Limits of the vector leg's scale.
+    spread: SimilaritySpread,
 }
 
 impl IndexManager {
@@ -121,12 +199,17 @@ impl IndexManager {
             temporal: TemporalIndex::new(),
             salience: SalienceIndex::new(),
             fusion: config.fusion,
+            spread: SimilaritySpread::default(),
         }
     }
 
-    /// Set the hybrid-search fusion strategy. Lets an embedder flip the
-    /// magnitude-aware path on after `load`/`default` (both of which start it
-    /// off) so it can be toggled from the host's config without a rebuild.
+    /// Set the limits of the vector leg's scale (see [`SimilaritySpread`]).
+    pub fn set_similarity_spread(&mut self, spread: SimilaritySpread) {
+        self.spread = spread;
+    }
+
+    /// Set the hybrid-search fusion strategy after `load` or `default`, so a
+    /// host can choose it from its own config without a rebuild.
     pub fn set_fusion(&mut self, fusion: FusionConfig) {
         self.fusion = fusion;
     }
@@ -167,6 +250,7 @@ impl IndexManager {
             temporal,
             salience,
             fusion: FusionConfig::default(),
+            spread: SimilaritySpread::default(),
         })
     }
 
@@ -314,10 +398,9 @@ impl IndexManager {
     /// Strategy:
     /// 1. Vector search (HNSW) for top candidates
     /// 2. BM25 keyword search for top candidates
-    /// 3. Merge via Reciprocal Rank Fusion (RRF)
-    /// 4. Filter by tags and time range
-    /// 5. Boost by salience and recency
-    /// 6. Return top k results
+    /// 3. Filter by tags and time range
+    /// 4. Fuse into one relevance score (see [`FusionConfig`])
+    /// 5. Return top k results
     pub fn hybrid_search(
         &self,
         query_embedding: &[f32],
@@ -331,7 +414,7 @@ impl IndexManager {
     /// Hybrid search with an optional text query for BM25 matching.
     ///
     /// When `query_text` is provided, BM25 results are merged with vector
-    /// results via RRF. When None, behaves like vector-only search.
+    /// results (see [`FusionConfig`]). When None, behaves like vector-only search.
     pub fn hybrid_search_with_query(
         &self,
         query_embedding: &[f32],
@@ -380,12 +463,40 @@ impl IndexManager {
         restrict: Option<&HashSet<MemoryId>>,
         k: usize,
     ) -> Vec<(MemoryId, f32)> {
+        self.ranked_search(
+            query_embedding,
+            query_text,
+            tags,
+            tags_or,
+            time_range,
+            restrict,
+            k,
+        )
+        .hits
+        .into_iter()
+        .map(|h| (h.id, h.relevance))
+        .collect()
+    }
+
+    /// [`Self::hybrid_search_restricted`], keeping each candidate's true
+    /// cosine similarity next to its fused relevance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ranked_search(
+        &self,
+        query_embedding: &[f32],
+        query_text: Option<&str>,
+        tags: Option<&[&str]>,
+        tags_or: bool,
+        time_range: Option<(Timestamp, Timestamp)>,
+        restrict: Option<&HashSet<MemoryId>>,
+        k: usize,
+    ) -> RankedSearch {
         if k == 0 {
-            return Vec::new();
+            return RankedSearch::default();
         }
 
-        // Build tag filter set (if tags are specified)
-        let tag_filter: Option<HashSet<MemoryId>> = tags.map(|t| {
+        // Combine the tag, time and caller restrictions into one candidate set.
+        let mut candidate_set: Option<HashSet<MemoryId>> = tags.map(|t| {
             if t.is_empty() {
                 HashSet::new()
             } else if tags_or {
@@ -394,191 +505,200 @@ impl IndexManager {
                 self.bitmap.query_tags_and(t).into_iter().collect()
             }
         });
-
-        // Build time-range filter set
-        let time_filter: Option<HashSet<MemoryId>> =
-            time_range.map(|(start, end)| self.temporal.range(start, end).into_iter().collect());
-
-        // Combine filters into a single candidate set
-        let candidate_set: Option<HashSet<MemoryId>> = match (&tag_filter, &time_filter) {
-            (Some(tf), Some(trf)) => Some(tf.intersection(trf).copied().collect()),
-            (Some(tf), None) => Some(tf.clone()),
-            (None, Some(trf)) => Some(trf.clone()),
-            (None, None) => None,
-        };
-        let candidate_set: Option<HashSet<MemoryId>> = match (candidate_set, restrict) {
-            (Some(cs), Some(r)) => Some(cs.intersection(r).copied().collect()),
-            (None, Some(r)) => Some(r.clone()),
-            (cs, None) => cs,
-        };
-
-        // Pre-filtered path: when we have a candidate set and it's reasonably sized,
-        // do brute-force search directly over the candidates instead of global search + post-filter.
-        // This is critical for OR-tag queries with many tags where global top-k misses most matches.
-        let use_prefilter = candidate_set.as_ref().is_some_and(|cs| {
-            let cs_len = cs.len();
-            // Use pre-filter when candidate set is non-trivial but manageable for brute-force
-            // (up to 500K is fine — brute-force cosine on 384-dim vectors is fast)
-            cs_len > 0 && cs_len <= 500_000
-        });
-
-        let fetch_k = k * 4;
-        let rrf_k: f32 = 60.0;
-
-        let (vector_candidates, bm25_candidates) = if use_prefilter {
-            let cs = candidate_set.as_ref().unwrap();
-            let vc = self.hnsw.search_filtered(query_embedding, cs, fetch_k);
-            let bc = match query_text {
-                Some(qt) if !self.bm25.is_empty() => self.bm25.search_filtered(qt, fetch_k, cs),
-                _ => Vec::new(),
-            };
-            (vc, bc)
-        } else {
-            let vc = self.hnsw.search(query_embedding, fetch_k);
-            let bc = match query_text {
-                Some(qt) if !self.bm25.is_empty() => self.bm25.search(qt, fetch_k),
-                _ => Vec::new(),
-            };
-            (vc, bc)
-        };
-
-        if vector_candidates.is_empty() && bm25_candidates.is_empty() {
-            return Vec::new();
+        if let Some((start, end)) = time_range {
+            let in_range = self.temporal.range(start, end);
+            candidate_set = Some(match candidate_set {
+                Some(cs) => in_range.into_iter().filter(|id| cs.contains(id)).collect(),
+                None => in_range.into_iter().collect(),
+            });
+        }
+        if let Some(r) = restrict {
+            candidate_set = Some(match candidate_set {
+                Some(cs) => cs.intersection(r).copied().collect(),
+                None => r.clone(),
+            });
+        }
+        if candidate_set.as_ref().is_some_and(HashSet::is_empty) {
+            return RankedSearch::default();
         }
 
-        // A candidate survives filtering unless it falls outside the tag/time
-        // sets. When the pre-filter path ran, candidates are already constrained
-        // to those sets, so this is a no-op there (matches the prior behavior).
-        let keep = |id: &MemoryId| -> bool {
-            if use_prefilter {
-                return true;
-            }
-            if let Some(ref tf) = tag_filter
-                && !tf.contains(id)
-            {
-                return false;
-            }
-            if let Some(ref trf) = time_filter
-                && !trf.contains(id)
-            {
-                return false;
-            }
-            if let Some(r) = restrict
-                && !r.contains(id)
-            {
-                return false;
-            }
-            true
+        // A filtered search of manageable size scans its candidates directly,
+        // so a narrow filter is never lost behind a global top k. A larger one
+        // searches globally and drops what the filter excludes.
+        let scan = candidate_set
+            .as_ref()
+            .filter(|cs| cs.len() <= PREFILTER_MAX_CANDIDATES);
+        let fetch_k = k.saturating_mul(4);
+        let text = query_text.filter(|_| !self.bm25.is_empty());
+        let (mut vector_leg, mut keyword_leg) = match scan {
+            Some(cs) => (
+                self.hnsw.search_filtered(query_embedding, cs, fetch_k),
+                text.map(|qt| self.bm25.search_filtered(qt, fetch_k, cs))
+                    .unwrap_or_default(),
+            ),
+            None => (
+                self.hnsw.search(query_embedding, fetch_k),
+                text.map(|qt| self.bm25.search(qt, fetch_k))
+                    .unwrap_or_default(),
+            ),
         };
+        let mut saturated = vector_leg.len() >= fetch_k || keyword_leg.len() >= fetch_k;
+        if scan.is_none()
+            && let Some(cs) = &candidate_set
+        {
+            vector_leg.retain(|(id, _)| cs.contains(id));
+            keyword_leg.retain(|(id, _)| cs.contains(id));
+        }
+        if vector_leg.is_empty() && keyword_leg.is_empty() {
+            return RankedSearch {
+                saturated,
+                ..Default::default()
+            };
+        }
 
-        let mut scored: Vec<(MemoryId, f32)> = if self.fusion.magnitude_aware {
-            // Magnitude-aware fusion: normalize each leg to [0, 1] within its own
-            // candidate set (nearest vector = 1, top BM25 = 1) and combine by a
-            // weighted sum. Unlike RRF this preserves the score spread, so a
-            // clearly stronger vector match stays ahead of a weaker one instead
-            // of collapsing to an adjacent rank that salience can then flip.
-            let vec_norm = normalize_closeness(&vector_candidates);
-            let bm25_norm = normalize_scores(&bm25_candidates);
+        let mut seen: HashSet<MemoryId> = HashSet::with_capacity(vector_leg.len());
+        let ids: Vec<MemoryId> = vector_leg
+            .iter()
+            .chain(keyword_leg.iter())
+            .map(|(id, _)| *id)
+            .filter(|id| seen.insert(*id))
+            .collect();
+        let similarity = self.hnsw.similarities(query_embedding, &ids);
+        let keyword: HashMap<MemoryId, f32> = keyword_leg.iter().copied().collect();
+        let scale = self.scale_of(&vector_leg, &similarity, &keyword_leg, text);
 
-            let mut ids: HashSet<MemoryId> =
-                HashSet::with_capacity(vec_norm.len() + bm25_norm.len());
-            ids.extend(vec_norm.keys().copied());
-            ids.extend(bm25_norm.keys().copied());
-
-            ids.into_iter()
-                .filter(|id| keep(id))
-                .map(|id| {
-                    let v = vec_norm.get(&id).copied().unwrap_or(0.0);
-                    let b = bm25_norm.get(&id).copied().unwrap_or(0.0);
-                    let salience = self.salience.get_salience(id).unwrap_or(0.5);
-                    let combined = self.fusion.w_vector * v
-                        + self.fusion.w_bm25 * b
-                        + self.fusion.w_salience * salience;
-                    (id, combined)
-                })
+        let mut hits: Vec<RankedHit> = if self.fusion.magnitude_aware {
+            ids.iter()
+                .map(|id| self.rank_one(*id, &scale, &similarity, &keyword))
                 .collect()
         } else {
-            // Reciprocal Rank Fusion (rank-only): robust to differing leg scales
-            // but discards score magnitude. The default until the magnitude-aware
-            // path is validated by an A/B eval.
-            let mut rrf_scores: HashMap<MemoryId, f32> = HashMap::new();
-
-            for (rank, (id, _)) in vector_candidates.iter().enumerate() {
-                *rrf_scores.entry(*id).or_insert(0.0) += 1.0 / (rrf_k + rank as f32);
+            let legs = [&vector_leg, &keyword_leg];
+            let active = legs.iter().filter(|l| !l.is_empty()).count() as f32;
+            let mut rrf: HashMap<MemoryId, f32> = HashMap::with_capacity(ids.len());
+            for leg in legs {
+                for (rank, (id, _)) in leg.iter().enumerate() {
+                    *rrf.entry(*id).or_insert(0.0) += RRF_K / (RRF_K + rank as f32);
+                }
             }
-            for (rank, (id, _)) in bm25_candidates.iter().enumerate() {
-                *rrf_scores.entry(*id).or_insert(0.0) += 1.0 / (rrf_k + rank as f32);
-            }
-
-            rrf_scores
-                .into_iter()
-                .filter(|(id, _)| keep(id))
-                .map(|(id, rrf_score)| {
-                    let salience = self.salience.get_salience(id).unwrap_or(0.5);
-                    let recency = 0.5f32;
-
-                    let combined = rrf_score * 0.7 + salience * 0.05 + recency * 0.02;
-                    (id, combined)
+            ids.iter()
+                .map(|id| RankedHit {
+                    id: *id,
+                    relevance: self.with_salience(*id, rrf.get(id).map_or(0.0, |r| r / active)),
+                    similarity: similarity.get(id).copied(),
                 })
                 .collect()
         };
+        // Equal scores fall back to the id, so one query always gives one order.
+        hits.sort_unstable_by(|a, b| {
+            b.relevance
+                .total_cmp(&a.relevance)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        saturated |= hits.len() > k;
+        hits.truncate(k);
+        RankedSearch {
+            hits,
+            scale,
+            saturated,
+        }
+    }
 
-        scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(k);
-        scored
-    }
-}
-
-/// Normalize vector-search distances to a [0, 1] closeness within the candidate
-/// set: the nearest candidate maps to 1.0, the farthest to 0.0. Metric-agnostic,
-/// it only needs smaller to mean nearer. A degenerate set (empty, single, or all
-/// equal) invents no spread: every entry maps to 1.0.
-fn normalize_closeness(candidates: &[(MemoryId, f32)]) -> HashMap<MemoryId, f32> {
-    let mut out = HashMap::with_capacity(candidates.len());
-    if candidates.is_empty() {
-        return out;
-    }
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for (_, d) in candidates {
-        lo = lo.min(*d);
-        hi = hi.max(*d);
-    }
-    let range = hi - lo;
-    for (id, d) in candidates {
-        let closeness = if range <= f32::EPSILON {
-            1.0
-        } else {
-            (hi - *d) / range
+    /// Score `ids` for the same query on the scale of an earlier search, for
+    /// candidates that search did not return itself.
+    pub fn rank_ids(
+        &self,
+        query_embedding: &[f32],
+        query_text: Option<&str>,
+        ids: &[MemoryId],
+        scale: &RankScale,
+    ) -> Vec<RankedHit> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let similarity = self.hnsw.similarities(query_embedding, ids);
+        let keyword: HashMap<MemoryId, f32> = match query_text {
+            Some(qt) if scale.keyword_full > 0.0 => {
+                let set: HashSet<MemoryId> = ids.iter().copied().collect();
+                self.bm25
+                    .search_filtered(qt, ids.len(), &set)
+                    .into_iter()
+                    .collect()
+            }
+            _ => HashMap::new(),
         };
-        out.entry(*id).or_insert(closeness);
+        ids.iter()
+            .map(|id| self.rank_one(*id, scale, &similarity, &keyword))
+            .collect()
     }
-    out
-}
 
-/// Normalize keyword (BM25) scores to [0, 1] within the candidate set: the top
-/// score maps to 1.0, the lowest to 0.0. BM25 magnitudes are unbounded and
-/// corpus-dependent, so normalizing within the set keeps the leg comparable to
-/// the vector leg without a fixed scale. A degenerate set maps every entry to 1.0.
-fn normalize_scores(candidates: &[(MemoryId, f32)]) -> HashMap<MemoryId, f32> {
-    let mut out = HashMap::with_capacity(candidates.len());
-    if candidates.is_empty() {
-        return out;
-    }
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for (_, s) in candidates {
-        lo = lo.min(*s);
-        hi = hi.max(*s);
-    }
-    let range = hi - lo;
-    for (id, s) in candidates {
-        let norm = if range <= f32::EPSILON {
-            1.0
-        } else {
-            (*s - lo) / range
+    fn scale_of(
+        &self,
+        vector_leg: &[(MemoryId, f32)],
+        similarity: &HashMap<MemoryId, f32>,
+        keyword_leg: &[(MemoryId, f32)],
+        text: Option<&str>,
+    ) -> RankScale {
+        let mut best: Option<f32> = None;
+        let mut worst = f32::INFINITY;
+        for s in vector_leg.iter().filter_map(|(id, _)| similarity.get(id)) {
+            best = Some(best.map_or(*s, |b| b.max(*s)));
+            worst = worst.min(*s);
+        }
+        let low = self.spread.min.max(f32::EPSILON);
+        let high = self.spread.max.max(low);
+        let keyword_best = keyword_leg.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
+        let keyword_full = match text {
+            Some(qt) if keyword_best > 0.0 => {
+                keyword_best.max(KEYWORD_FULL_MATCH_SHARE * self.bm25.ideal_score(qt))
+            }
+            _ => 0.0,
         };
-        out.entry(*id).or_insert(norm);
+        RankScale {
+            best_similarity: best,
+            similarity_spread: best.map_or(low, |b| (b - worst).clamp(low, high)),
+            keyword_full,
+        }
     }
-    out
+
+    fn rank_one(
+        &self,
+        id: MemoryId,
+        scale: &RankScale,
+        similarity: &HashMap<MemoryId, f32>,
+        keyword: &HashMap<MemoryId, f32>,
+    ) -> RankedHit {
+        let sim = similarity.get(&id).copied();
+        let mut sum = 0.0;
+        let mut weight = 0.0;
+        if let Some(best) = scale.best_similarity {
+            weight += self.fusion.w_vector;
+            sum += self.fusion.w_vector
+                * sim.map_or(0.0, |s| {
+                    (1.0 - (best - s) / scale.similarity_spread).clamp(0.0, 1.0)
+                });
+        }
+        if scale.keyword_full > 0.0 {
+            weight += self.fusion.w_bm25;
+            let score = keyword.get(&id).copied().unwrap_or(0.0);
+            sum += self.fusion.w_bm25 * (score / scale.keyword_full).clamp(0.0, 1.0);
+        }
+        let relevance = if weight > 0.0 { sum / weight } else { 0.0 };
+        RankedHit {
+            id,
+            relevance: self.with_salience(id, relevance),
+            similarity: sim,
+        }
+    }
+
+    /// Blend in the salience recorded at index time when a host asked for it.
+    fn with_salience(&self, id: MemoryId, relevance: f32) -> f32 {
+        let w = self.fusion.w_salience.max(0.0);
+        if w == 0.0 {
+            return relevance;
+        }
+        let salience = self.salience.get_salience(id).unwrap_or(0.5);
+        (relevance + w * salience) / (1.0 + w)
+    }
 }
 
 impl Default for IndexManager {
@@ -677,61 +797,101 @@ mod tests {
         })
     }
 
-    // set_fusion is how an embedder turns v2 on after load()/default(), which
-    // both start it off. Flipping it must change the ranking exactly as the
-    // constructed-on path does.
+    fn rank_only_manager() -> IndexManager {
+        IndexManager::new(IndexManagerConfig {
+            hnsw: HnswConfig::default(),
+            fusion: FusionConfig {
+                magnitude_aware: false,
+                ..Default::default()
+            },
+        })
+    }
+
+    // Both nodes are unit vectors, so the cosine to the query is the first
+    // component: 0.95 (strong) against 0.55 (weak but salient).
     #[test]
-    fn set_fusion_toggles_the_ranking() {
+    fn stronger_match_stays_above_a_salient_weaker_one() {
         let query = [1.0f32, 0.0];
         let strong = make_node(vec![0.95, 0.312_25], vec![], 0.0, 100);
         let weak = make_node(vec![0.55, 0.835_16], vec![], 1.0, 100);
+        for mgr in [
+            IndexManager::default(),
+            magnitude_aware_manager(),
+            rank_only_manager(),
+        ] {
+            mgr.index_memory(&strong);
+            mgr.index_memory(&weak);
+            let r = mgr.hybrid_search(&query, None, None, 10);
+            assert_eq!(r.len(), 2);
+            assert_eq!(r[0].0, strong.id);
+        }
+    }
 
+    // A host may still ask for salience at the index, and set_fusion applies
+    // to an already loaded manager.
+    #[test]
+    fn set_fusion_changes_the_ranking() {
+        let query = [1.0f32, 0.0];
+        let strong = make_node(vec![0.95, 0.312_25], vec![], 0.0, 100);
+        let weak = make_node(vec![0.9, 0.435_89], vec![], 1.0, 100);
         let mut mgr = IndexManager::default();
         mgr.index_memory(&strong);
         mgr.index_memory(&weak);
-        // Off by default: salience flips the weaker match up.
-        assert_eq!(mgr.hybrid_search(&query, None, None, 10)[0].0, weak.id);
-
+        assert_eq!(mgr.hybrid_search(&query, None, None, 10)[0].0, strong.id);
         mgr.set_fusion(FusionConfig {
-            magnitude_aware: true,
+            w_salience: 5.0,
             ..Default::default()
         });
-        // Flipped on: the stronger match is restored to the top.
-        assert_eq!(mgr.hybrid_search(&query, None, None, 10)[0].0, strong.id);
+        assert_eq!(mgr.hybrid_search(&query, None, None, 10)[0].0, weak.id);
     }
 
-    // The core claim of the flag: rank-only RRF flattens the vector score gap so
-    // the small salience term can flip a clearly stronger match below a weaker,
-    // more salient one; the magnitude-aware fusion keeps the stronger match on
-    // top. Both nodes are unit vectors so the cosine to the query is their first
-    // component: 0.95 (strong) vs 0.55 (weak).
     #[test]
-    fn magnitude_aware_keeps_the_stronger_match_above_a_salient_weaker_one() {
-        let query = [1.0f32, 0.0];
-        let strong = make_node(vec![0.95, 0.312_25], vec![], 0.0, 100);
-        let weak = make_node(vec![0.55, 0.835_16], vec![], 1.0, 100);
-
-        // v1 default (rank-only RRF): the salient but weaker match wins.
-        let v1 = IndexManager::default();
-        v1.index_memory(&strong);
-        v1.index_memory(&weak);
-        let r1 = v1.hybrid_search(&query, None, None, 10);
-        assert_eq!(r1.len(), 2);
-        assert_eq!(
-            r1[0].0, weak.id,
-            "RRF lets salience flip a clearly weaker match to the top"
+    fn ranked_search_reports_the_true_cosine_of_every_hit() {
+        let mgr = IndexManager::default();
+        let near = make_node(vec![0.8, 0.6], vec![], 0.5, 1);
+        let mut worded = make_node(vec![0.0, 1.0], vec![], 0.5, 2);
+        worded.content = "quarterly revenue".into();
+        mgr.index_memory(&near);
+        mgr.index_memory(&worded);
+        let out = mgr.ranked_search(
+            &[1.0, 0.0],
+            Some("quarterly revenue"),
+            None,
+            false,
+            None,
+            None,
+            10,
         );
-
-        // v2 magnitude-aware: the stronger match stays on top.
-        let v2 = magnitude_aware_manager();
-        v2.index_memory(&strong);
-        v2.index_memory(&weak);
-        let r2 = v2.hybrid_search(&query, None, None, 10);
-        assert_eq!(r2.len(), 2);
-        assert_eq!(
-            r2[0].0, strong.id,
-            "magnitude-aware fusion keeps the stronger match on top"
+        let sim = |id| {
+            out.hits
+                .iter()
+                .find(|h| h.id == id)
+                .and_then(|h| h.similarity)
+        };
+        assert!((sim(near.id).unwrap() - 0.8).abs() < 1e-5);
+        assert!(sim(worded.id).unwrap().abs() < 1e-5);
+        let again = mgr.rank_ids(
+            &[1.0, 0.0],
+            Some("quarterly revenue"),
+            &[near.id, worded.id],
+            &out.scale,
         );
+        for h in again {
+            assert!(out.hits.contains(&h), "same scale, same score: {h:?}");
+        }
+    }
+
+    // Candidates a hair apart must not be stretched to opposite ends.
+    #[test]
+    fn near_equal_matches_stay_near_equal() {
+        let mgr = IndexManager::default();
+        let a = make_node(vec![0.90, (1.0f32 - 0.81).sqrt()], vec![], 0.5, 1);
+        let b = make_node(vec![0.89, (1.0f32 - 0.7921).sqrt()], vec![], 0.5, 2);
+        mgr.index_memory(&a);
+        mgr.index_memory(&b);
+        let r = mgr.hybrid_search(&[1.0, 0.0], None, None, 10);
+        assert_eq!(r[0].0, a.id);
+        assert!(r[0].1 - r[1].1 < 0.06, "gap {}", r[0].1 - r[1].1);
     }
 
     // The refactor pulled the tag/time filter into a shared closure used by both
@@ -757,9 +917,7 @@ mod tests {
         assert_eq!(ranged[0].0, d.id);
     }
 
-    // Magnitude-aware fusion must never return more than the pre-change default,
-    // and with the flag off the default path is unchanged (guarded by the suite
-    // above). Here: a keyword-only hit still surfaces under the magnitude path.
+    // A keyword-only hit still surfaces under the magnitude path.
     #[test]
     fn magnitude_aware_matches_keyword_only_hits() {
         let mgr = magnitude_aware_manager();
@@ -782,33 +940,5 @@ mod tests {
             results.iter().any(|(id, _)| *id == hit.id),
             "keyword-only match must survive magnitude-aware fusion"
         );
-    }
-
-    #[test]
-    fn normalizers_handle_degenerate_sets() {
-        assert!(normalize_closeness(&[]).is_empty());
-        assert!(normalize_scores(&[]).is_empty());
-
-        let n1 = make_node(vec![1.0, 0.0], vec![], 0.5, 1);
-        let n2 = make_node(vec![1.0, 0.0], vec![], 0.5, 2);
-
-        // A single candidate normalizes to 1.0 in both legs.
-        assert_eq!(
-            normalize_closeness(&[(n1.id, 0.42)]).get(&n1.id),
-            Some(&1.0)
-        );
-        assert_eq!(normalize_scores(&[(n1.id, 7.0)]).get(&n1.id), Some(&1.0));
-
-        // All-equal inputs invent no spread: every entry maps to 1.0.
-        let equal = [(n1.id, 0.3), (n2.id, 0.3)];
-        let cl = normalize_closeness(&equal);
-        assert_eq!(cl.get(&n1.id), Some(&1.0));
-        assert_eq!(cl.get(&n2.id), Some(&1.0));
-
-        // A real spread ranks nearest = 1.0, farthest = 0.0.
-        let spread = [(n1.id, 0.1), (n2.id, 0.9)];
-        let cl2 = normalize_closeness(&spread);
-        assert_eq!(cl2.get(&n1.id), Some(&1.0));
-        assert_eq!(cl2.get(&n2.id), Some(&0.0));
     }
 }

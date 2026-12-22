@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::provenance::Provenance;
+use crate::provenance::{Provenance, SourceKind};
 use crate::types::*;
 use crate::types::{AgentId, MemoryId, SpaceId, UserId};
 
@@ -94,6 +94,12 @@ pub struct MemoryNode {
     /// an origin for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// When what this memory describes happened or took effect, if that
+    /// differs from when it was stored. Orders versions of a fact, so a late
+    /// import of an old value never replaces a newer one. It does not hide
+    /// the memory: only `valid_from` and `valid_until` do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<Timestamp>,
 }
 
 impl MemoryNode {
@@ -128,7 +134,58 @@ impl MemoryNode {
             valid_until: None,
             context: None,
             provenance: None,
+            event_time: None,
         }
+    }
+
+    /// Set when what this memory describes happened (builder style). See
+    /// [`MemoryNode::event_time`].
+    pub fn with_event_time(mut self, event_time: Timestamp) -> Self {
+        self.event_time = Some(event_time);
+        self
+    }
+
+    /// The time that orders this memory among versions of the same fact: its
+    /// event time, else the start of its validity, else its creation.
+    pub fn effective_time(&self) -> Timestamp {
+        self.event_time
+            .or(self.valid_from)
+            .unwrap_or(self.created_at)
+    }
+
+    /// The earliest time this memory says anything about: the start of its
+    /// validity, else the earlier of its creation and its event time.
+    pub fn start_time(&self) -> Timestamp {
+        self.valid_from.unwrap_or_else(|| {
+            self.event_time
+                .map_or(self.created_at, |t| t.min(self.created_at))
+        })
+    }
+
+    /// When this memory stopped being current because `newer` replaced it:
+    /// `now`, unless either names an event time, in which case the time
+    /// `newer` took effect, never before this memory's own start.
+    pub fn replaced_at(&self, newer: &MemoryNode, now: Timestamp) -> Timestamp {
+        if self.event_time.is_none() && newer.event_time.is_none() {
+            return now;
+        }
+        newer.effective_time().max(self.start_time())
+    }
+
+    /// True for a conversation turn kept as it was said: an episodic memory
+    /// from a chat, or one tagged as a turn before provenance existed. Turns
+    /// are the source other memories are made from, so the engine never
+    /// merges, supersedes or archives them on its own.
+    pub fn is_raw_turn(&self) -> bool {
+        self.memory_type == MemoryType::Episodic
+            && (self
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.source == SourceKind::Chat)
+                || self
+                    .tags
+                    .iter()
+                    .any(|t| t == "turn" || t == "conversation-turn"))
     }
 
     /// Set the owning end user, returning the node (builder style).

@@ -125,6 +125,11 @@ pub struct Provenance {
     /// For a derived memory, the memories it was made from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derived_from: Vec<MemoryId>,
+    /// Place of a conversation turn within its session, counted from zero.
+    /// Assigned by the engine when the writer leaves it unset. None outside a
+    /// session, and for turns stored before positions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u64>,
 }
 
 fn now_micros() -> Timestamp {
@@ -144,6 +149,7 @@ impl Provenance {
             written_by,
             written_at: now_micros(),
             derived_from: Vec::new(),
+            position: None,
         }
     }
 
@@ -151,6 +157,12 @@ impl Provenance {
     pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
         let s = session_id.into();
         self.session_id = if s.is_empty() { None } else { Some(s) };
+        self
+    }
+
+    /// Set the place within the session (builder style).
+    pub fn with_position(mut self, position: u64) -> Self {
+        self.position = Some(position);
         self
     }
 
