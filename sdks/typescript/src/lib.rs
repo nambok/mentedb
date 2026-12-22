@@ -670,6 +670,17 @@ impl MenteDB {
         self.inner.close().map_err(mente_err)
     }
 
+    /// Give long memories that lack them the vectors of their passages, so a
+    /// fact late in a long text is found by its meaning. Costs embedding
+    /// calls. Returns how many memories were changed.
+    #[napi]
+    pub fn add_missing_passages(&self) -> Result<u32> {
+        self.inner
+            .add_missing_passages(&self.inner.memory_ids())
+            .map(|n| n as u32)
+            .map_err(mente_err)
+    }
+
     /// Check if enrichment is pending.
     #[napi]
     pub fn needs_enrichment(&self) -> Result<bool> {

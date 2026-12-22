@@ -5227,6 +5227,17 @@ impl MenteDB {
         db.rebuild_indexes().map_err(to_pyerr)
     }
 
+    /// Give long memories that lack them the vectors of their passages, so a
+    /// fact late in a long text is found by its meaning. Costs embedding
+    /// calls. Returns how many memories were changed.
+    fn add_missing_passages(&self) -> PyResult<usize> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
+        db.add_missing_passages(&db.memory_ids()).map_err(to_pyerr)
+    }
+
     /// Check if enrichment is pending.
     fn needs_enrichment(&self) -> PyResult<bool> {
         let db = self
