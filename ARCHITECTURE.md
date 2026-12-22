@@ -268,19 +268,44 @@ even when the content itself never contains them.
 
 **Index Manager** (`manager.rs`):
 `index_memory` fans out a single `MemoryNode` to every index. `hybrid_search`
-retrieves candidates from HNSW (vector) and BM25 (keyword) independently and fuses
-them with Reciprocal Rank Fusion (k = 60), then applies tag, temporal, and validity
-filters. A magnitude aware fusion (`FusionConfig::magnitude_aware`, set through
-`MenteDb::set_fusion`) is available as an alternative: it min-max normalizes each
-leg's scores and takes a weighted sum, so a much stronger match cannot fall
-below a weaker one the way adjacent RRF ranks can. It is off by default. The recall layer above it (in the `mentedb` crate) finishes the ranking:
-it blends in decay-adjusted salience, applies optional project scope weighting
-(down-weighting memories tagged for a different project than the query's), then
-runs two optional, config-gated passes over the fused pool, a pluggable reranker
-(relevance re-scoring, e.g. a cross-encoder) and MMR (diversity selection so
-near-duplicates do not fill the budget), before truncating to k. Every stage is
-off by default and tunable through `CognitiveConfig`, so the base path stays a
-simple, predictable RRF fusion.
+retrieves candidates from HNSW (vector) and BM25 (keyword) independently, applies
+tag, temporal, and validity filters, and fuses the two legs by magnitude
+(`FusionConfig`):
+
+```
+V = 1 - (best_cosine - cosine) / spread     clamped to 0..1
+B = bm25 / full_match                       clamped to 0..1
+relevance = (w_vector * V + w_bm25 * B) / (weights of the legs that ran)
+```
+
+`spread` is the cosine range of the pool, kept between 0.2 and 0.5, so nearly
+equal matches are not stretched apart. `full_match` is the best BM25 score, or
+half of what a memory holding every query term would score when that is higher,
+so a lone weak keyword hit does not count as a full match. Reciprocal Rank
+Fusion (k = 60) is available with `magnitude_aware: false` through
+`MenteDb::set_fusion`.
+
+The recall core above it (`recall.rs` in the `mentedb` crate) is the one path
+every search takes. It drops memories that are replaced, not valid at the asked
+time, or owned by someone else (searching wider when that leaves too few), lifts
+turns beside a strong match (`ContextBoostConfig`), and blends in decayed
+salience with a weight of 0.05:
+
+```
+score = 0.95 * (relevance + context_boost) + 0.05 * decayed_salience
+```
+
+so age and use can only reorder matches whose relevance differs by less than
+0.053. Then come the optional project weighting, reranker and MMR passes. Every
+hit carries its true cosine beside the score. Everything that compares with a
+similarity threshold (write inference, duplicate checks, conflict detection,
+consolidation, the speculative cache) uses that cosine.
+
+For context recall the core may return nothing. `noise_ceiling` gives the
+cosine the best of n unrelated memories would exceed with probability 0.5, from
+the mean and spread of unrelated pairs measured once per embedder at
+calibration; a match counts when it is above that, or when its words cover the
+query. Without a calibrated embedder recall never abstains.
 
 ### mentedb-graph
 
@@ -462,7 +487,11 @@ When a new memory is stored, the inference engine compares it against
 existing memories and automatically:
 
 - Flags contradictions (cosine similarity above 0.95 with conflicting content)
-- Marks obsolete memories (high similarity, newer timestamp, correction type)
+- Marks obsolete memories (high similarity, newer version, correction type).
+  Which of two values is newer is decided by a correction first, then by
+  `event_time` (else `valid_from`, else `created_at`), so an old conversation
+  imported late never replaces a current value. Conversation turns are a record
+  of what was said and are never marked obsolete
 - Creates `Related` edges (similarity between 0.6 and 0.85)
 - Updates confidence (decays superseded memories by 0.5x, floors at 0.1)
 - Emits a belief propagation for that confidence change (when enabled and the
@@ -550,7 +579,8 @@ A cancellation check runs before each chunk and before the optional final
 persist. Embedders call it after open on a background thread.
 
 **Archival Pipeline** (`archival.rs`):
-Evaluates memories for archival or deletion:
+Keeps everything by default. With `ArchivalConfig::remove_episodic` on, it
+evaluates episodic memories for archival or deletion:
 
 - Delete: salience below 0.05, age over 30 days, fewer than 2 accesses
 - Archive: salience below 0.1, age over 7 days
@@ -561,7 +591,9 @@ Evaluates memories for archival or deletion:
 Groups similar episodic memories using union-find clustering on cosine
 similarity. Merged clusters produce a single semantic memory with a
 combined embedding (averaged) and combined confidence (max). Converts
-episodic experience into semantic knowledge.
+episodic experience into semantic knowledge. The conversation memories stay
+valid and recallable, linked from the summary by `Derived` edges. Only memories
+with the same scope tags are merged.
 
 **Memory Compressor** (`compression.rs`):
 Extracts key sentences (those containing signal words like "decided",

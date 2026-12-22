@@ -514,10 +514,21 @@ decayed = salience × 2^(-Δt / half_life) + boost × ln(1 + access_count)
 - **Access boost:** Frequently accessed memories resist decay
 - **Reinforcement:** Recalling a memory refreshes its decay clock (it counts as an access), so memories you keep using stay healthy
 - **Derive-on-read:** The decayed score is computed from the last-access time on every read, never re-persisted, so a memory decays with real elapsed time regardless of how often the sweep runs
-- **Retrieval blending:** Final score = 70% similarity + 30% decayed salience
+- **A tie breaker at recall:** Relevance ranks results and decayed salience only settles near ties: score = 95% relevance + 5% decayed salience (`recall_salience_weight`). A clearly better match stays above a clearly weaker one, however old it is
 - **Queries see the decayed value:** MQL `salience` filters and `ORDER BY salience` compare the current decayed salience, the same number shown as health, never the stored base
 - **Floor:** Memories never decay below 0.01
-- **Never destructive by decay:** Decay only reorders results. Curated (non-episodic) memories are demoted but never deleted; only stale, low-salience episodic memories are archived
+- **Never destructive by decay:** Decay only reorders results. Nothing is deleted by default. Set `archival_config.remove_episodic` (server: `MENTEDB_FORGET_OLD_TURNS=1`) to let the sweep forget old, faded conversation memories
+
+### How recall ranks
+
+1. Vector similarity and keyword match are fused into a relevance from 0 to 1, by how strong each match is rather than by its rank.
+2. A turn beside a strong match, or in the same session, gets a small lift (`context_boost`, at most 0.15, three turns per session). Memories without a session are unaffected.
+3. Decayed salience settles near ties.
+4. When two memories state different values of one fact, the newer comes first. Newer means the later `event_time`: when it was true or happened, if you give one, else when it was stored.
+
+`recall_detailed` returns each hit's ranking `score` and its true cosine `similarity`. Use the similarity, never the score, for a threshold.
+
+Context recall (`recall_for_injection`, `process_turn`) may find nothing relevant. The bar follows the size of the store: with n memories, a match must be more similar than the best of n unrelated ones would be by chance, or share the query's words. Direct searches always return their best matches unless `may_abstain` is set.
 
 ### Memory Consolidation (on-demand)
 
@@ -529,7 +540,8 @@ let candidates = db.find_consolidation_candidates(2, 0.8)?;
 
 // Merge a cluster into a single Semantic memory
 let consolidated_id = db.consolidate_cluster(&memory_ids)?;
-// Source memories are invalidated (not deleted) with Derived edges
+// Conversation memories stay recallable next to the summary, linked by
+// Derived edges. Other sources are invalidated, never deleted.
 ```
 
 Eligibility: Episodic type, > 24 hours old, accessed > 2 times.

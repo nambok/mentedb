@@ -9,6 +9,7 @@ came from, and forget everything a session wrote in one call.
 | Field | Meaning |
 |---|---|
 | `session_id` | The session the memory was written in, when the writer named one |
+| `position` | For a conversation turn, its place in the session, counted per owner from 0. Set by the engine; absent on turns written before it existed |
 | `source` | The kind of source: `chat`, `file`, `api`, `mcp`, `import`, `derived`, `unspecified`, or any other name |
 | `source_ref` | A reference into the source: a file path, a URL, a message id |
 | `written_by` | The agent that wrote it |
@@ -19,7 +20,7 @@ Writers that set it for you:
 
 | Path | `source` | `session_id` | `source_ref` |
 |---|---|---|---|
-| `process_turn` (the turn's episodic memory) | `chat` | the turn's `session_id` | |
+| `process_turn` (the turn's two memories, one per speaker) | `chat` | the turn's `session_id` | |
 | REST `POST /memories`, `POST /memories/batch`, gRPC `Store`, SDK `store` | `api` unless the request names one | from the request | from the request |
 | REST `POST /ingest` (memories extracted from a conversation) | `chat` unless the request names one | from the request | from the request |
 | REST `POST /documents` (each chunk) | `file` | from the request | the document's `source`, unless the request gives one |

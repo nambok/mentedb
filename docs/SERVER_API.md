@@ -30,7 +30,7 @@ on every `POST`.
 ## Conventions
 
 - **Times** are Unix timestamps in **microseconds** (`created_at`, `as_of`,
-  `valid_from`, `valid_until`, `time_range`).
+  `valid_from`, `valid_until`, `event_time`, `time_range`).
 - **IDs** (memory, agent, user, space, document) are UUID strings.
 - **Memory types**: `episodic`, `semantic`, `procedural`, `antipattern` (also
   accepted as `anti_pattern`), `reasoning`, `correction`. Case does not matter.
@@ -64,6 +64,7 @@ Endpoints that return a memory use this shape. Some add fields such as
   "space_id": "00000000-0000-0000-0000-000000000000",
   "valid_from": null,
   "valid_until": null,
+  "event_time": null,
   "attributes": {},
   "tags": ["preferences"]
 }
@@ -73,7 +74,9 @@ The embedding vector is left out: it is large and rarely useful to a caller.
 `GET /memories/{id}` and `GET /memories` include it as `embedding` when asked
 with `?fields=embedding`. `valid_until` is set once a memory has been closed
 (superseded, consolidated, or patched), and such a memory is left out of
-current results.
+current results. `event_time` is when what the memory says happened or became
+true, when the writer gave one. Of two values of the same fact, the one with
+the later event time (else `valid_from`, else `created_at`) is the current one.
 
 ## Databases and URL layout
 
@@ -568,7 +571,7 @@ memory (nothing is stored or closed).
 
 ### `DELETE /memories/{id}`
 
-Forget one memory. Write.
+Forget one memory. Write. Either half of a conversation turn removes the turn.
 
 ```json
 { "status": "deleted" }
@@ -681,13 +684,17 @@ Nearest neighbors by vector. Read (allowed for read only tokens).
 | `embedding` | array of numbers | | Query vector. |
 | `query` | string | | Text the server embeds, used when `embedding` is absent. |
 | `k` | number | `10` | Results. |
+| `agent_id` | UUID | the token's agent | Limit to this agent's memories plus shared ones. Must match a token bound to an agent. |
+| `user_id` | UUID | none | Limit to this user's memories plus shared ones. |
 
 One of `embedding` or `query` is required. A text query on a server without an
 embedder is `400`.
 
 ```json
-{ "results": [ { "id": "...", "score": 0.83 } ] }
+{ "results": [ { "id": "...", "score": 0.83, "similarity": 0.83 } ] }
 ```
+
+`score` is the cosine similarity.
 
 ### `POST /search/hybrid`
 
@@ -708,7 +715,10 @@ optionally scoped. Read.
 | `project` | string | none | Current project. Memories tagged `scope:project:<other>` rank lower; they are not hidden. |
 | `mmr_lambda` | number | server setting | Diversity weight for this request, `0` to `1`. `1` turns the pass off; lower values trade relevance for variety so near duplicates do not fill the results. |
 | `rerank` | bool | `false` | Reorder the candidates with the built in lexical reranker (query term overlap blended with the first pass score). Needs `query` text. |
-| `relevance_first` | bool | `false` | Choose the top `k` on relevance alone, then let decayed salience order just those. By default decayed salience is blended in before the cut, so a faded but relevant memory can lose its place to a fresher, weaker one. |
+| `relevance_first` | bool | `false` | Choose the top `k` on relevance alone, then let decayed salience order just those. By default decayed salience is blended in before the cut, with a weight small enough to settle only near ties. |
+| `salience_weight` | number | server setting (`0.05`) | Share of the score taken by decayed salience, `0` to `1`. |
+| `context_boost` | bool or object | server setting | `false` turns off the small lift for turns beside a match. An object sets it: `neighbor_weight` (`0.10`), `session_weight` (`0.05`), `max_boost` (`0.15`), `expand_top` (`3`), `max_per_session` (`3`). |
+| `may_abstain` | bool | `false` | Return nothing when no memory stands out from what unrelated ones would score. |
 
 One of `query` or `embedding` is required. When the server runs with
 `MENTEDB_REFRESH_ACCESS_ON_SEARCH` on, the returned memories count as accessed
@@ -718,11 +728,15 @@ One of `query` or `embedding` is required. When the server runs with
 {
   "database": "alice",
   "as_of": 1760745600000000,
-  "results": [ { "id": "...", "content": "...", "score": 0.031, ... } ]
+  "results": [ { "id": "...", "content": "...", "score": 0.93, "similarity": 0.71, "relevance": 0.96, "context_boost": 0.0, ... } ],
+  "abstained": false
 }
 ```
 
-Each result is a [memory object](#the-memory-object) plus `score`.
+Each result is a [memory object](#the-memory-object) plus `score`, which orders
+this result list, `similarity`, the cosine to the query and the only value to
+compare with a threshold, `relevance` and `context_boost`. `abstained` is true
+when `may_abstain` left the list empty.
 
 ### `POST /context`
 
@@ -747,11 +761,17 @@ each with its score and the reason it was picked. Read.
   "memories": [
     { "id": "...", "content": "Always answer in Portuguese", "score": 1.0, "reason": "pinned", ... },
     { "id": "...", "content": "...", "score": 0.42, "reason": "relevant", ... }
-  ]
+  ],
+  "omitted_pins": [ { "id": "...", "reason": "too_many" } ],
+  "abstained": false
 }
 ```
 
-`reason` is `pinned`, `relevant` or `mode_rule`.
+`reason` is `pinned`, `relevant` or `mode_rule`. Pins are limited to 30 and
+8000 characters, the ones a person pinned first. `omitted_pins` names every pin
+left out and why: `too_many`, `too_large`, or `not_current` (expired or
+replaced). `abstained` is true when nothing relevant was found and only pins
+and rules, if any, are returned.
 
 ### `POST /recall`
 
@@ -764,6 +784,9 @@ Run an MQL query and get an assembled context window. Read.
 ```json
 { "context": "...", "total_tokens": 212, "memory_count": 4 }
 ```
+
+Optional `agent_id` and `user_id` limit the query to that owner's memories plus
+shared ones. With a token bound to an agent it always runs for that agent.
 
 `context` is the formatted context text. An MQL parse error is `500`.
 
@@ -810,7 +833,9 @@ curl -X POST http://localhost:6677/v1/recall_for_action \
 The full per turn pipeline in one call: embed the message, recall context,
 store the turn, extract and reconcile facts. Write. Delta serving (only what
 changed since the agent's last turn) is tracked per database and agent across
-requests.
+requests. The user's message and the assistant's reply are stored as two
+memories, tagged `role:user` and `role:assistant`: `stored_ids` holds both, and
+`episodic_id` is the user's.
 
 | Field | Type | Required | Meaning |
 |-------|------|----------|---------|
@@ -821,7 +846,7 @@ requests.
 | `session_id` | string | no | |
 | `agent_id` | UUID | no | Must match a token bound to an agent. |
 | `user_id` | UUID | no | |
-| `store` | bool | no (`true`) | `false` runs only the read half: recall, pain warnings and the delta. Nothing is written to the database. The response then has `"stored": false`, empty `stored_ids`, `null` `episodic_id`, and no extraction counts. |
+| `store` | bool | no (`true`) | `false` runs only the read half: recall, pain warnings and the delta. Nothing is written to the database. The response then has `"stored": false`, empty `stored_ids`, `null` `episodic_id`, and no extraction counts, and it adds `pinned_ids`, `omitted_pins` and `abstained` as in [`POST /context`](#post-context). |
 
 ```bash
 curl -X POST http://localhost:6677/v1/process_turn \
@@ -1116,7 +1141,8 @@ what the engine reports.
 ### `POST /maintenance/archive`
 
 Evaluates every memory and forgets the ones flagged for deletion, capped per
-run. Memories flagged for archiving or consolidation are only counted.
+run. Nothing is flagged unless the server runs with
+`MENTEDB_FORGET_OLD_TURNS=1`. Memories flagged for archiving or consolidation are only counted.
 
 ```json
 {
@@ -1134,7 +1160,8 @@ run. Memories flagged for archiving or consolidation are only counted.
 ### `POST /maintenance/consolidate`
 
 Folds paraphrased restatements into the older memory, then merges clusters of
-near duplicates into one memory with the sources invalidated and linked.
+near duplicates into one memory linked to its sources. Conversation memories
+stay recallable; other sources are invalidated.
 
 ```json
 {
@@ -1389,6 +1416,8 @@ auth is on. Send text frames as JSON:
 ```json
 { "type": "query", "data": "RECALL memories WHERE tag = \"preferences\" LIMIT 5" }
 ```
+
+A token bound to an agent queries that agent's memories plus shared ones.
 
 The reply is `{"type": "result", "data": {"context": "...", "total_tokens": 120, "memory_count": 3}}`,
 or `{"type": "error", "data": "..."}`. A `{"type": "token", "data": ...}`

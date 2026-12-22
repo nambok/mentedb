@@ -188,9 +188,9 @@ order:
 
 | Job | What it does |
 |-----|--------------|
-| Consolidation | Merges near-duplicate memories into one richer memory (sources kept, linked). |
-| Decay | Ages salience so old, unused memories rank lower over time. |
-| Archival | Forgets cold memories flagged for deletion (capped per sweep). |
+| Consolidation | Merges near-duplicate memories into one richer memory (sources kept, linked; conversation memories stay recallable). |
+| Decay | Ages salience, which settles near ties in recall. |
+| Archival | Nothing by default. With `MENTEDB_FORGET_OLD_TURNS=1`, forgets conversation memories that are old, faded and unused (capped per sweep). |
 | Cache eviction | Clears stale speculative pre-assembly cache entries. |
 | Topic labels | With an LLM configured, gives recent conversation topics a stable label. |
 
@@ -218,9 +218,8 @@ per database endpoint instead:
 0 2 * * *  mentedb-server maintenance --data-dir /var/lib/mentedb
 ```
 
-**If you never run it:** duplicates pile up, stale facts keep getting recalled,
-and old low-value memories never decay, recall quality degrades over time. Don't
-skip it.
+**If you never run it:** duplicates pile up and recall quality degrades over
+time. Don't skip it.
 
 **It does not stall live traffic.** Consolidation and archival read every
 memory of a database, which on a large database on network storage takes
@@ -775,6 +774,10 @@ Command line flags, where they exist, win over the variable, except for
 | `MENTEDB_DECAY_EXEMPT_TAGS` | | `scope:always` | Comma separated tags whose memories never fade or archive (replaces the default) |
 | `MENTEDB_DECAY_EXEMPT_ATTRIBUTE` | | `decay_exempt` | Attribute that exempts a memory when boolean `true`; empty turns it off |
 | `MENTEDB_REFRESH_ACCESS_ON_SEARCH` | | off | Search hits refresh `accessed_at` and `access_count`, written at the next flush |
+| `MENTEDB_RECALL_SALIENCE_WEIGHT` | | `0.05` | Share of the recall score taken by freshness and use, `0` to `1`; the rest is relevance |
+| `MENTEDB_CONTEXT_BOOST` | | `1` | Multiplies the small lift turns beside a match get; `0` turns it off |
+| `MENTEDB_ABSTAIN` | | on | Whether context recall may return nothing relevant; `off` always returns the best matches |
+| `MENTEDB_FORGET_OLD_TURNS` | | off | Let the sweep forget old, faded, unused conversation memories |
 | `MENTEDB_ENRICH_COPY_ATTRIBUTES` | | unset | Comma separated attributes derived memories copy from their sources |
 | `MENTEDB_ENRICH_CANDIDATE_TYPES` | | `episodic` | Comma separated memory types enrichment reads |
 | `MENTEDB_ENRICH_WORKERS` | | `1` | Threads in the enrichment pool, and runs at once |

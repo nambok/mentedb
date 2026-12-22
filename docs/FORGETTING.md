@@ -11,6 +11,10 @@ MenteDB has two ways to delete a memory.
   of their bytes the database holds, then returns a receipt you can check.
   Use it when a person asks for their data to be deleted.
 
+A conversation turn stored by `process_turn` is two memories, what the user
+said and the reply. Both calls remove them together, whichever one you name.
+Turns stored by earlier releases are a single memory.
+
 This page covers `erase`: what it removes, what it cannot reach, and how to
 verify it.
 
