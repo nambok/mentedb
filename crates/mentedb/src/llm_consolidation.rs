@@ -62,6 +62,11 @@ pub struct ConflictDetectionParams {
     pub near_identical: f32,
     /// Nearest neighbors fetched per candidate memory.
     pub top_k: usize,
+    /// Most of them judged per candidate memory, closest first. The true
+    /// conflict is nearly always among the closest few, and every one more
+    /// costs a call. A memory that already replaced another when it was
+    /// written gets one: most likely its change was found then.
+    pub max_pairs: usize,
 }
 
 impl Default for ConflictDetectionParams {
@@ -70,6 +75,7 @@ impl Default for ConflictDetectionParams {
             check_floor: 0.72,
             near_identical: 0.995,
             top_k: 6,
+            max_pairs: 3,
         }
     }
 }
@@ -429,7 +435,15 @@ impl MenteDb {
                     Some(node.user_id),
                 )
                 .unwrap_or_default();
+            let mut left = if self.replaced_another(cid) {
+                params.max_pairs.min(1)
+            } else {
+                params.max_pairs
+            };
             for (nid, sim) in hits {
+                if left == 0 {
+                    break;
+                }
                 if nid == cid || sim < floor {
                     continue;
                 }
@@ -454,6 +468,7 @@ impl MenteDb {
                     continue;
                 }
                 found.push((sim, node.clone(), other));
+                left -= 1;
             }
         }
         // The budget goes to the closest pairs, whichever memory they came from.
@@ -562,6 +577,15 @@ impl MenteDb {
         self.graph().compact();
         self.flush_full()?;
         Ok((contradicts, supersedes))
+    }
+
+    /// Whether this memory took the place of an older one.
+    fn replaced_another(&self, id: MemoryId) -> bool {
+        self.graph()
+            .graph()
+            .outgoing(id)
+            .iter()
+            .any(|(_, e)| e.edge_type == EdgeType::Supersedes)
     }
 
     /// True if a Contradicts or Supersedes edge already links `a` and `b` in
@@ -873,7 +897,7 @@ mod tests {
         let params = ConflictDetectionParams {
             check_floor: -1.0,
             near_identical: 1.0,
-            top_k: 6,
+            ..Default::default()
         };
         let judge = MockLlmJudge::new(r#"{"verdict":"contradicts","reason":"tabs vs spaces"}"#);
         let recorded = db
