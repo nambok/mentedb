@@ -174,12 +174,24 @@ async fn search_hybrid(
     };
     let rerank = body_bool(&req, "rerank")?;
     let relevance_first = body_bool(&req, "relevance_first")?;
+    let salience_weight = match req.get("salience_weight") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|w| (0.0..=1.0).contains(w))
+                .ok_or_else(|| {
+                    ApiError::BadRequest("'salience_weight' must be between 0 and 1".into())
+                })? as f32,
+        ),
+    };
+    let context_boost = body_context_boost(&req)?;
+    let may_abstain = body_bool(&req, "may_abstain")?;
     // Provenance filter: only memories written in this session, from this
     // kind of source.
     let by_provenance = provenance_filter(body_str(&req, "session_id"), body_str(&req, "source"));
 
     let handle = db.handle.clone();
-    let results = tokio::task::spawn_blocking(move || {
+    let (results, abstained) = tokio::task::spawn_blocking(move || {
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
         let lexical = mentedb::reranker::LexicalReranker::default();
         let opts = mentedb::HybridOptions {
@@ -188,28 +200,40 @@ async fn search_hybrid(
             relevance_first,
             record_access: true,
             provenance: (!by_provenance.is_empty()).then_some(&by_provenance),
+            context_boost,
+            salience_weight,
+            may_abstain,
+            ..Default::default()
         };
-        let hits = handle.recall_hybrid_scoped_with(
-            &embedding,
-            query_text.as_deref(),
-            k,
-            at,
-            (!tag_refs.is_empty()).then_some(tag_refs.as_slice()),
+        let outcome = handle.recall_detailed(&mentedb::RecallRequest {
+            query_text: query_text.as_deref(),
+            at: Some(at),
+            tags: (!tag_refs.is_empty()).then_some(tag_refs.as_slice()),
             tags_or,
             time_range,
-            agent_scope,
-            user_scope,
-            project.as_deref(),
-            &opts,
-        )?;
-        Ok::<_, MenteError>(
-            hits.into_iter()
-                .filter_map(|(id, score)| {
-                    let node = handle.get_memory(id).ok()?;
-                    Some(with_fields(&node, json!({ "score": score })))
-                })
-                .collect::<Vec<Value>>(),
-        )
+            agent: agent_scope,
+            user: user_scope,
+            current_project: project.as_deref(),
+            options: opts,
+            ..mentedb::RecallRequest::new(&embedding, k)
+        })?;
+        let found = outcome
+            .hits
+            .iter()
+            .filter_map(|hit| {
+                let node = handle.get_memory(hit.id).ok()?;
+                Some(with_fields(
+                    &node,
+                    json!({
+                        "score": hit.score,
+                        "similarity": hit.similarity,
+                        "relevance": hit.relevance,
+                        "context_boost": hit.context_boost,
+                    }),
+                ))
+            })
+            .collect::<Vec<Value>>();
+        Ok::<_, MenteError>((found, outcome.abstained))
     })
     .await
     .map_err(task_failed)?
@@ -219,6 +243,7 @@ async fn search_hybrid(
         "database": db.name,
         "as_of": at,
         "results": results,
+        "abstained": abstained,
     })))
 }
 
@@ -257,7 +282,7 @@ async fn context(
     let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
 
     let handle = db.handle.clone();
-    let selected = tokio::task::spawn_blocking(move || {
+    let report = tokio::task::spawn_blocking(move || {
         let query = InjectionQuery {
             embedding: &embedding,
             query_text: query_text.as_deref(),
@@ -269,13 +294,14 @@ async fn context(
             user_id: user_scope,
             current_project: project.as_deref(),
         };
-        handle.recall_for_injection(&query)
+        handle.recall_for_injection_report(&query)
     })
     .await
     .map_err(task_failed)?
     .map_err(|e| engine_error("context recall", e))?;
 
-    let memories: Vec<Value> = selected
+    let memories: Vec<Value> = report
+        .items
         .iter()
         .map(|c| {
             let reason = match c.reason {
@@ -286,7 +312,12 @@ async fn context(
             with_fields(&c.node, json!({ "score": c.score, "reason": reason }))
         })
         .collect();
-    Ok(Json(json!({ "database": db.name, "memories": memories })))
+    Ok(Json(json!({
+        "database": db.name,
+        "memories": memories,
+        "omitted_pins": crate::handlers::omitted_pins_json(&report.omitted_pins),
+        "abstained": report.abstained,
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +920,7 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         tags: string_array(req, "tags")?,
         valid_from: optional_u64("valid_from")?,
         valid_until: optional_u64("valid_until")?,
+        event_time: optional_u64("event_time")?,
         context: None,
         provenance: Some(parse_provenance(req, agent_id, SourceKind::Api)?),
     })
@@ -1001,6 +1033,18 @@ fn body_bool(req: &Value, field: &str) -> Result<bool, ApiError> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(ApiError::BadRequest(format!("'{field}' must be a boolean"))),
+    }
+}
+
+/// `context_boost`: `false` turns it off, `true` or absent keeps the
+/// database's setting, an object sets it for this request.
+fn body_context_boost(req: &Value) -> Result<Option<mentedb::ContextBoostConfig>, ApiError> {
+    match req.get("context_boost") {
+        None | Some(Value::Null | Value::Bool(true)) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(mentedb::ContextBoostConfig::OFF)),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| ApiError::BadRequest(format!("invalid 'context_boost': {e}"))),
     }
 }
 

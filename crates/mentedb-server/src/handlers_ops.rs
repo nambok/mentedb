@@ -577,6 +577,7 @@ async fn store_document(
                     tags: tags.clone(),
                     valid_from: None,
                     valid_until: None,
+                    event_time: None,
                     context: None,
                     provenance: Some(provenance.clone()),
                 }

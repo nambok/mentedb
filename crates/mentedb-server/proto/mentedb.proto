@@ -103,6 +103,8 @@ message Provenance {
     uint64 written_at = 5;
     // For a derived memory, the memories it was made from.
     repeated string derived_from = 6;
+    // Position of a conversation turn within its session, from 0.
+    optional uint64 position = 7;
 }
 
 // Store
@@ -124,6 +126,9 @@ message StoreRequest {
     string session_id = 12;
     string source = 13;
     string source_ref = 14;
+    // When what the memory says happened or became true, in microseconds.
+    // Unset: valid_from, else the write time.
+    optional uint64 event_time = 15;
 }
 
 message StoreResponse {
@@ -156,6 +161,7 @@ message SearchRequest {
 
 message SearchResult {
     string id = 1;
+    // Cosine similarity to the query.
     float score = 2;
     // Unset for a memory written before provenance existed.
     optional Provenance provenance = 3;

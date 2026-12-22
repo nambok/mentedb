@@ -794,30 +794,26 @@ pub async fn batch_search(
             }
             let handle = dbs.get(&lookup, false)?;
             let hits = handle
-                .recall_hybrid_scoped_with(
-                    &emb,
-                    text.as_deref(),
-                    k,
-                    now_micros(),
-                    None,
-                    false,
-                    None,
-                    agent_scope,
-                    user_scope,
-                    None,
-                    &HybridOptions {
+                .recall_detailed(&mentedb::RecallRequest {
+                    query_text: text.as_deref(),
+                    agent: agent_scope,
+                    user: user_scope,
+                    options: HybridOptions {
                         record_access: true,
                         ..HybridOptions::default()
                     },
-                )
-                .map_err(engine("hybrid search"))?;
+                    ..mentedb::RecallRequest::new(&emb, k)
+                })
+                .map_err(engine("hybrid search"))?
+                .hits;
             let found: Vec<Value> = hits
                 .into_iter()
-                .filter_map(|(id, score)| {
-                    let node = handle.get_memory(id).ok()?;
+                .filter_map(|hit| {
+                    let node = handle.get_memory(hit.id).ok()?;
                     let mut j = memory_node_to_json(&node);
                     if let Value::Object(m) = &mut j {
-                        m.insert("score".into(), json!(score));
+                        m.insert("score".into(), json!(hit.score));
+                        m.insert("similarity".into(), json!(hit.similarity));
                     }
                     Some(j)
                 })

@@ -118,6 +118,7 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             tags: memory.tags.clone(),
             valid_from: None,
             valid_until: None,
+            event_time: None,
             context: None,
             provenance: Some(provenance.clone()),
         };

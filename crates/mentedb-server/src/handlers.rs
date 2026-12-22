@@ -114,28 +114,35 @@ pub async fn store_memory(
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0) as f32;
 
-    let node = MemoryNode {
-        id,
-        agent_id,
-        user_id: parse_optional_uuid(&req, "user_id")?
-            .map(UserId)
-            .unwrap_or_else(UserId::nil),
-        memory_type,
-        embedding,
-        content: content.clone(),
-        created_at: now,
-        accessed_at: now,
-        access_count: 0,
-        salience,
-        confidence,
-        space_id,
-        attributes,
-        tags,
-        valid_from: req.get("valid_from").and_then(|v| v.as_u64()),
-        valid_until: req.get("valid_until").and_then(|v| v.as_u64()),
-        context: None,
-        provenance: Some(parse_provenance(&req, agent_id, SourceKind::Api)?),
-    };
+    let node =
+        MemoryNode {
+            id,
+            agent_id,
+            user_id: parse_optional_uuid(&req, "user_id")?
+                .map(UserId)
+                .unwrap_or_else(UserId::nil),
+            memory_type,
+            embedding,
+            content: content.clone(),
+            created_at: now,
+            accessed_at: now,
+            access_count: 0,
+            salience,
+            confidence,
+            space_id,
+            attributes,
+            tags,
+            valid_from: req.get("valid_from").and_then(|v| v.as_u64()),
+            valid_until: req.get("valid_until").and_then(|v| v.as_u64()),
+            event_time: match req.get("event_time") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    ApiError::BadRequest("'event_time' must be microseconds".into())
+                })?),
+            },
+            context: None,
+            provenance: Some(parse_provenance(&req, agent_id, SourceKind::Api)?),
+        };
     let session_id = node.session_id().map(str::to_string);
 
     let handle = db.handle.clone();
@@ -236,7 +243,11 @@ pub async fn forget_memory(
 // ---------------------------------------------------------------------------
 
 /// Recalls memories matching an MQL query string.
+///
+/// Limited to the memories the caller may see: a token bound to an agent reads
+/// that agent's and the shared ones, and `agent_id` / `user_id` narrow it.
 pub async fn recall_memories(
+    agent: Option<Extension<AuthenticatedAgent>>,
     db: Db,
     Json(req): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -245,10 +256,15 @@ pub async fn recall_memories(
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::BadRequest("missing 'query' field".into()))?;
 
-    let window = db.recall(query).map_err(|e| {
-        error!("recall failed: {e}");
-        ApiError::Internal(format!("recall failed: {e}"))
-    })?;
+    let agent_scope =
+        crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
+    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let window = db
+        .recall_scoped(query, agent_scope, user_scope)
+        .map_err(|e| {
+            error!("recall failed: {e}");
+            ApiError::Internal(format!("recall failed: {e}"))
+        })?;
 
     let memory_count: usize = window.blocks.iter().map(|b| b.memories.len()).sum();
     Ok(Json(json!({
@@ -262,8 +278,13 @@ pub async fn recall_memories(
 // POST /v1/search
 // ---------------------------------------------------------------------------
 
-/// Searches for memories similar to a given embedding vector.
-pub async fn search_similar(db: Db, Json(req): Json<Value>) -> Result<impl IntoResponse, ApiError> {
+/// Searches for memories similar to a given embedding vector, among those the
+/// caller may see (see [`recall_memories`]).
+pub async fn search_similar(
+    agent: Option<Extension<AuthenticatedAgent>>,
+    db: Db,
+    Json(req): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
     let k = req.get("k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
     // Either a raw vector, or text the server embeds with its own embedder.
     let embedding = match req.get("query").and_then(|v| v.as_str()) {
@@ -271,14 +292,25 @@ pub async fn search_similar(db: Db, Json(req): Json<Value>) -> Result<impl IntoR
         _ => parse_embedding(&req, true)?,
     };
 
-    let results = db.recall_similar(&embedding, k).map_err(|e| {
-        error!("search failed: {e}");
-        ApiError::Internal(format!("search failed: {e}"))
-    })?;
+    let agent_scope =
+        crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
+    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let results = db
+        .recall_detailed(&mentedb::RecallRequest {
+            agent: agent_scope,
+            user: user_scope,
+            order: mentedb::RecallOrder::Similarity,
+            ..mentedb::RecallRequest::new(&embedding, k)
+        })
+        .map_err(|e| {
+            error!("search failed: {e}");
+            ApiError::Internal(format!("search failed: {e}"))
+        })?
+        .hits;
 
     let items: Vec<Value> = results
         .iter()
-        .map(|(id, score)| json!({ "id": id.to_string(), "score": score }))
+        .map(|h| json!({ "id": h.id.to_string(), "score": h.score, "similarity": h.similarity }))
         .collect();
 
     Ok(Json(json!({ "results": items })))
@@ -501,6 +533,9 @@ pub async fn process_turn(
                     "stored": false,
                     "context": context,
                     "cache_hit": r.cache_hit,
+                    "abstained": r.abstained,
+                    "pinned_ids": r.pinned_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                    "omitted_pins": omitted_pins_json(&r.omitted_pins),
                     "stored_ids": [],
                     "episodic_id": null,
                     "pain_warnings": r.pain_warnings.len(),
@@ -538,6 +573,14 @@ pub async fn process_turn(
 enum TurnOutcome {
     Full(mentedb::process_turn::ProcessTurnResult),
     RecallOnly(mentedb::process_turn::RecallContextResult),
+}
+
+/// Pinned memories a recall left out, each with the reason.
+pub(crate) fn omitted_pins_json(omitted: &[mentedb::injection::OmittedPin]) -> Vec<Value> {
+    omitted
+        .iter()
+        .map(|o| json!({ "id": o.id.to_string(), "reason": o.reason.as_str() }))
+        .collect()
 }
 
 fn turn_context_json(sm: &mentedb::context::ScoredMemory) -> Value {
@@ -605,6 +648,7 @@ async fn run_extraction(
             tags: memory.tags.clone(),
             valid_from: None,
             valid_until: None,
+            event_time: None,
             context: None,
             provenance: Some(provenance.clone()),
         };
@@ -835,6 +879,7 @@ pub(crate) fn memory_node_to_json_with(node: &MemoryNode, include_embedding: boo
         "space_id": node.space_id.to_string(),
         "valid_from": node.valid_from,
         "valid_until": node.valid_until,
+        "event_time": node.event_time,
         "attributes": attrs,
         "tags": node.tags,
         "provenance": provenance_to_json(node.provenance.as_ref()),
@@ -852,6 +897,7 @@ pub(crate) fn provenance_to_json(p: Option<&Provenance>) -> Value {
         None => Value::Null,
         Some(p) => json!({
             "session_id": p.session_id,
+            "position": p.position,
             "source": p.source.as_str(),
             "source_ref": p.source_ref,
             "written_by": p.written_by.to_string(),

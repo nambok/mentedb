@@ -749,3 +749,60 @@ async fn health_reports_the_crate_version() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 }
+
+/// A token bound to an agent reads that agent's memories and the shared ones,
+/// whichever read endpoint it uses.
+#[tokio::test]
+async fn an_agent_token_never_reads_another_agents_memories() {
+    let (app, _tmp) = build_app(true);
+    let token = |agent: &str| auth::create_token(JWT_SECRET, agent, false, 1);
+    let mut stored = Vec::new();
+    for (agent, text) in [(AGENT, "mine: kestrels"), (OTHER_AGENT, "theirs: kestrels")] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/memories",
+            Some(json!({ "agent_id": agent, "memory_type": "semantic", "content": text })),
+            Some(&token(agent)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        stored.push(body["id"].as_str().unwrap().to_string());
+    }
+    let mine = token(AGENT);
+    for query in [
+        "RECALL memories LIMIT 10",
+        "RECALL memories WHERE content ~> \"kestrels\" LIMIT 10",
+    ] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/recall",
+            Some(json!({ "query": query })),
+            Some(&mine),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["memory_count"], 1, "{query}: {body}");
+        assert!(!body["context"].as_str().unwrap().contains("theirs"));
+    }
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/search",
+        Some(json!({ "query": "kestrels", "k": 10 })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids_in(&body["results"]), [stored[0].clone()]);
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/recall",
+        Some(json!({ "query": "RECALL memories", "agent_id": OTHER_AGENT })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
