@@ -26,7 +26,31 @@ export interface RecallResult {
 
 export interface SearchResult {
   id: string;
+  /** Orders this result list. For `search` it is the cosine similarity. */
   score: number;
+  /** Cosine similarity to the query, the value to compare with a threshold. */
+  similarity?: number;
+}
+
+/** Options of `searchHybrid`. Anything unset keeps the engine's default. */
+export interface HybridSearchOptions {
+  /** Query text for the keyword side of the search. */
+  query?: string;
+  /** Limit to this agent's memories plus shared ones. */
+  agentId?: string;
+  /** Limit to this user's memories plus shared ones. */
+  userId?: string;
+  tags?: string[];
+  /** Weigh down memories of other projects. */
+  project?: string;
+  /** Recall what was known then, in microseconds since the Unix epoch. */
+  asOf?: number;
+  /** False turns off the small lift for turns beside a match. */
+  contextBoost?: boolean;
+  /** How much freshness and use count, 0 to 1. */
+  salienceWeight?: number;
+  /** Allow an empty result when nothing stands out. */
+  mayAbstain?: boolean;
 }
 
 export interface StoreOptions {
@@ -41,6 +65,11 @@ export interface StoreOptions {
   source?: string;
   /** A file path, URL or message id within the source. */
   sourceRef?: string;
+  /**
+   * When what the memory says happened or became true, in microseconds. Of
+   * two values of a fact, the one with the later event time is current.
+   */
+  eventTime?: number;
 }
 
 /**
@@ -49,6 +78,8 @@ export interface StoreOptions {
  */
 export interface Provenance {
   sessionId?: string | null;
+  /** Position of a conversation turn within its session, from 0. */
+  position?: number | null;
   source: string;
   sourceRef?: string | null;
   writtenBy: string;
@@ -66,6 +97,8 @@ export interface Memory {
   agentId: string;
   tags: string[];
   createdAt: number;
+  /** When what it says happened or became true, if given (microseconds). */
+  eventTime?: number | null;
   /** Absent for a memory written before provenance existed. */
   provenance?: Provenance | null;
 }

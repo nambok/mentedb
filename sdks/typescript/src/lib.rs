@@ -78,6 +78,39 @@ pub struct RecallResult {
 pub struct SearchResult {
     pub id: String,
     pub score: f64,
+    /// Cosine similarity to the query, the value to compare with a threshold.
+    pub similarity: Option<f64>,
+}
+
+fn search_results(hits: &[mentedb::RecallHit]) -> Vec<SearchResult> {
+    hits.iter()
+        .map(|h| SearchResult {
+            id: h.id.to_string(),
+            score: f64::from(h.score),
+            similarity: h.similarity.map(f64::from),
+        })
+        .collect()
+}
+
+/// Options of `searchHybrid`. Anything unset keeps the engine's default.
+#[napi(object)]
+#[derive(Default)]
+pub struct HybridSearchOptions {
+    /// Query text for the keyword side of the search.
+    pub query: Option<String>,
+    pub agent_id: Option<String>,
+    pub user_id: Option<String>,
+    pub tags: Option<Vec<String>>,
+    /// Weigh down memories of other projects.
+    pub project: Option<String>,
+    /// Recall what was known then, in microseconds since the Unix epoch.
+    pub as_of: Option<i64>,
+    /// False turns off the weak lift for turns beside a match.
+    pub context_boost: Option<bool>,
+    /// How much freshness and use count, 0 to 1.
+    pub salience_weight: Option<f64>,
+    /// Allow an empty result when nothing stands out.
+    pub may_abstain: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -88,6 +121,8 @@ pub struct SearchResult {
 #[napi(object)]
 pub struct JsProvenance {
     pub session_id: Option<String>,
+    /// Position of a conversation turn within its session, from 0.
+    pub position: Option<f64>,
     pub source: String,
     pub source_ref: Option<String>,
     pub written_by: String,
@@ -106,6 +141,8 @@ pub struct JsMemory {
     pub tags: Vec<String>,
     /// Microseconds since the Unix epoch.
     pub created_at: f64,
+    /// When what it says happened or became true, if given.
+    pub event_time: Option<f64>,
     /// None for a memory written before provenance existed.
     pub provenance: Option<JsProvenance>,
 }
@@ -113,6 +150,7 @@ pub struct JsMemory {
 fn provenance_to_js(p: &mentedb::Provenance) -> JsProvenance {
     JsProvenance {
         session_id: p.session_id.clone(),
+        position: p.position.map(|v| v as f64),
         source: p.source.as_str().to_string(),
         source_ref: p.source_ref.clone(),
         written_by: p.written_by.to_string(),
@@ -233,6 +271,8 @@ impl MenteDB {
     /// Store a memory and return its UUID. `session_id`, `source` (chat,
     /// file, api, mcp, import, or another name; default api) and
     /// `source_ref` are recorded as its provenance on the first write.
+    /// `event_time` (microseconds) is when what it says happened or became
+    /// true; of two values of a fact the later one is current.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -245,6 +285,7 @@ impl MenteDB {
         session_id: Option<String>,
         source: Option<String>,
         source_ref: Option<String>,
+        event_time: Option<i64>,
     ) -> Result<String> {
         let mt = parse_memory_type(&memory_type)?;
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
@@ -258,6 +299,7 @@ impl MenteDB {
         if let Some(t) = tags {
             node.tags = t;
         }
+        node.event_time = event_time.and_then(|v| u64::try_from(v).ok());
         let kind = source
             .filter(|s| !s.is_empty())
             .map(|s| mentedb::SourceKind::parse(&s))
@@ -285,6 +327,7 @@ impl MenteDB {
             agent_id: node.agent_id.to_string(),
             tags: node.tags.clone(),
             created_at: node.created_at as f64,
+            event_time: node.event_time.map(|v| v as f64),
             provenance: node.provenance.as_ref().map(provenance_to_js),
         })
     }
@@ -353,38 +396,55 @@ impl MenteDB {
     ) -> Result<Vec<SearchResult>> {
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
         let filter = provenance_filter(session_id, source);
-        let hits = if filter.is_empty() {
-            self.inner.recall_similar(&emb, k as usize)
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
-            self.inner.recall_hybrid_scoped_with(
-                &emb,
-                None,
-                k as usize,
-                now,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                &mentedb::HybridOptions {
-                    provenance: Some(&filter),
+        let out = self
+            .inner
+            .recall_detailed(&mentedb::RecallRequest {
+                order: mentedb::RecallOrder::Similarity,
+                options: mentedb::HybridOptions {
+                    provenance: (!filter.is_empty()).then_some(&filter),
                     ..Default::default()
                 },
-            )
-        }
-        .map_err(mente_err)?;
-        Ok(hits
-            .into_iter()
-            .map(|(id, score)| SearchResult {
-                id: id.to_string(),
-                score: score as f64,
+                ..mentedb::RecallRequest::new(&emb, k as usize)
             })
-            .collect())
+            .map_err(mente_err)?;
+        Ok(search_results(&out.hits))
+    }
+
+    /// Vector and keyword search ranked by relevance. Each result has its
+    /// `score`, which orders this list, and its cosine `similarity`.
+    #[napi]
+    pub fn search_hybrid(
+        &self,
+        embedding: Vec<f64>,
+        k: u32,
+        options: Option<HybridSearchOptions>,
+    ) -> Result<Vec<SearchResult>> {
+        let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
+        let o = options.unwrap_or_default();
+        let agent = o.agent_id.as_deref().map(parse_uuid).transpose()?;
+        let user = o.user_id.as_deref().map(parse_uuid).transpose()?;
+        let tags: Vec<&str> = o.tags.iter().flatten().map(String::as_str).collect();
+        let out = self
+            .inner
+            .recall_detailed(&mentedb::RecallRequest {
+                query_text: o.query.as_deref(),
+                at: o.as_of.and_then(|v| u64::try_from(v).ok()),
+                tags: (!tags.is_empty()).then_some(tags.as_slice()),
+                agent: agent.map(AgentId),
+                user: user.map(mentedb_core::types::UserId),
+                current_project: o.project.as_deref(),
+                options: mentedb::HybridOptions {
+                    record_access: true,
+                    context_boost: (o.context_boost == Some(false))
+                        .then_some(mentedb::ContextBoostConfig::OFF),
+                    salience_weight: o.salience_weight.map(|w| w as f32),
+                    may_abstain: o.may_abstain.unwrap_or(false),
+                    ..Default::default()
+                },
+                ..mentedb::RecallRequest::new(&emb, k as usize)
+            })
+            .map_err(mente_err)?;
+        Ok(search_results(&out.hits))
     }
 
     /// Create a typed, weighted edge between two memories.

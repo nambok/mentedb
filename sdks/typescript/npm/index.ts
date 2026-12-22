@@ -3,6 +3,7 @@ export { MemoryType, EdgeType } from './types';
 export type {
   RecallResult,
   SearchResult,
+  HybridSearchOptions,
   StoreOptions,
   ErasureReceipt,
   SessionErasureReceipt,

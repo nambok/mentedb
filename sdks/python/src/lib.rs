@@ -71,6 +71,7 @@ fn provenance_to_py(py: Python<'_>, p: Option<&mentedb::Provenance>) -> PyResult
     };
     let dict = pyo3::types::PyDict::new(py);
     dict.set_item("session_id", p.session_id.as_deref())?;
+    dict.set_item("position", p.position)?;
     dict.set_item("source", p.source.as_str())?;
     dict.set_item("source_ref", p.source_ref.as_deref())?;
     dict.set_item("written_by", p.written_by.to_string())?;
@@ -298,9 +299,12 @@ impl MenteDB {
     ///
     /// `session_id`, `source` (chat, file, api, mcp, import, or another
     /// name; default api) and `source_ref` are recorded as the memory's
-    /// provenance, once, on its first write.
+    /// provenance, once, on its first write. Without `agent_id` the memory
+    /// is shared: every agent sees it. `event_time` (microseconds) is
+    /// when what it says happened or became true; it decides which of two
+    /// values of a fact is the current one.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None))]
+    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None))]
     fn store(
         &self,
         content: &str,
@@ -312,6 +316,7 @@ impl MenteDB {
         session_id: Option<String>,
         source: Option<String>,
         source_ref: Option<String>,
+        event_time: Option<u64>,
     ) -> PyResult<String> {
         let db = self
             .db
@@ -320,7 +325,7 @@ impl MenteDB {
 
         let aid = match agent_id {
             Some(s) => parse_agent_id(s)?,
-            None => AgentId::new(),
+            None => AgentId::nil(),
         };
 
         let mt = parse_memory_type(memory_type)?;
@@ -345,6 +350,7 @@ impl MenteDB {
             node.accessed_at = ts;
             node.valid_from = Some(ts);
         }
+        node.event_time = event_time;
         let kind = source
             .filter(|s| !s.is_empty())
             .map(|s| mentedb::SourceKind::parse(&s))
@@ -402,6 +408,7 @@ impl MenteDB {
             .map(|(id, score)| SearchResult {
                 id: id.to_string(),
                 score,
+                similarity: Some(score),
             })
             .collect())
     }
@@ -475,13 +482,19 @@ impl MenteDB {
     /// Injection ready context for a turn: relevance selection, pins, and
     /// mode rules, exactly what get_injection_context serves in production.
     /// Returns a list of dicts with content, reason, and score.
-    #[pyo3(signature = (query, k = 8, agent_id = None, query_embedding = None))]
+    ///
+    /// With `report` the result is a dict instead: `items` (that list),
+    /// `omitted_pins` (pinned memories left out, with the reason) and
+    /// `abstained` (nothing relevant stood out). Pins are then bounded by
+    /// the configured count and size.
+    #[pyo3(signature = (query, k = 8, agent_id = None, query_embedding = None, report = false))]
     fn recall_for_injection(
         &self,
         query: &str,
         k: usize,
         agent_id: Option<&str>,
         query_embedding: Option<Vec<f32>>,
+        report: bool,
     ) -> PyResult<Py<PyAny>> {
         let db = self
             .db
@@ -509,10 +522,19 @@ impl MenteDB {
             user_id: None,
             current_project: None,
         };
-        let out = db.recall_for_injection(&iq).map_err(to_pyerr)?;
+        let out = if report {
+            db.recall_for_injection_report(&iq)
+        } else {
+            db.recall_for_injection(&iq)
+                .map(|items| mentedb::injection::InjectionReport {
+                    items,
+                    ..Default::default()
+                })
+        }
+        .map_err(to_pyerr)?;
         Python::attach(|py| {
             let list = pyo3::types::PyList::empty(py);
-            for c in out {
+            for c in &out.items {
                 let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("id", c.node.id.to_string())?;
                 dict.set_item("content", &c.node.content)?;
@@ -526,6 +548,20 @@ impl MenteDB {
                 let tags: Vec<&str> = c.node.tags.iter().map(|s| s.as_str()).collect();
                 dict.set_item("tags", tags)?;
                 list.append(dict)?;
+            }
+            if report {
+                let omitted = pyo3::types::PyList::empty(py);
+                for pin in &out.omitted_pins {
+                    let dict = pyo3::types::PyDict::new(py);
+                    dict.set_item("id", pin.id.to_string())?;
+                    dict.set_item("reason", pin.reason.as_str())?;
+                    omitted.append(dict)?;
+                }
+                let dict = pyo3::types::PyDict::new(py);
+                dict.set_item("items", list)?;
+                dict.set_item("omitted_pins", omitted)?;
+                dict.set_item("abstained", out.abstained)?;
+                return Ok(dict.into());
             }
             Ok(list.into())
         })
@@ -630,38 +666,73 @@ impl MenteDB {
         };
 
         let filter = provenance_filter(session_id, source);
-        let hits = if filter.is_empty() {
-            db.recall_similar_filtered(&embedding, k, tag_refs, time_range)
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
-            db.recall_hybrid_scoped_with(
-                &embedding,
-                None,
-                k,
-                now,
-                tag_refs,
-                false,
+        let out = db
+            .recall_detailed(&mentedb::RecallRequest {
+                tags: tag_refs,
                 time_range,
-                None,
-                None,
-                None,
-                &mentedb::HybridOptions {
-                    provenance: Some(&filter),
+                order: mentedb::RecallOrder::Similarity,
+                options: mentedb::HybridOptions {
+                    provenance: (!filter.is_empty()).then_some(&filter),
                     ..Default::default()
                 },
-            )
-        }
-        .map_err(to_pyerr)?;
-        Ok(hits
-            .into_iter()
-            .map(|(id, score)| SearchResult {
-                id: id.to_string(),
-                score,
+                ..mentedb::RecallRequest::new(&embedding, k)
             })
-            .collect())
+            .map_err(to_pyerr)?;
+        Ok(out.hits.iter().map(SearchResult::from_hit).collect())
+    }
+
+    /// Hybrid vector and keyword search, ranked by relevance, with each
+    /// result's cosine similarity beside its score.
+    ///
+    /// `context_boost` false turns off the weak lift for turns next to a
+    /// match; `salience_weight` (0 to 1) sets how much freshness and use
+    /// count; `may_abstain` lets the result be empty when nothing stands out
+    /// from unrelated memories. Unset keeps the engine's defaults.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (query, k=10, query_embedding=None, agent_id=None, user_id=None, tags=None, project=None, as_of=None, context_boost=None, salience_weight=None, may_abstain=false))]
+    fn search_hybrid(
+        &self,
+        query: &str,
+        k: usize,
+        query_embedding: Option<Vec<f32>>,
+        agent_id: Option<&str>,
+        user_id: Option<&str>,
+        tags: Option<Vec<String>>,
+        project: Option<&str>,
+        as_of: Option<u64>,
+        context_boost: Option<bool>,
+        salience_weight: Option<f32>,
+        may_abstain: bool,
+    ) -> PyResult<Vec<SearchResult>> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
+        let embedding = match query_embedding {
+            Some(v) => v,
+            None => self.embed(query)?,
+        };
+        let tag_strs: Vec<&str> = tags.iter().flatten().map(String::as_str).collect();
+        let out = db
+            .recall_detailed(&mentedb::RecallRequest {
+                query_text: Some(query),
+                at: as_of,
+                tags: (!tag_strs.is_empty()).then_some(tag_strs.as_slice()),
+                agent: agent_id.map(parse_agent_id).transpose()?,
+                user: user_id.map(parse_uuid).transpose()?.map(UserId),
+                current_project: project,
+                options: mentedb::HybridOptions {
+                    record_access: true,
+                    context_boost: (context_boost == Some(false))
+                        .then_some(mentedb::ContextBoostConfig::OFF),
+                    salience_weight,
+                    may_abstain,
+                    ..Default::default()
+                },
+                ..mentedb::RecallRequest::new(&embedding, k)
+            })
+            .map_err(to_pyerr)?;
+        Ok(out.hits.iter().map(SearchResult::from_hit).collect())
     }
 
     /// Ids of every memory written in `session_id` (by provenance), from
@@ -742,6 +813,7 @@ impl MenteDB {
             .map(|(id, score)| SearchResult {
                 id: id.to_string(),
                 score,
+                similarity: None,
             })
             .collect())
     }
@@ -3537,7 +3609,7 @@ impl MenteDB {
                             hash_embedding(&final_synthesis, 384)
                         };
                         let mut synth_node = MemoryNode::new(
-                            mentedb_core::types::AgentId::new(),
+                            AgentId::nil(),
                             MemoryType::Semantic,
                             final_synthesis,
                             synth_emb,
@@ -3583,7 +3655,11 @@ impl MenteDB {
 
         Ok(filtered_results
             .into_iter()
-            .map(|(id, score)| SearchResult { id, score })
+            .map(|(id, score)| SearchResult {
+                id,
+                score,
+                similarity: None,
+            })
             .collect())
     }
 
@@ -3666,6 +3742,7 @@ impl MenteDB {
             let tags: Vec<&str> = node.tags.iter().map(|s| s.as_str()).collect();
             dict.set_item("tags", tags)?;
             dict.set_item("created_at", node.created_at)?;
+            dict.set_item("event_time", node.event_time)?;
             dict.set_item(
                 "provenance",
                 provenance_to_py(py, node.provenance.as_ref())?,
@@ -3708,7 +3785,7 @@ impl MenteDB {
 
         let aid = match agent_id {
             Some(s) => parse_agent_id(s)?,
-            None => AgentId::new(),
+            None => AgentId::nil(),
         };
 
         // Collect all texts to embed (extracted memories + user turns)
@@ -3947,7 +4024,7 @@ impl MenteDB {
 
         let aid = match agent_id {
             Some(s) => parse_agent_id(s)?,
-            None => AgentId::new(),
+            None => AgentId::nil(),
         };
 
         // Phase 1: Parse all dicts and collect embed keys
@@ -4964,12 +5041,8 @@ impl MenteDB {
                         hash_embedding(&summary_text, 384)
                     };
 
-                    let mut node = MemoryNode::new(
-                        mentedb_core::types::AgentId::new(),
-                        MemoryType::Semantic,
-                        summary_text,
-                        emb,
-                    );
+                    let mut node =
+                        MemoryNode::new(AgentId::nil(), MemoryType::Semantic, summary_text, emb);
                     node.tags = vec!["community_summary".to_string(), community_tag];
                     node.confidence = 0.95;
                     let node_id = node.id;
@@ -5341,6 +5414,18 @@ impl RecallResult {
 struct SearchResult {
     id: String,
     score: f32,
+    /// Cosine similarity to the query, None when the search does not report it.
+    similarity: Option<f32>,
+}
+
+impl SearchResult {
+    fn from_hit(hit: &mentedb::RecallHit) -> Self {
+        Self {
+            id: hit.id.to_string(),
+            score: hit.score,
+            similarity: hit.similarity,
+        }
+    }
 }
 
 #[pymethods]

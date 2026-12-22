@@ -99,8 +99,12 @@ class MenteDB:
         session_id: str | None = None,
         source: str | None = None,
         source_ref: str | None = None,
+        event_time: int | None = None,
     ) -> str:
         """Store a memory and return its UUID.
+
+        Without ``agent_id`` the memory belongs to no agent and every agent
+        sees it. Pass one to keep it private to that agent.
 
         Optionally set created_at (microsecond timestamp) to place the memory
         at a specific point in time for temporal filtering.
@@ -110,12 +114,17 @@ class MenteDB:
         file path, URL or message id) are recorded as the memory's provenance
         when it is first written, and never change afterwards. See
         docs/PROVENANCE.md.
+
+        ``event_time`` (microsecond timestamp) is when what the memory says
+        happened or became true, when that differs from when it is stored. Of
+        two values of the same fact, the one with the later event time is the
+        current one.
         """
         if isinstance(memory_type, MemoryType):
             memory_type = memory_type.value
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
-            session_id, source, source_ref,
+            session_id, source, source_ref, event_time,
         )
 
     def recall(self, query: str):
@@ -145,13 +154,19 @@ class MenteDB:
 
     def recall_for_injection(self, query: str, k: int = 8,
                              agent_id: str | None = None,
-                             query_embedding: list[float] | None = None) -> list[dict]:
+                             query_embedding: list[float] | None = None,
+                             report: bool = False) -> list[dict] | dict:
         """Injection ready context for a turn: relevance, pins, mode rules.
 
         The same selection get_injection_context serves in production, with
         content, reason (relevant, pinned, mode_rule), score, and tags.
+
+        With ``report=True`` returns a dict: ``items`` (that list),
+        ``omitted_pins`` (pinned memories left out because they expired or
+        went over the limits, with the reason) and ``abstained`` (True when no
+        memory stood out from unrelated ones).
         """
-        return self._db.recall_for_injection(query, k, agent_id, query_embedding)
+        return self._db.recall_for_injection(query, k, agent_id, query_embedding, report)
 
     def recall_for_action(self, trigger: str, agent_id: str | None = None,
                           k: int = 6) -> list[dict]:
@@ -197,6 +212,26 @@ class MenteDB:
         ``source``.
         """
         return self._db.search_text(query, k, tags, after, before, session_id, source)
+
+    def search_hybrid(self, query: str, k: int = 10,
+                      query_embedding: list[float] | None = None,
+                      agent_id: str | None = None, user_id: str | None = None,
+                      tags: list[str] | None = None, project: str | None = None,
+                      as_of: int | None = None, context_boost: bool | None = None,
+                      salience_weight: float | None = None, may_abstain: bool = False):
+        """Vector and keyword search ranked by relevance.
+
+        Each result has ``score`` (orders this result list) and ``similarity``
+        (the cosine, the value to compare with a threshold). ``as_of`` recalls
+        what was known at that microsecond timestamp. ``context_boost=False``
+        turns off the weak lift for turns beside a match, ``salience_weight``
+        (0 to 1) sets how much freshness and use count, and ``may_abstain``
+        allows an empty result when nothing stands out.
+        """
+        return self._db.search_hybrid(
+            query, k, query_embedding, agent_id, user_id, tags, project, as_of,
+            context_boost, salience_weight, may_abstain,
+        )
 
     def search_multi(self, queries: list[str], k: int = 10, tags: list[str] | None = None,
                      before: int | None = None):

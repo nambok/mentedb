@@ -135,7 +135,8 @@ See [the memory tool guide](../../docs/MEMORY_TOOL.md) and
 | `new MenteDB(dataDir)` | Open or create a database at the given path. |
 | `store(options)` | Store a memory. Returns its UUID string. |
 | `recall(query)` | Recall memories via an MQL query. Returns `RecallResult`. |
-| `search(embedding, k)` | Vector similarity search. Returns `SearchResult[]`. |
+| `search(embedding, k)` | Vector similarity search. Returns `SearchResult[]`, each with its cosine as `score` and `similarity`. |
+| `searchHybrid(embedding, k, options?)` | Vector and keyword search ranked by relevance. `score` orders the results, `similarity` is the cosine. |
 | `relate(source, target, edgeType?, weight?)` | Create a typed edge between two memories. |
 | `processTurn(userMessage, assistantResponse?, turnId?, projectContext?, agentId?, sessionId?)` | **Primary API.** Process a conversation turn through the full cognitive pipeline. Returns `ProcessTurnResult` (context, stored ids, actions, sentiment, predictions, and more). |
 | `forget(memoryId)` | Remove a memory by ID. |

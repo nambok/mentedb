@@ -4,6 +4,7 @@ import {
   type StoreOptions,
   type RecallResult,
   type SearchResult,
+  type HybridSearchOptions,
   type ProcessTurnResult,
   type IngestResult,
   type ErasureReceipt,
@@ -116,6 +117,7 @@ export class MenteDB {
       sessionId,
       source,
       sourceRef,
+      eventTime,
     } = options;
     return this.native.store(
       content,
@@ -126,6 +128,7 @@ export class MenteDB {
       sessionId ?? null,
       source ?? null,
       sourceRef ?? null,
+      eventTime ?? null,
     );
   }
 
@@ -150,6 +153,19 @@ export class MenteDB {
    */
   search(embedding: number[], k: number = 10, filter: ProvenanceFilter = {}): SearchResult[] {
     return this.native.search(embedding, k, filter.sessionId ?? null, filter.source ?? null);
+  }
+
+  /**
+   * Vector and keyword search ranked by relevance. `score` orders the
+   * results; `similarity` is the cosine, the value to compare with a
+   * threshold.
+   */
+  searchHybrid(
+    embedding: number[],
+    k: number = 10,
+    options: HybridSearchOptions = {},
+  ): SearchResult[] {
+    return this.native.searchHybrid(embedding, k, options);
   }
 
   /** Create a typed, weighted edge between two memories. */
