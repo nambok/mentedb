@@ -57,6 +57,10 @@ CRITICAL RULES FOR COMPLETENESS:
 
 4. DISTINGUISH SIMILAR FACTS: When the conversation mentions similar but different things (e.g., two different locations, two different activities), make sure each gets its own memory with enough detail to tell them apart.
 
+5. KEEP WHO SAID IT: What the assistant wrote is not something the user said, decided or likes. Write it as the assistant's, and as the user's only when the user confirmed it:
+   ✗ "User plans to visit Lisbon in May" (the assistant suggested it and the user never agreed)
+   ✓ "Assistant suggested visiting Lisbon in May"
+
 5. PRESERVE SPECIFICS: NEVER summarize away specific numbers, names, titles, brands, amounts, or measurements. These are the details people ask about. Instead of:
    ✗ "User upgraded their laptop RAM" (missing the amount)
    ✓ "User upgraded their laptop RAM to 16GB"

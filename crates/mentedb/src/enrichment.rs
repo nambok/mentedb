@@ -105,12 +105,6 @@ pub async fn run_enrichment<J: LlmJudge>(
                 let batches = batch_conversations(&candidates, BATCH_MEMORIES);
 
                 for (batch_idx, batch) in batches.iter().enumerate() {
-                    let conversation = batch
-                        .iter()
-                        .map(|m| m.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n---\n");
-
                     let source_ids: Vec<mentedb_core::types::MemoryId> =
                         batch.iter().map(|m| m.id).collect();
 
@@ -133,11 +127,10 @@ pub async fn run_enrichment<J: LlmJudge>(
                         }
                     }
 
-                    for window in mentedb_core::text::split_windows(
-                        &conversation,
-                        enrichment_config.max_extraction_bytes,
-                    ) {
-                        match pipeline.process(window, &existing, embedder).await {
+                    let turns: Vec<&str> = batch.iter().map(|m| m.content.as_str()).collect();
+                    for window in extraction_windows(&turns, enrichment_config.max_extraction_bytes)
+                    {
+                        match pipeline.process(&window, &existing, embedder).await {
                             Ok(extraction_result) => {
                                 result.duplicates_skipped +=
                                     extraction_result.stats.rejected_duplicate;
@@ -452,6 +445,37 @@ const BATCH_MEMORIES: usize = 20;
 /// Stored memories compared with one batch for duplicates.
 const BATCH_NEIGHBORS: usize = 30;
 
+/// Join turns into texts of at most `max_bytes` for the extraction model,
+/// losing nothing. Turns stay whole where they fit. One that does not is cut,
+/// and every piece says again who was speaking, so the middle of a reply is
+/// never read as something the user said.
+fn extraction_windows(turns: &[&str], max_bytes: usize) -> Vec<String> {
+    const BETWEEN: &str = "\n---\n";
+    let mut windows: Vec<String> = Vec::new();
+    let mut add = |piece: String| match windows.last_mut() {
+        Some(w) if w.len() + BETWEEN.len() + piece.len() <= max_bytes => {
+            w.push_str(BETWEEN);
+            w.push_str(&piece);
+        }
+        _ => windows.push(piece),
+    };
+    for turn in turns {
+        if turn.len() <= max_bytes {
+            add((*turn).to_string());
+            continue;
+        }
+        let speaker = ["User: ", "Assistant: "]
+            .into_iter()
+            .find(|s| turn.starts_with(s))
+            .unwrap_or_default();
+        let room = max_bytes.saturating_sub(speaker.len()).max(1);
+        for piece in mentedb_core::text::split_windows(&turn[speaker.len()..], room) {
+            add(format!("{speaker}{piece}"));
+        }
+    }
+    windows
+}
+
 /// Split memories into batches.
 fn batch_conversations(memories: &[MemoryNode], batch_size: usize) -> Vec<Vec<MemoryNode>> {
     memories
@@ -530,4 +554,35 @@ fn consolidate_merge_groups(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::extraction_windows;
+
+    #[test]
+    fn a_cut_reply_still_says_who_was_speaking_and_loses_nothing() {
+        let reply = format!("Assistant: {}", "you could move to Oslo and. ".repeat(40));
+        let turns = [
+            "User: where should I live?",
+            reply.as_str(),
+            "User: no idea",
+        ];
+        let windows = extraction_windows(&turns, 200);
+        assert!(windows.len() > 3);
+        assert!(windows.iter().all(|w| w.len() <= 200));
+        assert!(
+            windows
+                .iter()
+                .flat_map(|w| w.split("\n---\n"))
+                .all(|p| p.starts_with("User: ") || p.starts_with("Assistant: "))
+        );
+        let said: String = windows
+            .iter()
+            .flat_map(|w| w.split("\n---\n"))
+            .filter_map(|p| p.strip_prefix("Assistant: "))
+            .collect();
+        assert_eq!(said, reply["Assistant: ".len()..]);
+        assert_eq!(extraction_windows(&["User: a", "User: b"], 200).len(), 1);
+    }
 }
