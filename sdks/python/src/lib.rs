@@ -719,7 +719,7 @@ impl MenteDB {
                 at: as_of,
                 tags: (!tag_strs.is_empty()).then_some(tag_strs.as_slice()),
                 agent: agent_id.map(parse_agent_id).transpose()?,
-                user: user_id.map(parse_uuid).transpose()?.map(UserId),
+                user: user_id.map(parse_uuid).transpose()?.map(mentedb_core::types::UserId),
                 current_project: project,
                 options: mentedb::HybridOptions {
                     record_access: true,
