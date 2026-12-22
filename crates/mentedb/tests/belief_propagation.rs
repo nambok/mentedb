@@ -312,10 +312,11 @@ impl EmbeddingProvider for BagOfWords {
 }
 
 #[test]
-fn process_turn_applies_the_propagation() {
+fn a_later_turn_does_not_discount_an_earlier_one() {
     // Store time inference is off, so the turn's explicit write inference
-    // pass is the only thing that can supersede the earlier turn and spread
-    // the drop.
+    // pass is the only thing that could supersede the earlier turn and spread
+    // a drop. A turn records what was said: a new value ranks above it at
+    // recall, it is not retired.
     let cfg = CognitiveConfig {
         write_inference: false,
         calibration_enabled: false,
@@ -328,7 +329,7 @@ fn process_turn_applies_the_propagation() {
     let mut earlier = MemoryNode::new(
         nil,
         MemoryType::Episodic,
-        "User: my favorite coffee order is a cortado\nAssistant: noted".into(),
+        "User: my favorite coffee order is a cortado".into(),
         Vec::new(),
     );
     earlier.created_at = now_us() - 1_000_000;
@@ -361,19 +362,7 @@ fn process_turn_applies_the_propagation() {
     db.process_turn(&input, &mut DeltaTracker::new()).unwrap();
 
     let earlier = db.get_memory(earlier_id).unwrap();
-    assert!(
-        earlier.valid_until.is_some(),
-        "the earlier turn is superseded"
-    );
-    assert!(
-        (earlier.confidence - 0.4).abs() < EPS,
-        "{}",
-        earlier.confidence
-    );
-    // 0.9 - 0.4 * 0.9 = 0.54.
-    let dep = confidence(&db, dep_id);
-    assert!(
-        (dep - 0.54).abs() < EPS,
-        "process_turn must apply the propagation, got {dep}"
-    );
+    assert!(earlier.valid_until.is_none(), "the earlier turn is kept");
+    assert!((earlier.confidence - 0.8).abs() < EPS);
+    assert!((confidence(&db, dep_id) - 0.9).abs() < EPS);
 }

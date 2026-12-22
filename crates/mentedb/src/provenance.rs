@@ -98,7 +98,8 @@ impl MenteDb {
     /// existing id (`existing` holds its page) takes the stored provenance,
     /// including none for a record written before provenance existed. A first
     /// write keeps the caller's, or stamps source `unspecified` written now by
-    /// the owning agent when the caller gave none.
+    /// the owning agent when the caller gave none. A new conversation turn also
+    /// gets its place in the session.
     pub(crate) fn settle_provenance(
         &self,
         node: &mut MemoryNode,
@@ -113,6 +114,7 @@ impl MenteDb {
                 if node.provenance.is_none() {
                     node.provenance = Some(Provenance::new(SourceKind::Unspecified, node.agent_id));
                 }
+                self.assign_position(node);
             }
         }
         Ok(())

@@ -968,17 +968,11 @@ fn test_consolidate_cluster_merges_memories() {
         "Consolidated memories should be Semantic type"
     );
 
-    // Source memories should be invalidated.
+    // The conversation the summary was made from stays recallable.
     let m1_after = db.get_memory(m1_id).unwrap();
     let m2_after = db.get_memory(m2_id).unwrap();
-    assert!(
-        m1_after.valid_until.is_some(),
-        "Source m1 should be invalidated"
-    );
-    assert!(
-        m2_after.valid_until.is_some(),
-        "Source m2 should be invalidated"
-    );
+    assert!(m1_after.valid_until.is_none(), "Source m1 should be kept");
+    assert!(m2_after.valid_until.is_none(), "Source m2 should be kept");
 
     // A new memory was created (count goes up by 1, since sources aren't deleted).
     assert_eq!(db.memory_count(), count_before + 1);
@@ -1490,6 +1484,13 @@ fn test_archival_batch_evaluation() {
     }
 }
 
+/// Removing faded conversation memories is opt in.
+fn removes_old_turns() -> mentedb::CognitiveConfig {
+    let mut config = mentedb::CognitiveConfig::default();
+    config.archival_config.remove_episodic = true;
+    config
+}
+
 /// End-to-end retention probe: the full lifecycle after the decay fix. Two
 /// memories are 40 days old; one keeps getting recalled, the other never is.
 /// Recall must keep the first alive (retrieval refreshes its decay clock) and
@@ -1501,7 +1502,7 @@ fn lifecycle_recalled_memories_survive_unused_are_retired() {
     use mentedb_consolidation::archival::ArchivalDecision;
 
     let dir = tempfile::tempdir().unwrap();
-    let db = MenteDb::open(dir.path()).unwrap();
+    let db = MenteDb::open_with_config(dir.path(), removes_old_turns()).unwrap();
 
     let day = 24 * 3600 * 1_000_000u64;
     let now = std::time::SystemTime::now()

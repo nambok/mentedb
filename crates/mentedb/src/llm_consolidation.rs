@@ -48,13 +48,17 @@ impl Default for ConsolidationParams {
 /// Tunables for LLM conflict detection (contradictions and supersessions).
 #[derive(Debug, Clone)]
 pub struct ConflictDetectionParams {
-    /// Minimum cosine similarity for two memories to be worth an LLM check.
+    /// Minimum true cosine similarity for two memories to be worth an LLM check.
     /// Below this they are unlikely to concern the same subject, so judging
-    /// them would only burn tokens.
+    /// them would only burn tokens. When the embedder is calibrated and puts
+    /// texts on one subject lower than this, its measured value is used: a
+    /// change told in other words is less similar than one in the same words.
     pub check_floor: f32,
-    /// At or above this similarity the pair is a near-identical duplicate and is
-    /// left to `consolidate_memories` (merge/dedup) rather than flagged as a
-    /// conflict. Genuine contradictions live in the band between the two.
+    /// At or above this similarity a pair that also says the same thing, word
+    /// for word apart from case and punctuation, is a duplicate and is left to
+    /// `consolidate_memories`. A pair this close with any differing word is
+    /// still judged: "the password is falcon" and "the password is heron" can
+    /// be nearly identical as vectors and contradict each other.
     pub near_identical: f32,
     /// Nearest neighbors fetched per candidate memory.
     pub top_k: usize,
@@ -173,7 +177,9 @@ impl MenteDb {
             let Ok(new_node) = self.get_memory(new_id) else {
                 continue;
             };
-            if new_node.is_invalidated() || new_node.embedding.is_empty() {
+            // Turns are sources: they are never merged into something else.
+            if new_node.is_invalidated() || new_node.embedding.is_empty() || new_node.is_raw_turn()
+            {
                 continue;
             }
             let new_scope = scope_key(&new_node.tags).map(|s| s.to_string());
@@ -181,7 +187,12 @@ impl MenteDb {
             // Gather same-agent, same-scope neighbors above the floor, plus the
             // new memory itself, into one cluster for the judge.
             let hits = self
-                .recall_similar(&new_node.embedding, params.top_k)
+                .nearest(
+                    &new_node.embedding,
+                    params.top_k + 1,
+                    Some(new_node.agent_id),
+                    Some(new_node.user_id),
+                )
                 .unwrap_or_default();
             let mut cluster: Vec<MemoryNode> = vec![new_node.clone()];
             let mut seen: std::collections::HashSet<MemoryId> = std::iter::once(new_id).collect();
@@ -195,6 +206,7 @@ impl MenteDb {
                 if cand.agent_id != new_node.agent_id
                     || cand.user_id != new_node.user_id
                     || cand.is_invalidated()
+                    || cand.is_raw_turn()
                     || scope_key(&cand.tags).map(|s| s.to_string()) != new_scope
                 {
                     continue;
@@ -342,10 +354,12 @@ impl MenteDb {
     }
 
     /// Invalidate `source` (recall-hidden, retained on disk) and record that
-    /// `survivor` was derived from it. Best effort: edge/invalidation failures
+    /// `survivor` was derived from it. A conversation turn stays recallable. Best effort: edge/invalidation failures
     /// do not abort the consolidation.
     fn hide_into(&self, survivor: MemoryId, source: MemoryId, now: u64) {
-        let _ = self.invalidate_memory(source, now);
+        if self.get_memory(source).is_ok_and(|n| !n.is_raw_turn()) {
+            let _ = self.invalidate_memory(source, now);
+        }
         let _ = self.relate(MemoryEdge {
             source: survivor,
             target: source,
@@ -365,17 +379,18 @@ impl MenteDb {
     /// tell a reworded duplicate from a real contradiction (both land in the
     /// high-similarity band), so the write-time heuristic no longer guesses; it
     /// produced ~0% precision. Here, for each candidate the engine gathers
-    /// same-agent, same-scope neighbors in the "similar but not identical" band
+    /// same-agent, same-scope neighbors above the similarity floor
     /// and asks the judge to read both texts:
     ///   - `Contradicts` becomes a `Contradicts` edge (both kept, flagged).
     ///   - `Supersedes` invalidates the loser and records a `Supersedes` edge.
     ///   - `Compatible` (or any judge/parse error) does nothing.
     ///
-    /// Near-identical duplicates are skipped and left to `consolidate_memories`.
+    /// Pairs that say the same thing in the same words are skipped and left to
+    /// `consolidate_memories`. Conversation turns are not judged.
     ///
-    /// Bounds work to `max_checks` LLM calls, fails soft per pair, and never
-    /// re-judges a pair that already carries a conflict edge. Returns the number
-    /// of conflict edges recorded.
+    /// Bounds work to `max_checks` LLM calls, most similar pairs first, fails
+    /// soft per pair, and never re-judges a pair that already carries a
+    /// conflict edge. Returns the number of conflict edges recorded.
     pub async fn detect_conflicts_with_llm<J: LlmJudge>(
         &self,
         candidate_ids: &[MemoryId],
@@ -388,24 +403,34 @@ impl MenteDb {
         }
 
         // Phase 1: gather unordered candidate pairs. Read-only; no lock is held
-        // across the later awaits because get_memory/recall_similar/graph each
+        // across the later awaits because get_memory/nearest/graph each
         // take and release their own lock.
-        let mut pairs: Vec<(MemoryNode, MemoryNode)> = Vec::new();
+        let floor = if self.calibration.is_some() {
+            params.check_floor.min(self.same_subject_floor())
+        } else {
+            params.check_floor
+        };
+        let mut found: Vec<(f32, MemoryNode, MemoryNode)> = Vec::new();
         let mut seen: std::collections::HashSet<(MemoryId, MemoryId)> =
             std::collections::HashSet::new();
-        'outer: for &cid in candidate_ids {
+        for &cid in candidate_ids {
             let Ok(node) = self.get_memory(cid) else {
                 continue;
             };
-            if node.is_invalidated() || node.embedding.is_empty() {
+            if node.is_invalidated() || node.embedding.is_empty() || node.is_raw_turn() {
                 continue;
             }
             let scope = scope_key(&node.tags).map(|s| s.to_string());
             let hits = self
-                .recall_similar(&node.embedding, params.top_k)
+                .nearest(
+                    &node.embedding,
+                    params.top_k + 1,
+                    Some(node.agent_id),
+                    Some(node.user_id),
+                )
                 .unwrap_or_default();
             for (nid, sim) in hits {
-                if nid == cid || sim < params.check_floor || sim >= params.near_identical {
+                if nid == cid || sim < floor {
                     continue;
                 }
                 let key = if cid < nid { (cid, nid) } else { (nid, cid) };
@@ -420,18 +445,22 @@ impl MenteDb {
                 if other.is_invalidated()
                     || other.agent_id != node.agent_id
                     || other.user_id != node.user_id
+                    || other.is_raw_turn()
                     || other.content == node.content
+                    || (sim >= params.near_identical && same_words(&other.content, &node.content))
                     || scope_key(&other.tags).map(|s| s.to_string()) != scope
                     || self.has_conflict_edge(cid, nid)
                 {
                     continue;
                 }
-                pairs.push((node.clone(), other));
-                if pairs.len() >= max_checks {
-                    break 'outer;
-                }
+                found.push((sim, node.clone(), other));
             }
         }
+        // The budget goes to the closest pairs, whichever memory they came from.
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.truncate(max_checks);
+        let pairs: Vec<(MemoryNode, MemoryNode)> =
+            found.into_iter().map(|(_, a, b)| (a, b)).collect();
         if pairs.is_empty() {
             return Ok(0);
         }
@@ -493,14 +522,18 @@ impl MenteDb {
                     })
                     .is_ok(),
                 Act::Supersede { winner, loser } => {
-                    let _ = self.invalidate_memory(loser, now);
+                    let at = match (self.get_memory(loser), self.get_memory(winner)) {
+                        (Ok(l), Ok(w)) => l.replaced_at(&w, now),
+                        _ => now,
+                    };
+                    let _ = self.invalidate_memory(loser, at);
                     self.relate(MemoryEdge {
                         source: winner,
                         target: loser,
                         edge_type: EdgeType::Supersedes,
                         weight: 1.0,
                         created_at: now,
-                        valid_from: None,
+                        valid_from: Some(at),
                         valid_until: None,
                         label: None,
                     })
@@ -555,13 +588,25 @@ impl MenteDb {
     }
 }
 
+/// Whether two texts are the same words in the same order, ignoring case and
+/// punctuation.
+fn same_words(a: &str, b: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    words(a) == words(b)
+}
+
 fn conflict_summary(n: &MemoryNode) -> MemorySummary {
     MemorySummary {
         id: n.id,
         content: n.content.clone(),
         memory_type: n.memory_type,
         confidence: n.confidence,
-        created_at: n.created_at,
+        created_at: n.effective_time(),
     }
 }
 
@@ -826,7 +871,7 @@ mod tests {
         // Loose bands so the hash-embedding neighbor qualifies as a candidate
         // (hash similarity is not semantic). The judge says they contradict.
         let params = ConflictDetectionParams {
-            check_floor: 0.0,
+            check_floor: -1.0,
             near_identical: 1.0,
             top_k: 6,
         };

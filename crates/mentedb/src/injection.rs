@@ -18,7 +18,12 @@
 //!   information the previous ones did not.
 //! - Type quotas: distilled knowledge first, verbatim episodic capped,
 //!   action notes never (they exist for distillation and session resume).
-//! - User-pinned `scope:always` memories bypass every quality gate.
+//! - User-pinned `scope:always` memories bypass every quality gate, but not
+//!   validity: an expired or replaced pin is not injected. The report form
+//!   ([`MenteDb::recall_for_injection_report`]) also bounds their total size
+//!   and names every pin it left out.
+//! - Silence is an answer: when no candidate stands out from what unrelated
+//!   memories would score, no relevant memories are returned.
 //! - Outcome learning: `record_injection_outcome` tracks shown vs used per
 //!   memory; chronically ignored memories are demoted at selection time and
 //!   used ones are reinforced.
@@ -31,6 +36,8 @@ use mentedb_core::types::{AgentId, MemoryId, UserId};
 use mentedb_storage::PageId;
 
 use crate::MenteDb;
+use crate::hosting::HybridOptions;
+use crate::recall::RecallRequest;
 
 /// Attribute key: how many times this memory was injected into a context.
 pub const ATTR_INJECTION_SHOWN: &str = "injection_shown";
@@ -142,6 +149,11 @@ pub struct InjectionConfig {
     /// a large rule set would otherwise load every rule inside one request.
     /// Rules past the cap are skipped for that request and load on later ones.
     pub mode_probe_load_budget: usize,
+    /// Most characters of pinned memories one report may carry. With the
+    /// count limit `CognitiveConfig::always_max`, this bounds what pins add to
+    /// a prompt. Pins the user made come first; pins that do not fit are named
+    /// in the report. Only the report form applies it.
+    pub pinned_max_chars: usize,
 }
 
 impl Default for InjectionConfig {
@@ -171,6 +183,7 @@ impl Default for InjectionConfig {
             mode_trigger_gate: 0.40,
             mode_rules_max: 4,
             mode_probe_load_budget: 256,
+            pinned_max_chars: 8000,
         }
     }
 }
@@ -223,6 +236,54 @@ pub struct InjectionCandidate {
     /// which are not score-ranked).
     pub score: f32,
     pub reason: SelectionReason,
+}
+
+/// Why a pinned memory was left out of a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinOmission {
+    /// Outside its validity window, or replaced by a newer memory.
+    NotCurrent,
+    /// Past the limit on the number of pins (`CognitiveConfig::always_max`).
+    TooMany,
+    /// It would not fit in `InjectionConfig::pinned_max_chars`.
+    TooLarge,
+}
+
+impl PinOmission {
+    /// Stable name for APIs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotCurrent => "not_current",
+            Self::TooMany => "too_many",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+/// A pinned memory that was not returned, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OmittedPin {
+    pub id: MemoryId,
+    pub reason: PinOmission,
+}
+
+/// The result of [`MenteDb::recall_for_injection_report`].
+#[derive(Default)]
+pub struct InjectionReport {
+    /// Selected memories: pinned, then mode rules, then relevant ones.
+    pub items: Vec<InjectionCandidate>,
+    /// Pinned memories this caller can see that were left out.
+    pub omitted_pins: Vec<OmittedPin>,
+    /// True when matches existed but none stood out from what unrelated
+    /// memories would score, so no relevant memory was returned.
+    pub abstained: bool,
+}
+
+/// The pins one recall may show and those it left out.
+#[derive(Default)]
+pub(crate) struct PinSelection {
+    pub(crate) pins: Vec<MemoryNode>,
+    pub(crate) omitted: Vec<OmittedPin>,
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -336,10 +397,103 @@ fn passes_tail_gate(idx: usize, cos: f32, best_cos: f32, cfg: &InjectionConfig) 
 impl MenteDb {
     /// Injection-ready context selection. See the module docs for the
     /// policy; this is the API client hooks should prefer over raw recall.
+    ///
+    /// Returns every current pinned memory whatever their total size, because
+    /// this form has no way to say what it left out. Use
+    /// [`Self::recall_for_injection_report`] to bound them.
     pub fn recall_for_injection(
         &self,
         query: &InjectionQuery<'_>,
     ) -> MenteResult<Vec<InjectionCandidate>> {
+        Ok(self.select_for_injection(query, false)?.items)
+    }
+
+    /// [`Self::recall_for_injection`] with pinned memories bounded in number
+    /// and size, every pin left out named with its reason, and whether recall
+    /// chose to return no relevant memory.
+    pub fn recall_for_injection_report(
+        &self,
+        query: &InjectionQuery<'_>,
+    ) -> MenteResult<InjectionReport> {
+        self.select_for_injection(query, true)
+    }
+
+    /// The pinned memories this scope can see. Expired and replaced pins are
+    /// always left out. With `bounded`, the count and size limits apply too:
+    /// pins the user made (`source:manual`) take the room first, then the
+    /// more salient, then the older. Kept pins stay in index order.
+    pub(crate) fn select_pins(
+        &self,
+        agent: Option<AgentId>,
+        user: Option<UserId>,
+        excluded: &HashSet<MemoryId>,
+        bounded: bool,
+    ) -> PinSelection {
+        let now = now_us();
+        let mut out = PinSelection::default();
+        for id in self.index.bitmap.query_tag("scope:always") {
+            if excluded.contains(&id) {
+                continue;
+            }
+            let Ok(node) = self.get_memory(id) else {
+                continue;
+            };
+            if !crate::agent_visible(node.agent_id, agent)
+                || !crate::user_visible(node.user_id, user)
+            {
+                continue;
+            }
+            if !node.is_valid_at(now) || self.hidden_by_edge(id, now, now) {
+                out.omitted.push(OmittedPin {
+                    id,
+                    reason: PinOmission::NotCurrent,
+                });
+                continue;
+            }
+            out.pins.push(node);
+        }
+        if !bounded {
+            return out;
+        }
+        let mut order: Vec<usize> = (0..out.pins.len()).collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (&out.pins[*a], &out.pins[*b]);
+            let own = |n: &MemoryNode| has_tag(n, "source:manual") || has_tag(n, "user_profile");
+            own(b)
+                .cmp(&own(a))
+                .then_with(|| b.salience.total_cmp(&a.salience))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+        let max_items = self.cognitive_config.always_max;
+        let max_chars = self.cognitive_config.injection_config.pinned_max_chars;
+        let (mut items, mut chars) = (0usize, 0usize);
+        let mut left_out: HashMap<MemoryId, PinOmission> = HashMap::new();
+        for i in order {
+            let node = &out.pins[i];
+            let size = node.content.chars().count();
+            if items >= max_items {
+                left_out.insert(node.id, PinOmission::TooMany);
+            } else if chars + size > max_chars {
+                left_out.insert(node.id, PinOmission::TooLarge);
+            } else {
+                items += 1;
+                chars += size;
+            }
+        }
+        out.pins.retain(|n| !left_out.contains_key(&n.id));
+        out.omitted.extend(
+            left_out
+                .into_iter()
+                .map(|(id, reason)| OmittedPin { id, reason }),
+        );
+        out
+    }
+
+    fn select_for_injection(
+        &self,
+        query: &InjectionQuery<'_>,
+        bounded_pins: bool,
+    ) -> MenteResult<InjectionReport> {
         let cfg = self.cognitive_config.injection_config.clone();
         let excluded: HashSet<MemoryId> = query.exclude_ids.iter().copied().collect();
         let session_tag = query.session_id.map(|s| format!("session:{s}"));
@@ -348,25 +502,28 @@ impl MenteDb {
         // production names the phase and how many memories it loaded.
         let t_start = std::time::Instant::now();
         // Candidate pool from hybrid recall.
-        let hits = self
-            .recall_hybrid_scoped_at_mode(
-                query.embedding,
-                query.query_text.filter(|_| cfg.use_lexical_leg),
-                cfg.candidate_pool,
-                now_us(),
-                None,
-                false,
-                None,
-                query.agent_id,
-                query.user_id,
-                query.current_project,
-            )
+        let recalled = self
+            .recall_detailed(&RecallRequest {
+                query_text: query.query_text.filter(|_| cfg.use_lexical_leg),
+                agent: query.agent_id,
+                user: query.user_id,
+                current_project: query.current_project,
+                options: HybridOptions {
+                    may_abstain: self.cognitive_config.abstention.enabled,
+                    ..HybridOptions::default()
+                },
+                ..RecallRequest::new(query.embedding, cfg.candidate_pool)
+            })
             .unwrap_or_default();
+        let abstained = recalled.abstained;
+        let hits = &recalled.hits;
 
         let t_hybrid = t_start.elapsed();
         let hybrid_hits = hits.len();
         let mut candidates: Vec<(MemoryNode, f32, f32)> = Vec::new();
-        for (id, score) in hits {
+        for hit in hits {
+            // The multipliers below act on a fraction of the best match.
+            let (id, score) = (hit.id, recalled.fraction_of_best(hit.score));
             if excluded.contains(&id) {
                 continue;
             }
@@ -410,7 +567,7 @@ impl MenteDb {
             {
                 adjusted *= cfg.own_agent_boost;
             }
-            let cos = cosine_similarity(query.embedding, &node.embedding);
+            let cos = hit.similarity.unwrap_or(0.0);
             candidates.push((node, adjusted, cos));
         }
 
@@ -427,8 +584,7 @@ impl MenteDb {
         };
 
         // Gates are relative to the query's own best cosine, never an absolute
-        // threshold, so they hold across embedders (RRF scores are rank
-        // compressed and useless for this; the raw cosine is not).
+        // threshold, so they hold across embedders.
         let best_cos = candidates.iter().map(|(_, _, c)| *c).fold(0.0f32, f32::max);
         candidates.retain(|(node, _, cos)| {
             cross_project_allowed(node, *cos, best_cos, query.current_project, &cfg)
@@ -436,7 +592,9 @@ impl MenteDb {
 
         candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let scores: Vec<f32> = candidates.iter().map(|(_, s, _)| *s).collect();
-        candidates.truncate(knee_cutoff(&scores, cfg.knee_gap_ratio));
+        // The head is trusted as ranked: a decisive gap inside it separates the
+        // best match from other good ones, not matches from noise.
+        candidates.truncate(knee_cutoff(&scores, cfg.knee_gap_ratio).max(cfg.tail_min_keep));
 
         // Semantic tail gate: beyond the trusted head, weak-cosine candidates
         // vanish instead of being carried to MMR, which would otherwise fill
@@ -654,24 +812,21 @@ impl MenteDb {
         // scanned every page on every injection call, which thrashed the
         // buffer pool against disk on large accounts.
         let t_selected = t_start.elapsed();
-        let mut pinned_loads = 0usize;
-        let mut result: Vec<InjectionCandidate> = Vec::new();
-        for mid in self.index.bitmap.query_tag("scope:always") {
-            if excluded.contains(&mid) {
-                continue;
-            }
-            pinned_loads += 1;
-            if let Ok(node) = self.get_memory(mid)
-                && crate::agent_visible(node.agent_id, query.agent_id)
-                && crate::user_visible(node.user_id, query.user_id)
-            {
-                result.push(InjectionCandidate {
-                    node,
-                    score: 0.0,
-                    reason: SelectionReason::Pinned,
-                });
-            }
+        let selection = self.select_pins(query.agent_id, query.user_id, &excluded, bounded_pins);
+        let pinned_loads = selection.pins.len() + selection.omitted.len();
+        let omitted_pins = selection.omitted;
+        if !omitted_pins.is_empty() {
+            tracing::debug!(omitted = omitted_pins.len(), "pinned memories left out");
         }
+        let mut result: Vec<InjectionCandidate> = selection
+            .pins
+            .into_iter()
+            .map(|node| InjectionCandidate {
+                node,
+                score: 0.0,
+                reason: SelectionReason::Pinned,
+            })
+            .collect();
         // Mode rules: standing directives bound to an activity rather than a
         // topic or a tool moment. "Longterm fixes only" must fire for "fix
         // the login timeout" even though they share no words; the turn's
@@ -787,7 +942,11 @@ impl MenteDb {
                 "slow injection recall"
             );
         }
-        Ok(result)
+        Ok(InjectionReport {
+            items: result,
+            omitted_pins,
+            abstained,
+        })
     }
 
     /// Record the outcome of an injection: every shown memory's exposure

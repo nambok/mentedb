@@ -84,7 +84,12 @@ fn restore_of_a_live_id_replaces_its_vector() {
     db.store(edited).unwrap();
 
     assert_eq!(top(&db, &axis(2)), Some(id), "found by the new vector");
-    assert_ne!(top(&db, &axis(0)), Some(id), "old vector no longer indexed");
+    // Nothing is near the old vector any more, the memory itself included.
+    let near_old = db.recall_similar(&axis(0), 10).unwrap();
+    assert!(
+        near_old.iter().all(|h| h.0 != id || h.1.abs() < 1e-3),
+        "old vector no longer indexed: {near_old:?}"
+    );
     let hits = db.recall_similar(&axis(2), 10).unwrap();
     assert_eq!(hits.iter().filter(|h| h.0 == id).count(), 1, "listed once");
     db.close().unwrap();

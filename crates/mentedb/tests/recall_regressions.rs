@@ -1,0 +1,740 @@
+//! Regressions in what recall returns and what the engine keeps. Every test
+//! here uses vectors of known cosine, so an assertion about similarity is
+//! exact and does not depend on an embedding model.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use mentedb::MenteDb;
+use mentedb::context::DeltaTracker;
+use mentedb::llm_consolidation::{ConflictDetectionParams, ConsolidationParams};
+use mentedb::process_turn::ProcessTurnInput;
+use mentedb_cognitive::llm::{LlmJudge, LlmJudgeError};
+use mentedb_consolidation::archival::ArchivalDecision;
+use mentedb_core::edge::EdgeType;
+use mentedb_core::error::MenteResult;
+use mentedb_core::memory::MemoryType;
+use mentedb_core::types::{AgentId, MemoryId, UserId};
+use mentedb_core::{MemoryEdge, MemoryNode};
+use mentedb_embedding::EmbeddingProvider;
+use mentedb_embedding::hash_provider::HashEmbeddingProvider;
+use mentedb_index::FusionConfig;
+
+const DIMS: usize = 256;
+const HOUR_US: u64 = 3_600_000_000;
+const DAY_US: u64 = 24 * HOUR_US;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+/// Deterministic unit vectors.
+struct Vectors(u64);
+
+impl Vectors {
+    fn random(&mut self) -> Vec<f32> {
+        let v = (0..DIMS)
+            .map(|_| {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % 20_001) as f32 / 10_000.0 - 1.0
+            })
+            .collect();
+        unit(v)
+    }
+
+    /// A unit vector whose cosine to the unit vector `q` is exactly `c`.
+    fn at(&mut self, q: &[f32], c: f32) -> Vec<f32> {
+        let r = self.random();
+        let d = dot(&r, q);
+        let across = unit(r.iter().zip(q).map(|(a, b)| a - d * b).collect());
+        q.iter()
+            .zip(&across)
+            .map(|(a, b)| c * a + (1.0 - c * c).sqrt() * b)
+            .collect()
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn unit(v: Vec<f32>) -> Vec<f32> {
+    let n = dot(&v, &v).sqrt();
+    v.into_iter().map(|x| x / n).collect()
+}
+
+fn open() -> (MenteDb, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (MenteDb::open(dir.path()).unwrap(), dir)
+}
+
+fn open_embedding() -> (MenteDb, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let embedder = Box::new(HashEmbeddingProvider::new(DIMS));
+    (
+        MenteDb::open_with_embedder(dir.path(), embedder).unwrap(),
+        dir,
+    )
+}
+
+fn fact(text: &str, embedding: Vec<f32>, age_us: u64) -> MemoryNode {
+    let mut n = MemoryNode::new(AgentId::nil(), MemoryType::Semantic, text.into(), embedding);
+    n.created_at = now() - age_us;
+    n.accessed_at = n.created_at;
+    n
+}
+
+fn put(db: &MenteDb, node: MemoryNode) -> MemoryId {
+    let id = node.id;
+    db.store(node).unwrap();
+    id
+}
+
+fn turn(user: &str, assistant: &str, turn_id: u64, session: &str) -> ProcessTurnInput {
+    ProcessTurnInput {
+        user_message: user.into(),
+        assistant_response: Some(assistant.into()),
+        turn_id,
+        project_context: None,
+        agent_id: None,
+        user_id: None,
+        session_id: Some(session.into()),
+    }
+}
+
+/// Bag of words, so texts that share words are close.
+struct BagOfWords;
+
+impl EmbeddingProvider for BagOfWords {
+    fn embed(&self, text: &str) -> MenteResult<Vec<f32>> {
+        let mut v = vec![0.0f32; DIMS];
+        for w in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+            let h = w
+                .bytes()
+                .fold(7usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+            v[h % DIMS] += 1.0;
+        }
+        Ok(unit(v))
+    }
+    fn embed_batch(&self, texts: &[&str]) -> MenteResult<Vec<Vec<f32>>> {
+        texts.iter().map(|t| self.embed(t)).collect()
+    }
+    fn dimensions(&self) -> usize {
+        DIMS
+    }
+    fn model_name(&self) -> &str {
+        "bag-of-words-test"
+    }
+}
+
+/// Counts how often it is asked and never acts.
+struct Counting(Arc<AtomicUsize>);
+
+impl LlmJudge for Counting {
+    async fn complete(&self, _system: &str, _user: &str) -> Result<String, LlmJudgeError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(r#"{"verdict":"compatible","reason":"x"}"#.into())
+    }
+}
+
+#[test]
+fn an_old_strong_match_beats_fresh_weak_ones() {
+    for magnitude_aware in [None, Some(false), Some(true)] {
+        for age_h in [6, 12, 24, 72, 168, 336, 24 * 365] {
+            let (mut db, _dir) = open();
+            if let Some(magnitude_aware) = magnitude_aware {
+                db.set_fusion(FusionConfig {
+                    magnitude_aware,
+                    ..Default::default()
+                });
+            }
+            let mut v = Vectors(42);
+            let q = v.random();
+            let gold = put(
+                &db,
+                fact(
+                    "production database password rotation happens on the first monday",
+                    v.at(&q, 0.90),
+                    age_h * HOUR_US,
+                ),
+            );
+            for i in 0..20 {
+                let e = v.at(&q, 0.30);
+                put(
+                    &db,
+                    fact(&format!("chatter item {i} alpha{i} beta{i}"), e, 0),
+                );
+            }
+            let hits = db
+                .recall_hybrid_at(
+                    &q,
+                    Some("when does password rotation happen"),
+                    10,
+                    now(),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(hits[0].0, gold, "{magnitude_aware:?}, {age_h}h old");
+        }
+    }
+}
+
+#[test]
+fn equal_matches_are_still_ordered_by_freshness() {
+    let (db, _dir) = open();
+    let q = Vectors(3).random();
+    let old = put(&db, fact("alpha one", q.clone(), 60 * DAY_US));
+    let fresh = put(&db, fact("beta two", q.clone(), 0));
+    let hits = db
+        .recall_hybrid_at(&q, None, 2, now(), None, None, None)
+        .unwrap();
+    assert_eq!([hits[0].0, hits[1].0], [fresh, old]);
+}
+
+#[test]
+fn similarity_recall_returns_true_cosines() {
+    let (db, _dir) = open();
+    let mut v = Vectors(99);
+    let q = v.random();
+    for i in 0..60u64 {
+        let c = 0.10 + 0.50 * (i as f32 / 60.0);
+        let e = v.at(&q, c);
+        put(
+            &db,
+            fact(&format!("note {i} delta{i}"), e, (60 - i) * DAY_US),
+        );
+    }
+    let hits = db.recall_similar(&q, 8).unwrap();
+    assert_eq!(hits.len(), 8);
+    for (id, score) in &hits {
+        let real = dot(&q, &db.get_memory(*id).unwrap().embedding);
+        assert!((score - real).abs() < 1e-3, "reported {score}, real {real}");
+    }
+    assert!(hits.windows(2).all(|w| w[0].1 >= w[1].1));
+}
+
+#[tokio::test]
+async fn similar_pairs_reach_the_conflict_and_consolidation_judges() {
+    for c in [0.9f32, 0.85] {
+        let (db, _dir) = open();
+        let mut v = Vectors(7);
+        let q = v.random();
+        for i in 0..40 {
+            let e = v.random();
+            put(&db, fact(&format!("filler {i} gamma{i}"), e, 0));
+        }
+        let e = v.at(&q, c);
+        put(
+            &db,
+            fact("the invoice service runs on postgres in ohio", e, 0),
+        );
+        let new = put(
+            &db,
+            fact(
+                "billing moved everything over to sqlite last week",
+                q.clone(),
+                0,
+            ),
+        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        db.detect_conflicts_with_llm(
+            &[new],
+            Counting(asked.clone()),
+            &ConflictDetectionParams::default(),
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "conflict judge at {c}");
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let _ = db
+            .consolidate_memories(
+                &[new],
+                Counting(asked.clone()),
+                &ConsolidationParams::default(),
+            )
+            .await;
+        assert!(asked.load(Ordering::SeqCst) >= 1, "consolidation at {c}");
+    }
+}
+
+// "The password is falcon" and "the password is heron" can be nearly one
+// vector and still contradict. Only the same words are a duplicate.
+#[tokio::test]
+async fn nearly_identical_vectors_with_different_words_are_judged() {
+    for (other, expected) in [
+        ("office wifi password: heron", 1),
+        ("The office wifi password is falcon!", 0),
+    ] {
+        let (db, _dir) = open();
+        let mut v = Vectors(11);
+        let q = v.random();
+        let e = v.at(&q, 0.999);
+        put(&db, fact("the office wifi password is falcon", e, 0));
+        let mut new = fact(other, q.clone(), 0);
+        // Past the write path, which would merge the duplicate itself.
+        new.memory_type = MemoryType::Reasoning;
+        let new = db.store_batch(vec![new]).unwrap()[0];
+        let asked = Arc::new(AtomicUsize::new(0));
+        db.detect_conflicts_with_llm(
+            &[new],
+            Counting(asked.clone()),
+            &ConflictDetectionParams::default(),
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), expected, "{other}");
+    }
+}
+
+#[test]
+fn a_new_value_replaces_an_old_one_behind_many_fresh_memories() {
+    for fresh in [5usize, 19, 30, 60] {
+        let (db, _dir) = open();
+        let mut v = Vectors(5);
+        let q = v.random();
+        let e = v.at(&q, 0.95);
+        let old = put(
+            &db,
+            fact("the main office wifi password is falcon", e, 14 * DAY_US),
+        );
+        for i in 0..fresh {
+            let e = v.at(&q, 0.30);
+            put(
+                &db,
+                fact(&format!("chatter item {i} alpha{i} beta{i}"), e, 0),
+            );
+        }
+        let new = put(
+            &db,
+            fact("the main office wifi password is heron", q.clone(), 0),
+        );
+        assert!(
+            db.get_memory(old).unwrap().is_invalidated(),
+            "{fresh} fresh memories"
+        );
+        let hits = db.recall_similar(&q, 3).unwrap();
+        assert_eq!(hits[0].0, new);
+        assert!(hits.iter().all(|(id, _)| *id != old));
+    }
+}
+
+#[test]
+fn another_owners_memories_do_not_crowd_out_the_callers_own() {
+    let (db, _dir) = open();
+    let mut v = Vectors(21);
+    let q = v.random();
+    let (mine, theirs) = (AgentId::new(), AgentId::new());
+    let mut own = fact("my note about kestrels", v.at(&q, 0.5), 0);
+    own.agent_id = mine;
+    let own = put(&db, own);
+    let others: Vec<MemoryNode> = (0..300)
+        .map(|i| {
+            let e = v.at(&q, 0.9);
+            let mut n = fact(&format!("their note {i} kestrels"), e, 0);
+            n.agent_id = theirs;
+            n
+        })
+        .collect();
+    db.store_batch(others).unwrap();
+    let hits = db
+        .recall_hybrid_scoped_at_mode(
+            &q,
+            Some("kestrels"),
+            5,
+            now(),
+            None,
+            false,
+            None,
+            Some(mine),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [own]);
+}
+
+#[test]
+fn vector_queries_skip_replaced_memories_and_filter_before_the_limit() {
+    let (db, _dir) = open();
+    let mut v = Vectors(8);
+    let q = v.random();
+    let e = v.at(&q, 0.99);
+    let old = put(&db, fact("deploy window is friday", e, DAY_US));
+    let new = fact("deploys go out tuesdays", v.at(&q, 0.9), 0);
+    let new_id = new.id;
+    db.supersede_memory(old, new, now()).unwrap();
+    let e = v.at(&q, 0.4);
+    let mut rule = fact("ask before a deploy", e, 0);
+    rule.memory_type = MemoryType::Procedural;
+    let rule = put(&db, rule);
+
+    let near = q
+        .iter()
+        .map(|x| format!("{x:.6}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ids = |mql: String| -> Vec<MemoryId> {
+        db.query(&mql)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.memory.id)
+            .collect()
+    };
+    assert_eq!(
+        ids(format!("RECALL memories NEAR [{near}] LIMIT 1")),
+        [new_id]
+    );
+    assert_eq!(
+        ids(format!(
+            "RECALL memories WHERE type = procedural NEAR [{near}] LIMIT 1"
+        )),
+        [rule]
+    );
+}
+
+#[test]
+fn tag_queries_return_tagged_memories() {
+    let (db, _dir) = open();
+    let mut v = Vectors(8);
+    let mut n = fact("tagged", v.random(), 0);
+    n.tags = vec!["topic".into()];
+    let id = put(&db, n);
+    let e = v.random();
+    put(&db, fact("not tagged", e, 0));
+    let got = db
+        .query("RECALL memories WHERE tag = \"topic\" LIMIT 5")
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].memory.id, id);
+}
+
+#[test]
+fn recall_as_of_the_past_sees_what_was_known_then() {
+    let (db, _dir) = open();
+    let mut v = Vectors(13);
+    let q = v.random();
+    let e = v.at(&q, 0.9);
+    let old = put(&db, fact("editor of choice is vim", e, 10 * DAY_US));
+    let e = v.at(&q, 0.8);
+    let new = put(&db, fact("switched over to helix", e, DAY_US));
+    // An edge as earlier releases wrote it: no start of its own.
+    db.relate(MemoryEdge {
+        source: new,
+        target: old,
+        edge_type: EdgeType::Supersedes,
+        weight: 1.0,
+        created_at: now() - DAY_US,
+        valid_from: None,
+        valid_until: None,
+        label: None,
+    })
+    .unwrap();
+    let at = |t: u64| -> Vec<MemoryId> {
+        db.recall_similar_at(&q, 5, t)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.0)
+            .collect()
+    };
+    assert_eq!(at(now()), [new]);
+    assert_eq!(at(now() - 5 * DAY_US), [old]);
+    assert!(at(now() - 20 * DAY_US).is_empty());
+}
+
+#[test]
+fn a_cache_hit_still_returns_pins_and_drops_replaced_and_private_memories() {
+    let (db, _dir) = open_embedding();
+    let embed = |t: &str| db.embed_text(t).unwrap().unwrap();
+    let topic = "tell me about the release train schedule";
+    let (me, other) = (UserId::new(), UserId::new());
+
+    let mut pin = fact("always answer in French", embed("always answer"), 0);
+    pin.tags = vec!["scope:always".into()];
+    let pin = put(&db, pin);
+    let live = put(
+        &db,
+        fact(
+            "release train schedule is weekly",
+            embed("release train schedule is weekly"),
+            0,
+        ),
+    );
+    let gone = put(
+        &db,
+        fact(
+            "release train schedule was monthly before",
+            embed("release train schedule was monthly before"),
+            0,
+        ),
+    );
+    db.invalidate_memory(gone, now()).unwrap();
+    let mut private = fact(
+        "release train schedule, private note",
+        embed("release train schedule, private note"),
+        0,
+    );
+    private.user_id = other;
+    let private = put(&db, private);
+    db.pre_assemble_speculative(vec![topic.to_string()], |t| {
+        Some((
+            "cached".to_string(),
+            vec![live, gone, private],
+            Some(embed(t)),
+        ))
+    });
+
+    let mut input = turn(topic, "", 1, "s");
+    input.user_id = Some(me.0);
+    let out = db
+        .recall_turn_context(&input, &mut DeltaTracker::default())
+        .unwrap();
+    assert!(out.cache_hit);
+    let ids: Vec<MemoryId> = out.context.iter().map(|s| s.memory.id).collect();
+    assert!(ids.contains(&live) && ids.contains(&pin), "{ids:?}");
+    assert!(!ids.contains(&gone) && !ids.contains(&private), "{ids:?}");
+}
+
+#[test]
+fn what_the_assistant_said_is_found_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MenteDb::open_with_embedder(dir.path(), Box::new(BagOfWords)).unwrap();
+    let question = "could you suggest somewhere for a long weekend with small children, we \
+                    like beaches, short drives, quiet evenings and good vegetarian food";
+    let out = db
+        .process_turn(
+            &turn(question, "Try the Hotel Miramar in Cadaques", 1, "s1"),
+            &mut DeltaTracker::default(),
+        )
+        .unwrap();
+    assert_eq!(out.stored_ids.len(), 2);
+    assert_eq!(out.episodic_id, Some(out.stored_ids[0]));
+    let q = db.embed_text("Hotel Miramar in Cadaques").unwrap().unwrap();
+    let hits = db.recall_similar(&q, 2).unwrap();
+    let best = db.get_memory(hits[0].0).unwrap();
+    assert_eq!(best.id, out.stored_ids[1]);
+    assert!(best.content.contains("Miramar") && !best.content.contains("weekend"));
+}
+
+#[test]
+fn turns_do_not_replace_each_other() {
+    let (db, _dir) = open_embedding();
+    let mut delta = DeltaTracker::default();
+    for (i, said) in [
+        "i went running in the park on monday",
+        "i went running in the park on tuesday",
+        "ok",
+        "ok",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = format!("noted, entry {i}");
+        db.process_turn(
+            &turn(said, &reply, i as u64 + 1, &format!("s{i}")),
+            &mut delta,
+        )
+        .unwrap();
+    }
+    let turns: Vec<MemoryNode> = db
+        .memory_ids()
+        .into_iter()
+        .map(|id| db.get_memory(id).unwrap())
+        .filter(|m| m.memory_type == MemoryType::Episodic)
+        .collect();
+    assert_eq!(turns.len(), 8);
+    assert!(turns.iter().all(|t| t.valid_until.is_none()));
+}
+
+#[test]
+fn summaries_and_time_leave_the_original_turns_in_place() {
+    let (db, _dir) = open();
+    let mut v = Vectors(17);
+    let q = v.random();
+    let ids: Vec<MemoryId> = (0..3)
+        .map(|i| {
+            let mut n = fact(
+                [
+                    "we talked through where the picnic could be held",
+                    "somebody offered to bring blankets and lemonade",
+                    "rain is likely, so a covered spot by the lake",
+                ][i],
+                v.at(&q, 0.97),
+                400 * DAY_US,
+            );
+            n.memory_type = MemoryType::Episodic;
+            n.tags = vec!["turn".into(), "scope:project:garden".into()];
+            n.access_count = 5;
+            n.salience = 0.0;
+            put(&db, n)
+        })
+        .collect();
+    let clusters = db.find_consolidation_candidates(2, 0.85).unwrap();
+    assert_eq!(clusters.len(), 1);
+    let summary = db.consolidate_cluster(&clusters[0].memories).unwrap();
+    let recalled: Vec<MemoryId> = db
+        .recall_similar(&q, 10)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.0)
+        .collect();
+    for id in &ids {
+        assert!(recalled.contains(id), "turn hidden by its summary");
+        let decision = db.evaluate_archival(&db.get_memory(*id).unwrap());
+        assert_eq!(decision, ArchivalDecision::Keep);
+    }
+    assert!(
+        db.get_memory(summary)
+            .unwrap()
+            .tags
+            .contains(&"scope:project:garden".to_string())
+    );
+    // Maintenance does not summarize the same turns again.
+    assert!(
+        db.find_consolidation_candidates(2, 0.85)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// The next question is answered from the cache of predicted topics. A value
+// replaced since the cache was filled must not come from there.
+#[test]
+fn a_replaced_fact_does_not_come_back_from_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MenteDb::open_with_embedder(dir.path(), Box::new(BagOfWords)).unwrap();
+    let store = |text: &str, age| {
+        let mut n = fact(text, db.embed_text(text).unwrap().unwrap(), age);
+        n.agent_id = AgentId::nil();
+        put(&db, n)
+    };
+    let old = store("my favorite coffee is a cortado", DAY_US);
+    let question = "what is my favorite coffee";
+    db.pre_assemble_speculative(vec![question.to_string()], |t| {
+        Some((
+            "my favorite coffee is a cortado".to_string(),
+            vec![old],
+            db.embed_text(t).unwrap(),
+        ))
+    });
+    let new = store("my favorite coffee is a flat white", 0);
+    assert!(db.get_memory(old).unwrap().is_invalidated());
+
+    let out = db
+        .process_turn(&turn(question, "", 1, "s1"), &mut DeltaTracker::default())
+        .unwrap();
+    let ids: Vec<MemoryId> = out.context.iter().map(|s| s.memory.id).collect();
+    assert!(ids.contains(&new), "{ids:?}");
+    assert!(!ids.contains(&old), "{ids:?}");
+}
+
+#[test]
+fn removing_either_half_of_a_turn_removes_the_turn() {
+    for (half, erase) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (db, _dir) = open_embedding();
+        let mut delta = DeltaTracker::default();
+        let out = db
+            .process_turn(
+                &turn("my locker code is 4821", "saved 4821", 1, "s1"),
+                &mut delta,
+            )
+            .unwrap();
+        db.process_turn(&turn("what a day", "indeed it was", 2, "s1"), &mut delta)
+            .unwrap();
+        let id = *out.stored_ids.get(half).unwrap_or(&out.stored_ids[0]);
+        if erase {
+            db.erase(id, Default::default()).unwrap();
+        } else {
+            db.forget(id).unwrap();
+        }
+        let left: Vec<String> = db
+            .memory_ids()
+            .into_iter()
+            .map(|id| db.get_memory(id).unwrap().content)
+            .collect();
+        assert!(!left.is_empty());
+        assert!(left.iter().all(|c| !c.contains("4821")), "{left:?}");
+    }
+}
+
+// A change told in other words shares no sentence with the old value and
+// often matches the question a little less well. Both are months old, so age
+// says nothing; what counts is which was said last.
+#[test]
+fn a_change_told_in_other_words_comes_before_the_old_value() {
+    let (db, _dir) = open();
+    let mut v = Vectors(23);
+    let q = v.random();
+    for i in 0..30 {
+        let e = v.random();
+        put(&db, fact(&format!("filler {i} gamma{i}"), e, 90 * DAY_US));
+    }
+    let old = v.at(&q, 0.80);
+    let new = unit(old.iter().zip(&q).map(|(o, q)| o - 0.08 * q).collect());
+    // As close to the question, from the other side, so not close to `old`.
+    let other = unit(q.iter().zip(&old).map(|(q, o)| 1.56 * q - o).collect());
+    let old = put(
+        &db,
+        fact("Dr Osei runs the Larkspur clinic", old, 100 * DAY_US),
+    );
+    let new = put(
+        &db,
+        fact(
+            "Brandt took over from the doctor in charge",
+            new,
+            60 * DAY_US,
+        ),
+    );
+    // About as relevant and newer still, but on another subject.
+    let other = put(&db, fact("parking behind the hall", other, 50 * DAY_US));
+    let hits: Vec<MemoryId> = db
+        .recall_hybrid_at(&q, None, 10, now(), None, None, None)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.0)
+        .collect();
+    let place = |id| hits.iter().position(|h| *h == id).unwrap();
+    assert!(place(new) < place(old), "{hits:?}");
+    assert!(place(old) < place(other), "{hits:?}");
+}
+
+// A small budget goes to the closest pairs, not to whichever memory is first.
+#[tokio::test]
+async fn the_conflict_budget_goes_to_the_closest_pairs() {
+    struct Reading(Arc<std::sync::Mutex<Vec<String>>>);
+    impl LlmJudge for Reading {
+        async fn complete(&self, _system: &str, user: &str) -> Result<String, LlmJudgeError> {
+            self.0.lock().unwrap().push(user.to_string());
+            Ok(r#"{"verdict":"compatible","reason":"x"}"#.into())
+        }
+    }
+    let (db, _dir) = open();
+    let mut v = Vectors(29);
+    let (a, b) = (v.random(), v.random());
+    let (far, near) = (v.at(&a, 0.91), v.at(&b, 0.97));
+    put(&db, fact("the ferry leaves from pier nine", far, 0));
+    put(&db, fact("lunch is served in the east hall", near, 0));
+    let first = put(&db, fact("boats moved to another dock", a, 0));
+    let second = put(&db, fact("the kitchen now serves upstairs", b, 0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    db.detect_conflicts_with_llm(
+        &[first, second],
+        Reading(seen.clone()),
+        &ConflictDetectionParams::default(),
+        1,
+    )
+    .await
+    .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("upstairs"), "{seen:?}");
+}

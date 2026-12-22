@@ -488,6 +488,7 @@ fn test_knowledge_lifecycle() {
 
     // Archival pipeline
     let pipeline = ArchivalPipeline::new(ArchivalConfig {
+        remove_episodic: true,
         min_age_us: 20 * DAY_US,
         max_salience: 0.1,
         min_access_count: 2,

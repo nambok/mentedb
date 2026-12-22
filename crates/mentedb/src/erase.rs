@@ -524,6 +524,14 @@ impl MenteDb {
                     }
                 }
             }
+            // A turn is stored as two memories and removed as one.
+            for (m, reason) in order.clone() {
+                if let Some(other) = self.other_half(m)
+                    && chosen.insert(other)
+                {
+                    order.push((other, reason));
+                }
+            }
             let roots: Vec<MemoryId> = order.iter().map(|(m, _)| *m).collect();
             for r in roots {
                 for d in bfs(r, &derived_into) {
@@ -609,6 +617,7 @@ impl MenteDb {
     fn erase_one(&self, node: &MemoryNode, erasing: &HashSet<MemoryId>) -> MenteResult<usize> {
         let id = node.id;
         let scrubbed = self.index.erase_memory(id, node, erasing);
+        self.drop_session_line(node);
         if self
             .scope_counts_ready
             .load(std::sync::atomic::Ordering::Relaxed)

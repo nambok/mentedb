@@ -4,9 +4,11 @@
 //! implements the full conversation-turn pipeline used by MCP servers,
 //! cloud APIs, and any other client. The steps are:
 //!
-//! 1. Embed query + retrieve context (speculative cache → hybrid search)
+//! 1. Embed query + retrieve context (hybrid search, with memories the
+//!    speculative cache expected as extra candidates, plus pinned memories)
 //! 2. Check pain signals
-//! 3. Store episodic memory (with write inference)
+//! 3. Store what the user said and what the assistant answered as two
+//!    memories (with write inference)
 //! 4. Detect actions, proactive recall, corrections, sentiment
 //! 5. Detect phantoms + stream contradiction check
 //! 6. Update trajectory + ghost memories
@@ -32,6 +34,23 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::MenteDb;
+use crate::hosting::HybridOptions;
+use crate::injection::OmittedPin;
+use crate::recall::RecallRequest;
+
+/// Matches recalled for one turn, beside pinned memories.
+const TURN_CONTEXT_MATCHES: usize = 10;
+/// Score a pinned memory carries in turn context. It is not a match score.
+const PINNED_CONTEXT_SCORE: f32 = 0.85;
+
+/// What one turn's retrieval found.
+struct TurnContext {
+    context: Vec<ScoredMemory>,
+    pinned_ids: Vec<MemoryId>,
+    omitted_pins: Vec<OmittedPin>,
+    abstained: bool,
+    cache_hit: bool,
+}
 
 /// Input for a single conversation turn.
 #[derive(Debug, Clone)]
@@ -85,9 +104,11 @@ pub struct ProactiveRecall {
 pub struct ProcessTurnResult {
     /// Retrieved context memories (scored and ranked).
     pub context: Vec<ScoredMemory>,
-    /// IDs of newly stored memories this turn.
+    /// IDs of newly stored memories this turn: what the user said, then what
+    /// the assistant answered.
     pub stored_ids: Vec<MemoryId>,
-    /// The episodic memory ID for this turn.
+    /// The memory of what the user said this turn (of the assistant's answer
+    /// when the user message is empty).
     pub episodic_id: Option<MemoryId>,
     /// Pain warnings triggered by the user message.
     pub pain_warnings: Vec<PainWarning>,
@@ -136,6 +157,13 @@ pub struct RecallContextResult {
     pub delta_added: Vec<MemoryId>,
     /// Delta: memory IDs removed since last turn.
     pub delta_removed: Vec<MemoryId>,
+    /// Which of `context` are pinned memories rather than matches.
+    pub pinned_ids: Vec<MemoryId>,
+    /// Pinned memories left out for size, count or validity.
+    pub omitted_pins: Vec<OmittedPin>,
+    /// True when matches existed but none stood out from what unrelated
+    /// memories would score, so `context` holds pinned memories at most.
+    pub abstained: bool,
 }
 
 /// The write half of a turn: everything [`MenteDb::ingest_turn`] produced
@@ -285,7 +313,7 @@ impl MenteDb {
     ///
     /// This is the unified entry point that replaces the duplicated orchestration
     /// in MCP and platform. It handles:
-    /// - Context retrieval (speculative cache → hybrid search)
+    /// - Context retrieval (hybrid search plus pinned memories)
     /// - Pain signal checking
     /// - Episodic memory storage (with automatic write inference)
     /// - Action detection, proactive recall, corrections, sentiment
@@ -302,7 +330,9 @@ impl MenteDb {
         input: &ProcessTurnInput,
         delta_tracker: &mut DeltaTracker,
     ) -> crate::MenteResult<ProcessTurnResult> {
-        let recall = self.recall_turn_context(input, delta_tracker)?;
+        // The composed result cannot name pins that were left out, so none is
+        // left out for size here.
+        let recall = self.recall_turn(input, delta_tracker, false)?;
         let ingest = self.ingest_turn(input, &recall.context)?;
         Ok(compose_turn_result(recall, ingest))
     }
@@ -311,24 +341,36 @@ impl MenteDb {
     /// prompt (recalled context, pain warnings, delta), and nothing else. The
     /// write half is [`MenteDb::ingest_turn`]; callers on a latency budget
     /// respond after this returns and run ingestion behind the response.
-    /// `process_turn` composes the two halves and is behavior-identical to the
-    /// original single-call pipeline.
+    /// `process_turn` composes the two halves.
+    ///
+    /// Pinned memories are bounded in number and size here; the ones left out
+    /// are listed in the result. `process_turn` returns them all.
     pub fn recall_turn_context(
         &self,
         input: &ProcessTurnInput,
         delta_tracker: &mut DeltaTracker,
     ) -> crate::MenteResult<RecallContextResult> {
+        self.recall_turn(input, delta_tracker, true)
+    }
+
+    fn recall_turn(
+        &self,
+        input: &ProcessTurnInput,
+        delta_tracker: &mut DeltaTracker,
+        bounded_pins: bool,
+    ) -> crate::MenteResult<RecallContextResult> {
         // §1: Embed query
         let query_embedding = self.embed_or_empty(&input.user_message)?;
 
-        // §1b: Try speculative cache, fall back to hybrid search
-        let (context, current_ids, cache_hit) = self.retrieve_context(
+        // §1b: Retrieve
+        let found = self.retrieve_context(
             &input.user_message,
             &query_embedding,
             input.agent_id.map(AgentId),
             input.user_id.map(UserId),
-            delta_tracker,
+            bounded_pins,
         )?;
+        let current_ids: Vec<MemoryId> = found.context.iter().map(|sm| sm.memory.id).collect();
 
         // §2: Pain signals
         let pain_warnings = self.check_pain_signals(&input.user_message);
@@ -338,11 +380,14 @@ impl MenteDb {
         delta_tracker.update(&current_ids);
 
         Ok(RecallContextResult {
-            context,
+            context: found.context,
             pain_warnings,
-            cache_hit,
+            cache_hit: found.cache_hit,
             delta_added: delta.added,
             delta_removed: delta.removed,
+            pinned_ids: found.pinned_ids,
+            omitted_pins: found.omitted_pins,
+            abstained: found.abstained,
         })
     }
 
@@ -366,13 +411,8 @@ impl MenteDb {
         );
 
         // §3: Store episodic turn (write inference runs automatically inside store)
-        let (stored_ids, episodic_id) = self.store_episodic(
-            &conversation,
-            agent_id,
-            user_id,
-            &input.project_context,
-            &input.session_id,
-        )?;
+        let stored_ids = self.store_turn(input, agent_id, user_id)?;
+        let episodic_id = stored_ids.first().copied();
 
         // Scope internal recalls to the turn's owner on BOTH axes so cross-owner
         // inference, fact linking, and proactive recall cannot surface or link
@@ -381,19 +421,22 @@ impl MenteDb {
         let scope_agent = input.agent_id.map(AgentId);
         let scope_user = input.user_id.map(UserId);
 
-        // §4: Write inference on the episodic memory
-        let inference_actions = if let Some(eid) = episodic_id {
-            self.run_explicit_write_inference(eid, scope_agent, scope_user)?
-        } else {
-            0
-        };
-
-        // §5: Extract facts + link edges
-        let (facts_extracted, edges_created) = if let Some(eid) = episodic_id {
-            self.extract_and_link_facts(eid, scope_agent, scope_user)?
-        } else {
-            (0, 0)
-        };
+        // §4 and §5: Write inference on each stored memory, then extract facts
+        // and link edges
+        let mut inference_actions = 0;
+        let (mut facts_extracted, mut edges_created) = (0, 0);
+        let mut links = Vec::new();
+        for id in &stored_ids {
+            let (applied, inferred) =
+                self.run_explicit_write_inference(*id, scope_agent, scope_user)?;
+            inference_actions += applied;
+            links.extend(inferred);
+            let (facts, edges) = self.facts_and_links(*id, scope_agent, scope_user)?;
+            facts_extracted += facts;
+            edges_created += edges.len() as u32;
+            links.extend(edges);
+        }
+        self.add_inferred_links(&links);
 
         // §6: Detect actions
         let combined_text = format!("{} {}", input.user_message, assistant_resp);
@@ -428,7 +471,7 @@ impl MenteDb {
         )?;
 
         // §12: Speculative cache pre-assembly
-        self.update_speculative_cache_from_predictions(&predicted_topics);
+        self.update_speculative_cache_from_predictions(&predicted_topics, scope_agent, scope_user);
 
         // §13: Auto-maintenance
         self.maybe_run_maintenance(input.turn_id);
@@ -458,76 +501,58 @@ impl MenteDb {
         query_embedding: &[f32],
         agent: Option<AgentId>,
         user: Option<UserId>,
-        _delta_tracker: &DeltaTracker,
-    ) -> crate::MenteResult<(Vec<ScoredMemory>, Vec<MemoryId>, bool)> {
-        // Try speculative cache first
-        if let Some(entry) = self.try_speculative_hit(user_message, Some(query_embedding)) {
-            let matched: Vec<ScoredMemory> = entry
-                .memory_ids
-                .iter()
-                .filter_map(|id| self.get_memory(*id).ok())
-                .filter(|m| {
-                    crate::agent_visible(m.agent_id, agent) && crate::user_visible(m.user_id, user)
-                })
-                .map(|m| ScoredMemory {
-                    memory: m,
-                    score: 0.9,
-                })
-                .collect();
-            if matched.len() >= entry.memory_ids.len() / 2 {
-                let ids: Vec<MemoryId> = matched.iter().map(|sm| sm.memory.id).collect();
-                return Ok((matched, ids, true));
-            }
-        }
+        bounded_pins: bool,
+    ) -> crate::MenteResult<TurnContext> {
+        // What the cache expected for this topic joins the search as extra
+        // candidates. It was assembled on an earlier turn, so every id goes
+        // through the same scoring, validity and owner checks as any match.
+        let expected = self.try_speculative_hit(user_message, Some(query_embedding));
 
-        // Hybrid search fallback
-        let now = now_us();
-        let results = self.recall_hybrid_scoped_at_mode(
-            query_embedding,
-            Some(user_message),
-            10,
-            now,
-            None,
-            false,
-            None,
+        let selection =
+            self.select_pins(agent, user, &std::collections::HashSet::new(), bounded_pins);
+        let pinned: std::collections::HashSet<MemoryId> = selection
+            .pins
+            .iter()
+            .map(|n| n.id)
+            .chain(selection.omitted.iter().map(|o| o.id))
+            .collect();
+
+        // Pins have their own place, so ask for enough matches beside them.
+        let recalled = self.recall_detailed(&RecallRequest {
+            query_text: Some(user_message),
             agent,
             user,
-            None,
-        )?;
-        let mut scored: Vec<ScoredMemory> = results
+            options: HybridOptions {
+                candidates: expected.as_ref().map(|e| e.memory_ids.as_slice()),
+                may_abstain: self.cognitive_config.abstention.enabled,
+                ..HybridOptions::default()
+            },
+            ..RecallRequest::new(query_embedding, TURN_CONTEXT_MATCHES + pinned.len())
+        })?;
+        let mut context: Vec<ScoredMemory> = recalled
+            .hits
             .iter()
-            .filter_map(|(mid, score)| {
-                self.get_memory(*mid).ok().map(|m| ScoredMemory {
-                    memory: m,
-                    score: *score,
+            .filter(|h| !pinned.contains(&h.id))
+            .take(TURN_CONTEXT_MATCHES)
+            .filter_map(|h| {
+                Some(ScoredMemory {
+                    memory: self.get_memory(h.id).ok()?,
+                    score: h.score,
                 })
             })
             .collect();
-
-        // Append always-scoped memories not already recalled. Fetch them from the
-        // tag index (scope:always is capped near-zero), loading only the handful
-        // of matches. The old path scanned every page and called load_memory for
-        // every memory on each turn, which thrashed the buffer pool against disk
-        // on large accounts and dominated turn latency.
-        let hybrid_ids: std::collections::HashSet<MemoryId> =
-            scored.iter().map(|sm| sm.memory.id).collect();
-        for mid in self.index.bitmap.query_tag("scope:always") {
-            if hybrid_ids.contains(&mid) {
-                continue;
-            }
-            if let Ok(mem) = self.get_memory(mid)
-                && crate::agent_visible(mem.agent_id, agent)
-                && crate::user_visible(mem.user_id, user)
-            {
-                scored.push(ScoredMemory {
-                    memory: mem,
-                    score: 0.85,
-                });
-            }
-        }
-
-        let ids: Vec<MemoryId> = scored.iter().map(|sm| sm.memory.id).collect();
-        Ok((scored, ids, false))
+        let pinned_ids = selection.pins.iter().map(|n| n.id).collect();
+        context.extend(selection.pins.into_iter().map(|memory| ScoredMemory {
+            memory,
+            score: PINNED_CONTEXT_SCORE,
+        }));
+        Ok(TurnContext {
+            context,
+            pinned_ids,
+            omitted_pins: selection.omitted,
+            abstained: recalled.abstained,
+            cache_hit: expected.is_some(),
+        })
     }
 
     fn check_pain_signals(&self, user_message: &str) -> Vec<PainWarning> {
@@ -591,66 +616,65 @@ impl MenteDb {
         }
     }
 
-    fn store_episodic(
+    /// Store what each side said as its own memory, in order. Kept apart, an
+    /// answer is found by what it says instead of being averaged into one
+    /// vector with the question. A side that said nothing stores nothing.
+    /// Returns the ids that exist afterwards: a repeated turn (a retried
+    /// write) names the one already stored.
+    fn store_turn(
         &self,
-        conversation: &str,
+        input: &ProcessTurnInput,
         agent_id: AgentId,
         user_id: UserId,
-        project_context: &Option<String>,
-        session_id: &Option<String>,
-    ) -> crate::MenteResult<(Vec<MemoryId>, Option<MemoryId>)> {
-        let embedding = self.embed_or_empty(conversation)?;
-        let mut node = MemoryNode::new(
-            agent_id,
-            MemoryType::Episodic,
-            conversation.to_string(),
-            embedding,
-        )
-        .with_user_id(user_id);
-        node.tags.push("turn".to_string());
-        if let Some(ctx) = project_context {
-            node.tags.push(format!("scope:project:{}", ctx));
+    ) -> crate::MenteResult<Vec<MemoryId>> {
+        let assistant = input.assistant_response.as_deref().unwrap_or("");
+        let mut halves: Vec<MemoryNode> = Vec::with_capacity(2);
+        for (speaker, role, text) in [
+            ("User", "role:user", input.user_message.as_str()),
+            ("Assistant", "role:assistant", assistant),
+        ] {
+            if text.trim().is_empty() {
+                continue;
+            }
+            let content = format!("{speaker}: {text}");
+            let mut node = MemoryNode::new(agent_id, MemoryType::Episodic, content, Vec::new())
+                .with_user_id(user_id);
+            node.tags.push("turn".to_string());
+            node.tags.push(role.to_string());
+            if let Some(ctx) = &input.project_context {
+                node.tags.push(format!("scope:project:{ctx}"));
+            }
+            let mut provenance = Provenance::new(SourceKind::Chat, agent_id);
+            if let Some(session) = &input.session_id {
+                node.tags.push(format!("session:{session}"));
+                provenance = provenance.with_session(session.clone());
+            }
+            node.provenance = Some(provenance);
+            halves.push(node);
         }
-        let mut provenance = Provenance::new(SourceKind::Chat, agent_id);
-        if let Some(session) = session_id {
-            node.tags.push(format!("session:{}", session));
-            provenance = provenance.with_session(session.clone());
-        }
-        node.provenance = Some(provenance);
-        let id = node.id;
-        self.store(node)?;
-        Ok((vec![id], Some(id)))
+        self.store_turn_halves(halves)
     }
 
+    /// Returns how many actions it took and the plain links among them, for the
+    /// caller to add in one write.
     fn run_explicit_write_inference(
         &self,
         id: MemoryId,
         agent: Option<AgentId>,
         user: Option<UserId>,
-    ) -> crate::MenteResult<u32> {
+    ) -> crate::MenteResult<(u32, Vec<MemoryEdge>)> {
         // The turn's memory can legitimately be gone by now: paraphrase dedup
         // can skip the store, and write inference inside store can supersede
         // or forget it (a correction resolving against an earlier fact). A
         // missing target ends this step, never the whole turn.
         let Ok(target) = self.get_memory(id) else {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         };
         // Scope to the turn's owner on BOTH axes: contradiction and dedup edges
         // must not form across users or agents. Nil owned (shared/global)
         // memories remain in scope.
         let similar_ids = self
-            .recall_hybrid_scoped_at_mode(
-                &target.embedding,
-                None,
-                50,
-                now_us(),
-                None,
-                false,
-                None,
-                agent,
-                user,
-                None,
-            )
+            .nearest(&target.embedding, 50, agent, user)
             .unwrap_or_default();
         let existing: Vec<MemoryNode> = similar_ids
             .iter()
@@ -668,6 +692,7 @@ impl MenteDb {
         let actions = self.write_inference.infer_on_write(&target, &existing, &[]);
         let now = now_us();
         let mut applied = 0u32;
+        let mut links = Vec::new();
 
         for action in &actions {
             match action {
@@ -714,7 +739,7 @@ impl MenteDb {
                     edge_type,
                     weight,
                 } => {
-                    let edge = MemoryEdge {
+                    links.push(MemoryEdge {
                         source: *source,
                         target: *target,
                         edge_type: *edge_type,
@@ -723,10 +748,7 @@ impl MenteDb {
                         valid_from: None,
                         valid_until: None,
                         label: None,
-                    };
-                    if let Err(e) = self.relate(edge) {
-                        tracing::warn!("failed to create inferred edge: {e}");
-                    }
+                    });
                     applied += 1;
                 }
                 crate::InferredAction::UpdateConfidence {
@@ -795,43 +817,32 @@ impl MenteDb {
                 }
             }
         }
-        Ok(applied)
+        Ok((applied, links))
     }
 
-    fn extract_and_link_facts(
+    fn facts_and_links(
         &self,
         id: MemoryId,
         agent: Option<AgentId>,
         user: Option<UserId>,
-    ) -> crate::MenteResult<(usize, u32)> {
+    ) -> crate::MenteResult<(usize, Vec<MemoryEdge>)> {
         // Same tolerance as run_explicit_write_inference: the turn's memory
         // can have been deduped, superseded, or forgotten between store and
         // this step; a missing target ends this step, never the whole turn.
         let Ok(target) = self.get_memory(id) else {
-            return Ok((0, 0));
+            return Ok((0, Vec::new()));
         };
         let extractor = FactExtractor::new();
         let facts = extractor.extract_facts(&target);
         if facts.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, Vec::new()));
         }
 
         // Scope to the turn's owner on BOTH axes: "related" edges must not link
         // one user's or agent's memory to another's. Nil owned (shared/global)
         // memories remain in scope.
         let similar_ids = self
-            .recall_hybrid_scoped_at_mode(
-                &target.embedding,
-                None,
-                50,
-                now_us(),
-                None,
-                false,
-                None,
-                agent,
-                user,
-                None,
-            )
+            .nearest(&target.embedding, 50, agent, user)
             .unwrap_or_default();
         let nearby: Vec<MemoryNode> = similar_ids
             .iter()
@@ -845,7 +856,7 @@ impl MenteDb {
             .collect();
 
         let now = now_us();
-        let mut edges_created = 0u32;
+        let mut edges = Vec::new();
         for fact in &facts {
             for other in &nearby {
                 if other.content.contains(&fact.subject) || other.content.contains(&fact.object) {
@@ -859,14 +870,11 @@ impl MenteDb {
                         valid_until: None,
                         label: None,
                     };
-                    if let Err(e) = self.relate(edge) {
-                        tracing::warn!("failed to create inferred edge: {e}");
-                    }
-                    edges_created += 1;
+                    edges.push(edge);
                 }
             }
         }
-        Ok((facts.len(), edges_created))
+        Ok((facts.len(), edges))
     }
 
     fn proactive_recall(
@@ -884,20 +892,7 @@ impl MenteDb {
             // Scope to the turn's owner on BOTH axes so proactive recall never
             // surfaces another user's or agent's private memories (nil
             // owned/global still pass).
-            let results = self
-                .recall_hybrid_scoped_at_mode(
-                    &emb,
-                    None,
-                    3,
-                    now_us(),
-                    None,
-                    false,
-                    None,
-                    agent,
-                    user,
-                    None,
-                )
-                .unwrap_or_default();
+            let results = self.nearest(&emb, 3, agent, user).unwrap_or_default();
             for (mid, score) in &results {
                 if let Ok(mem) = self.get_memory(*mid) {
                     recalls.push(ProactiveRecall {
@@ -1057,7 +1052,12 @@ impl MenteDb {
         Ok(predictions)
     }
 
-    fn update_speculative_cache_from_predictions(&self, predictions: &[String]) {
+    fn update_speculative_cache_from_predictions(
+        &self,
+        predictions: &[String],
+        agent: Option<AgentId>,
+        user: Option<UserId>,
+    ) {
         if predictions.is_empty() {
             debug!("speculative cache: no predictions this turn");
             return;
@@ -1089,7 +1089,7 @@ impl MenteDb {
                     return None;
                 }
             };
-            let similar_ids = match self.recall_similar(&topic_emb, 5) {
+            let similar_ids = match self.nearest(&topic_emb, 5, agent, user) {
                 Ok(ids) => ids,
                 Err(e) => {
                     warn!(error = %e, "speculative cache: recall failed");
