@@ -1365,7 +1365,7 @@ impl MenteDb {
             && !node.content.is_empty()
             && let Some(e) = &self.embedder
         {
-            node.embedding = e.embed(&node.content)?;
+            node.embedding = e.embed(&node.indexed_text())?;
         }
         let id = node.id;
         debug!("Storing memory {}", id);
@@ -1763,7 +1763,8 @@ impl MenteDb {
                 .map(|(i, _)| i)
                 .collect();
             if !missing.is_empty() {
-                let texts: Vec<&str> = missing.iter().map(|&i| nodes[i].content.as_str()).collect();
+                let texts: Vec<_> = missing.iter().map(|&i| nodes[i].indexed_text()).collect();
+                let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
                 let vectors = e.embed_batch(&texts)?;
                 if vectors.len() != missing.len() {
                     return Err(MenteError::Storage(format!(
