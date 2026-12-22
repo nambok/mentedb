@@ -62,7 +62,7 @@ pub struct ConflictDetectionParams {
     pub near_identical: f32,
     /// Nearest neighbors fetched per candidate memory.
     pub top_k: usize,
-    /// Most of them judged per candidate memory, closest first. The true
+    /// Most of them judged per candidate memory, closest first. A true
     /// conflict is nearly always among the closest few, and every one more
     /// costs a call. A memory that already replaced another when it was
     /// written gets one: most likely its change was found then.
@@ -75,7 +75,7 @@ impl Default for ConflictDetectionParams {
             check_floor: 0.72,
             near_identical: 0.995,
             top_k: 6,
-            max_pairs: 3,
+            max_pairs: 2,
         }
     }
 }

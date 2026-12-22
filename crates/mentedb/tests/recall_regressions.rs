@@ -771,7 +771,7 @@ async fn conflict_checks_per_memory_are_bounded() {
             Ok(r#"{"verdict":"compatible","reason":"x"}"#.into())
         }
     }
-    for (replaced, expected) in [(false, 3), (true, 1)] {
+    for (replaced, expected) in [(false, 2), (true, 1)] {
         let (db, _dir) = open();
         let mut v = Vectors(41);
         let q = v.random();
