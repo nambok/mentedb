@@ -10,7 +10,9 @@ use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 
 use crate::bitmap::BitmapIndex;
 use crate::bm25::Bm25Index;
+use crate::bm25::QueryTerms;
 use crate::hnsw::{HnswConfig, HnswIndex};
+use crate::owners::{OwnerIndex, OwnerView, Scope};
 use crate::passages::PassageIndex;
 use crate::salience::SalienceIndex;
 use crate::temporal::TemporalIndex;
@@ -116,6 +118,16 @@ const KEYWORD_FULL_MATCH_SHARE: f32 = 0.5;
 /// a global search.
 const PREFILTER_MAX_CANDIDATES: usize = 500_000;
 
+/// Up to this many vectors are compared one by one, which finds the true
+/// nearest. More are searched through the graph, which is approximate. Counts
+/// what the caller sees, so what others store never changes the method.
+const EXACT_MAX_VECTORS: usize = 5_000;
+
+/// Relevance left at the end of the spread. From there to the opposite
+/// direction it falls to zero, so matches far behind the best keep their order
+/// and never outweigh one that is close.
+const TAIL_RELEVANCE: f32 = 0.05;
+
 /// Rank constant of Reciprocal Rank Fusion.
 const RRF_K: f32 = 60.0;
 
@@ -166,6 +178,87 @@ pub struct RankedSearch {
     pub saturated: bool,
 }
 
+/// What to order the candidates of a search by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchOrder {
+    /// Vector and keyword matches fused into one relevance.
+    #[default]
+    Relevance,
+    /// The true cosine to the query vector, and nothing else.
+    Similarity,
+}
+
+/// One search of the index. Build it with [`SearchRequest::new`].
+#[derive(Clone, Copy)]
+pub struct SearchRequest<'a> {
+    /// The query's vector.
+    pub embedding: &'a [f32],
+    /// The query's text, for the keyword leg.
+    pub text: Option<&'a str>,
+    /// Only memories with these tags.
+    pub tags: Option<&'a [&'a str]>,
+    /// Match any of `tags` instead of all of them.
+    pub tags_or: bool,
+    /// Only memories created in this range.
+    pub time_range: Option<(Timestamp, Timestamp)>,
+    /// Only these memories.
+    pub restrict: Option<&'a HashSet<MemoryId>>,
+    /// Who asks. Nothing outside it is returned or influences the ranking.
+    pub scope: Scope,
+    /// What to order by.
+    pub order: SearchOrder,
+    /// Most candidates to return.
+    pub pool: usize,
+}
+
+impl<'a> SearchRequest<'a> {
+    /// An unfiltered search for `pool` candidates.
+    pub fn new(embedding: &'a [f32], pool: usize) -> Self {
+        Self {
+            embedding,
+            text: None,
+            tags: None,
+            tags_or: false,
+            time_range: None,
+            restrict: None,
+            scope: Scope::default(),
+            order: SearchOrder::Relevance,
+            pool,
+        }
+    }
+}
+
+/// What a search measured about one memory, before anything is put on a scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Match {
+    /// The memory.
+    pub id: MemoryId,
+    /// True cosine of its closest part.
+    pub similarity: Option<f32>,
+    /// The cosine to rank by, see `IndexManager::fair_similarities`.
+    fair: Option<f32>,
+    /// Keyword score.
+    keyword: f32,
+    /// Rank only fusion of the legs, used when magnitudes are not.
+    by_rank: f32,
+    /// Whether the vector leg found it.
+    near: bool,
+}
+
+/// The result of [`IndexManager::matches`].
+#[derive(Debug, Clone, Default)]
+pub struct Matches {
+    /// The best candidates, best first.
+    pub found: Vec<Match>,
+    /// Candidates both legs brought but the pool had no room for. They still
+    /// say how far matches spread.
+    rest: Vec<Match>,
+    /// The query's words, when it has a text.
+    pub terms: Option<QueryTerms>,
+    /// Whether more candidates may exist than were found.
+    pub saturated: bool,
+}
+
 /// Configuration for the composite index manager.
 #[derive(Default)]
 pub struct IndexManagerConfig {
@@ -191,6 +284,8 @@ pub struct IndexManager {
     pub salience: SalienceIndex,
     /// Hybrid-search fusion strategy.
     fusion: FusionConfig,
+    /// Who owns what.
+    pub owners: OwnerIndex,
     /// Limits of the vector leg's scale.
     spread: SimilaritySpread,
     /// See [`IndexManager::passages_outdated`].
@@ -210,6 +305,7 @@ impl IndexManager {
             temporal: TemporalIndex::new(),
             salience: SalienceIndex::new(),
             fusion: config.fusion,
+            owners: OwnerIndex::default(),
             spread: SimilaritySpread::default(),
             passages_outdated: false,
             cosine_noise: DEFAULT_COSINE_NOISE,
@@ -263,7 +359,7 @@ impl IndexManager {
     /// [`Self::save`], so that a crash in between rebuilds them.
     pub fn outdate_saved_passages(&self, dir: &Path) -> MenteResult<()> {
         std::fs::create_dir_all(dir)?;
-        PassageIndex::default().save(&dir.join("passages.bin"), [0; 32])
+        self.passages.outdate(&dir.join("passages.bin"))
     }
 
     /// Load all indexes from the given directory. Tries `.bin` first, falls back to `.json`.
@@ -292,7 +388,7 @@ impl IndexManager {
         let bitmap = BitmapIndex::load(&Self::resolve_path(dir, "bitmap"))?;
         let temporal = TemporalIndex::load(&Self::resolve_path(dir, "temporal"))?;
         let salience = SalienceIndex::load(&Self::resolve_path(dir, "salience"))?;
-        Ok(Self {
+        let loaded = Self {
             hnsw,
             passages,
             passages_outdated,
@@ -302,8 +398,50 @@ impl IndexManager {
             temporal,
             salience,
             fusion: FusionConfig::default(),
+            owners: OwnerIndex::default(),
             spread: SimilaritySpread::default(),
-        })
+        };
+        loaded.rebuild_owners();
+        Ok(loaded)
+    }
+
+    /// Read the owner index back from the owner keys of the bitmap index.
+    /// Memories without them are left out (see [`Self::reindex_owner`]).
+    pub fn rebuild_owners(&self) {
+        fn owned<T>(
+            bitmap: &BitmapIndex,
+            prefix: &str,
+            parse: impl Fn(&str) -> Option<T>,
+        ) -> Vec<(T, Vec<MemoryId>)> {
+            bitmap
+                .tags_with_prefix(prefix)
+                .into_iter()
+                .filter_map(|key| Some((parse(&key[prefix.len()..])?, bitmap.query_tag(&key))))
+                .collect()
+        }
+        let users = owned(&self.bitmap, "\0user:", |s| s.parse().ok().map(UserId));
+        let agents = owned(&self.bitmap, "\0agent:", |s| s.parse().ok().map(AgentId));
+        let user_of: HashMap<MemoryId, UserId> = users
+            .into_iter()
+            .flat_map(|(u, ids)| ids.into_iter().map(move |id| (id, u)))
+            .collect();
+        for (agent, ids) in agents {
+            for id in ids {
+                if let Some(user) = user_of.get(&id) {
+                    self.set_owner(id, agent, *user);
+                }
+            }
+        }
+    }
+
+    /// Record who owns a memory.
+    pub fn reindex_owner(&self, node: &MemoryNode) {
+        self.set_owner(node.id, node.agent_id, node.user_id);
+    }
+
+    fn set_owner(&self, id: MemoryId, agent: AgentId, user: UserId) {
+        let (words, passages) = (self.bm25.words(id), self.passages.count(id));
+        self.owners.set(id, agent, user, words, passages);
     }
 
     /// Resolve index file path: prefer `.bin`, fall back to `.json`.
@@ -356,7 +494,10 @@ impl IndexManager {
         // Vector index. Upsert, not insert: callers re index live ids on
         // purpose (edits, re embedding), and a plain insert would reject them
         // with a duplicate id error and keep the stale vector.
-        if !node.embedding.is_empty() {
+        // A memory that lost its vector must not be found by the old one.
+        if node.embedding.is_empty() {
+            let _ = self.hnsw.remove(node.id);
+        } else {
             self.hnsw.upsert(node.id, &node.embedding);
         }
         self.index_passages(node);
@@ -380,6 +521,9 @@ impl IndexManager {
 
         // Salience index
         self.salience.insert(node.id, node.salience);
+
+        // Last, since it counts what the others hold.
+        self.reindex_owner(node);
     }
 
     /// Index the passage vectors a memory's record carries, replacing any
@@ -387,8 +531,12 @@ impl IndexManager {
     pub fn index_passages(&self, node: &MemoryNode) {
         match &node.passages {
             Some(p) => self.passages.set(node.id, &p.vectors()),
-            None => self.passages.remove(node.id),
+            None => {
+                self.passages.remove(node.id);
+            }
         }
+        self.owners
+            .set_passages(node.id, self.passages.count(node.id));
     }
 
     /// True when the memory's vector is indexed and live.
@@ -407,6 +555,7 @@ impl IndexManager {
         let _ = self.hnsw.remove(id);
         self.passages.remove(id);
         self.bm25.remove(id);
+        self.owners.remove(id);
     }
 
     /// Remove a memory from all indexes.
@@ -414,6 +563,7 @@ impl IndexManager {
         let _ = self.hnsw.remove(id);
         self.passages.remove(id);
         self.bm25.remove(id);
+        self.owners.remove(id);
         self.bitmap.remove_all(id);
         self.temporal.remove(id, node.created_at);
         self.salience.remove(id, node.salience);
@@ -425,6 +575,7 @@ impl IndexManager {
     pub fn erase_orphan(&self, id: MemoryId, erasing: &HashSet<MemoryId>) -> usize {
         let scrubbed = self.hnsw.erase_among(id, erasing) + self.passages.erase(id, erasing);
         self.bm25.remove(id);
+        self.owners.remove(id);
         self.bitmap.erase(id);
         self.temporal.remove_by_id(id);
         if let Some(s) = self.salience.get_salience(id) {
@@ -446,6 +597,7 @@ impl IndexManager {
     ) -> usize {
         let scrubbed = self.hnsw.erase_among(id, erasing) + self.passages.erase(id, erasing);
         self.bm25.remove(id);
+        self.owners.remove(id);
         self.bitmap.erase(id);
         self.temporal.remove(id, node.created_at);
         self.temporal.remove_by_id(id);
@@ -555,154 +707,225 @@ impl IndexManager {
         restrict: Option<&HashSet<MemoryId>>,
         k: usize,
     ) -> RankedSearch {
-        if k == 0 {
-            return RankedSearch::default();
+        let matches = self.matches(
+            &SearchRequest {
+                text: query_text,
+                tags,
+                tags_or,
+                time_range,
+                restrict,
+                ..SearchRequest::new(query_embedding, k)
+            },
+            |_| false,
+        );
+        let scale = self.scale(&matches, |_| false);
+        let mut hits: Vec<RankedHit> = matches.found.iter().map(|m| self.rank(m, &scale)).collect();
+        sort_hits(&mut hits);
+        RankedSearch {
+            hits,
+            scale,
+            saturated: matches.saturated,
+        }
+    }
+
+    /// The candidates of a search, with what was measured about each.
+    /// `hidden` names memories the caller will not be shown; they are left out
+    /// before the best are chosen. It is called without a lock of this index
+    /// held.
+    pub fn matches(&self, req: &SearchRequest<'_>, hidden: impl Fn(MemoryId) -> bool) -> Matches {
+        if req.pool == 0 {
+            return Matches::default();
         }
 
         // Combine the tag, time and caller restrictions into one candidate set.
-        let mut candidate_set: Option<HashSet<MemoryId>> = tags.map(|t| {
+        let mut candidate_set: Option<HashSet<MemoryId>> = req.tags.map(|t| {
             if t.is_empty() {
                 HashSet::new()
-            } else if tags_or {
+            } else if req.tags_or {
                 self.bitmap.query_tags_or(t).into_iter().collect()
             } else {
                 self.bitmap.query_tags_and(t).into_iter().collect()
             }
         });
-        if let Some((start, end)) = time_range {
+        if let Some((start, end)) = req.time_range {
             let in_range = self.temporal.range(start, end);
             candidate_set = Some(match candidate_set {
                 Some(cs) => in_range.into_iter().filter(|id| cs.contains(id)).collect(),
                 None => in_range.into_iter().collect(),
             });
         }
-        if let Some(r) = restrict {
+        if let Some(r) = req.restrict {
             candidate_set = Some(match candidate_set {
                 Some(cs) => cs.intersection(r).copied().collect(),
                 None => r.clone(),
             });
         }
-        if candidate_set.as_ref().is_some_and(HashSet::is_empty) {
-            return RankedSearch::default();
+
+        let view = self.owners.view(req.scope);
+        if let Some(cs) = &mut candidate_set {
+            cs.retain(|id| view.sees(*id));
+            if cs.is_empty() {
+                return Matches::default();
+            }
         }
 
-        // A filtered search of manageable size scans its candidates directly,
-        // so a narrow filter is never lost behind a global top k. A larger one
-        // searches globally and drops what the filter excludes.
-        let scan = candidate_set
-            .as_ref()
-            .filter(|cs| cs.len() <= PREFILTER_MAX_CANDIDATES);
-        let fetch_k = k.saturating_mul(4);
-        let text = query_text.filter(|_| !self.bm25.is_empty());
-        let (mut vector_leg, mut keyword_leg) = match scan {
-            Some(cs) => (
-                closest(
-                    self.hnsw.search_filtered(query_embedding, cs, fetch_k),
-                    self.passages.search(query_embedding, fetch_k, Some(cs)),
-                    fetch_k,
-                ),
-                text.map(|qt| self.bm25.search_filtered(qt, fetch_k, cs))
-                    .unwrap_or_default(),
-            ),
-            None => (
-                closest(
-                    self.hnsw.search(query_embedding, fetch_k),
-                    self.passages.search(query_embedding, fetch_k, None),
-                    fetch_k,
-                ),
-                text.map(|qt| self.bm25.search(qt, fetch_k))
-                    .unwrap_or_default(),
-            ),
+        let fetch = req.pool.saturating_mul(4);
+        let near = self.nearest(req.embedding, fetch, candidate_set.as_ref(), &view);
+        let by_similarity = req.order == SearchOrder::Similarity;
+        let terms = req
+            .text
+            .filter(|_| !by_similarity)
+            .map(|text| self.bm25.weigh(text, &view));
+        let worded = terms.as_ref().map_or_else(Vec::new, |terms| {
+            self.bm25.matches(terms, fetch, |id| {
+                view.sees(id) && candidate_set.as_ref().is_none_or(|cs| cs.contains(&id))
+            })
+        });
+        drop(view);
+        let mut saturated = near.len() >= fetch || worded.len() >= fetch;
+
+        let kept = |leg: Vec<(MemoryId, f32)>| -> Vec<(MemoryId, f32)> {
+            leg.into_iter().filter(|(id, _)| !hidden(*id)).collect()
         };
-        let mut saturated = vector_leg.len() >= fetch_k || keyword_leg.len() >= fetch_k;
-        if scan.is_none()
-            && let Some(cs) = &candidate_set
-        {
-            vector_leg.retain(|(id, _)| cs.contains(id));
-            keyword_leg.retain(|(id, _)| cs.contains(id));
-        }
-        if vector_leg.is_empty() && keyword_leg.is_empty() {
-            return RankedSearch {
-                saturated,
-                ..Default::default()
-            };
-        }
-
-        let mut seen: HashSet<MemoryId> = HashSet::with_capacity(vector_leg.len());
-        let ids: Vec<MemoryId> = vector_leg
-            .iter()
-            .chain(keyword_leg.iter())
-            .map(|(id, _)| *id)
-            .filter(|id| seen.insert(*id))
-            .collect();
-        let similarity = self.similarities(query_embedding, &ids);
-        let keyword: HashMap<MemoryId, f32> = keyword_leg.iter().copied().collect();
-        let fair = self.fair_similarities(query_embedding, &ids, &similarity);
-        let scale = self.scale_of(&vector_leg, &fair, &keyword_leg, text);
-
-        let mut hits: Vec<RankedHit> = if self.fusion.magnitude_aware {
-            ids.iter()
-                .map(|id| self.rank_one(*id, &scale, &similarity, &fair, &keyword))
-                .collect()
-        } else {
-            let legs = [&vector_leg, &keyword_leg];
-            let active = legs.iter().filter(|l| !l.is_empty()).count() as f32;
-            let mut rrf: HashMap<MemoryId, f32> = HashMap::with_capacity(ids.len());
-            for leg in legs {
-                for (rank, (id, _)) in leg.iter().enumerate() {
-                    *rrf.entry(*id).or_insert(0.0) += RRF_K / (RRF_K + rank as f32);
+        let (near, worded) = (kept(near), kept(worded));
+        let mut place: HashMap<MemoryId, usize> = HashMap::with_capacity(near.len());
+        let mut all: Vec<Match> = Vec::with_capacity(near.len());
+        let legs = usize::from(!near.is_empty()) + usize::from(!worded.is_empty());
+        for (leg, is_near) in [(&near, true), (&worded, false)] {
+            for (rank, (id, score)) in leg.iter().enumerate() {
+                let i = *place.entry(*id).or_insert_with(|| {
+                    all.push(Match {
+                        id: *id,
+                        similarity: None,
+                        fair: None,
+                        keyword: 0.0,
+                        by_rank: 0.0,
+                        near: is_near,
+                    });
+                    all.len() - 1
+                });
+                all[i].by_rank += RRF_K / (RRF_K + rank as f32) / legs as f32;
+                if !is_near {
+                    all[i].keyword = *score;
                 }
             }
-            ids.iter()
-                .map(|id| RankedHit {
-                    id: *id,
-                    relevance: self.with_salience(*id, rrf.get(id).map_or(0.0, |r| r / active)),
-                    similarity: similarity.get(id).copied(),
-                })
-                .collect()
-        };
-        // Equal scores fall back to the id, so one query always gives one order.
-        hits.sort_unstable_by(|a, b| {
-            b.relevance
-                .total_cmp(&a.relevance)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        saturated |= hits.len() > k;
-        hits.truncate(k);
-        RankedSearch {
-            hits,
-            scale,
+        }
+        self.measure(req.embedding, &mut all);
+        if by_similarity {
+            all.sort_unstable_by(|a, b| {
+                b.similarity
+                    .partial_cmp(&a.similarity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.id.cmp(&b.id))
+            });
+        } else {
+            // A first ranking picks the pool. The caller ranks it again once
+            // it knows which of these it may use.
+            let scale = scale_of(&self.spread, all.iter(), terms.as_ref());
+            let mut keyed: Vec<(f32, Match)> = all
+                .into_iter()
+                .map(|m| (self.rank(&m, &scale).relevance, m))
+                .collect();
+            keyed.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(b.1.id.cmp(&a.1.id)));
+            all = keyed.into_iter().map(|(_, m)| m).collect();
+        }
+        let rest = all.split_off(req.pool.min(all.len()));
+        saturated |= !rest.is_empty();
+        Matches {
+            found: all,
+            rest,
+            terms,
             saturated,
         }
     }
 
-    /// Score `ids` for the same query on the scale of an earlier search, for
-    /// candidates that search did not return itself.
-    pub fn rank_ids(
+    /// The scale of a search, leaving out the matches `dropped` names.
+    pub fn scale(&self, matches: &Matches, dropped: impl Fn(MemoryId) -> bool) -> RankScale {
+        scale_of(
+            &self.spread,
+            matches
+                .found
+                .iter()
+                .chain(&matches.rest)
+                .filter(|m| !dropped(m.id)),
+            matches.terms.as_ref(),
+        )
+    }
+
+    /// Measure `ids` for the same query as an earlier search, for candidates
+    /// that search did not return itself.
+    pub fn match_ids(
         &self,
         query_embedding: &[f32],
-        query_text: Option<&str>,
+        terms: Option<&QueryTerms>,
         ids: &[MemoryId],
-        scale: &RankScale,
-    ) -> Vec<RankedHit> {
-        if ids.is_empty() {
-            return Vec::new();
+    ) -> Vec<Match> {
+        let worded: HashMap<MemoryId, f32> = terms.map_or_else(HashMap::new, |terms| {
+            let set: HashSet<MemoryId> = ids.iter().copied().collect();
+            self.bm25
+                .matches(terms, ids.len(), |id| set.contains(&id))
+                .into_iter()
+                .collect()
+        });
+        let mut out: Vec<Match> = ids
+            .iter()
+            .map(|id| Match {
+                id: *id,
+                similarity: None,
+                fair: None,
+                keyword: worded.get(id).copied().unwrap_or(0.0),
+                by_rank: 0.0,
+                near: false,
+            })
+            .collect();
+        self.measure(query_embedding, &mut out);
+        out
+    }
+
+    fn measure(&self, query: &[f32], matches: &mut [Match]) {
+        let ids: Vec<MemoryId> = matches.iter().map(|m| m.id).collect();
+        let similarity = self.similarities(query, &ids);
+        let fair = self.fair_similarities(query, &ids, &similarity);
+        for m in matches {
+            m.similarity = similarity.get(&m.id).copied();
+            m.fair = fair.get(&m.id).copied();
         }
-        let similarity = self.similarities(query_embedding, ids);
-        let fair = self.fair_similarities(query_embedding, ids, &similarity);
-        let keyword: HashMap<MemoryId, f32> = match query_text {
-            Some(qt) if scale.keyword_full > 0.0 => {
-                let set: HashSet<MemoryId> = ids.iter().copied().collect();
-                self.bm25
-                    .search_filtered(qt, ids.len(), &set)
-                    .into_iter()
-                    .collect()
-            }
-            _ => HashMap::new(),
-        };
-        ids.iter()
-            .map(|id| self.rank_one(*id, scale, &similarity, &fair, &keyword))
-            .collect()
+    }
+
+    /// The `k` memories nearest to `query` that `view` sees and `among`
+    /// names, each at the distance of its closest part.
+    fn nearest(
+        &self,
+        query: &[f32],
+        k: usize,
+        among: Option<&HashSet<MemoryId>>,
+        view: &OwnerView<'_>,
+    ) -> Vec<(MemoryId, f32)> {
+        if let Some(cs) = among.filter(|cs| cs.len() <= PREFILTER_MAX_CANDIDATES) {
+            return closest(
+                self.hnsw.search_filtered(query, cs, k),
+                self.passages.search_among(query, k, cs.iter()),
+                k,
+            );
+        }
+        let accept = |id: MemoryId| view.sees(id) && among.is_none_or(|cs| cs.contains(&id));
+        let seen = view.totals();
+        let graph = |count: usize| count > EXACT_MAX_VECTORS;
+        let whole = graph(seen.memories)
+            .then(|| self.hnsw.search_where(query, k, seen.memories, accept))
+            .flatten()
+            .unwrap_or_else(|| {
+                self.hnsw
+                    .scan(query, view.ids().filter(|id| accept(**id)), k)
+            });
+        let parts = graph(seen.passages)
+            .then(|| self.passages.search_where(query, k, seen.passages, accept))
+            .flatten()
+            .unwrap_or_else(|| {
+                self.passages
+                    .search_among(query, k, view.ids().filter(|id| accept(**id)))
+            });
+        closest(whole, parts, k)
     }
 
     /// True cosine between the query and the closest part of each memory.
@@ -735,63 +958,29 @@ impl IndexManager {
         fair
     }
 
-    fn scale_of(
-        &self,
-        vector_leg: &[(MemoryId, f32)],
-        similarity: &HashMap<MemoryId, f32>,
-        keyword_leg: &[(MemoryId, f32)],
-        text: Option<&str>,
-    ) -> RankScale {
-        let mut best: Option<f32> = None;
-        let mut worst = f32::INFINITY;
-        for s in vector_leg.iter().filter_map(|(id, _)| similarity.get(id)) {
-            best = Some(best.map_or(*s, |b| b.max(*s)));
-            worst = worst.min(*s);
-        }
-        let low = self.spread.min.max(f32::EPSILON);
-        let high = self.spread.max.max(low);
-        let keyword_best = keyword_leg.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
-        let keyword_full = match text {
-            Some(qt) if keyword_best > 0.0 => {
-                keyword_best.max(KEYWORD_FULL_MATCH_SHARE * self.bm25.ideal_score(qt))
+    /// Put one match on a scale.
+    pub fn rank(&self, m: &Match, scale: &RankScale) -> RankedHit {
+        let relevance = if self.fusion.magnitude_aware {
+            let mut sum = 0.0;
+            let mut weight = 0.0;
+            if let Some(best) = scale.best_similarity {
+                weight += self.fusion.w_vector;
+                sum += self.fusion.w_vector
+                    * m.fair
+                        .map_or(0.0, |s| closeness(best - s, scale.similarity_spread));
             }
-            _ => 0.0,
+            if scale.keyword_full > 0.0 {
+                weight += self.fusion.w_bm25;
+                sum += self.fusion.w_bm25 * (m.keyword / scale.keyword_full).clamp(0.0, 1.0);
+            }
+            if weight > 0.0 { sum / weight } else { 0.0 }
+        } else {
+            m.by_rank
         };
-        RankScale {
-            best_similarity: best,
-            similarity_spread: best.map_or(low, |b| (b - worst).clamp(low, high)),
-            keyword_full,
-        }
-    }
-
-    fn rank_one(
-        &self,
-        id: MemoryId,
-        scale: &RankScale,
-        similarity: &HashMap<MemoryId, f32>,
-        fair: &HashMap<MemoryId, f32>,
-        keyword: &HashMap<MemoryId, f32>,
-    ) -> RankedHit {
-        let sim = fair.get(&id).copied();
-        let mut sum = 0.0;
-        let mut weight = 0.0;
-        if let Some(best) = scale.best_similarity {
-            weight += self.fusion.w_vector;
-            sum += self.fusion.w_vector
-                * sim.map_or(0.0, |s| {
-                    (1.0 - (best - s) / scale.similarity_spread).clamp(0.0, 1.0)
-                });
-        }
-        if scale.keyword_full > 0.0 {
-            weight += self.fusion.w_bm25;
-            let score = keyword.get(&id).copied().unwrap_or(0.0);
-            sum += self.fusion.w_bm25 * (score / scale.keyword_full).clamp(0.0, 1.0);
-        }
-        let relevance = if weight > 0.0 { sum / weight } else { 0.0 };
         RankedHit {
-            id,
-            relevance: self.with_salience(id, relevance),
-            similarity: similarity.get(&id).copied(),
+            id: m.id,
+            relevance: self.with_salience(m.id, relevance),
+            similarity: m.similarity,
         }
     }
 
@@ -804,6 +993,56 @@ impl IndexManager {
         let salience = self.salience.get_salience(id).unwrap_or(0.5);
         (relevance + w * salience) / (1.0 + w)
     }
+}
+
+/// Relevance of a match `gap` below the best one: from 1 down to
+/// [`TAIL_RELEVANCE`] over the spread, then down to 0 at the opposite direction.
+fn closeness(gap: f32, spread: f32) -> f32 {
+    if gap <= spread {
+        1.0 - (1.0 - TAIL_RELEVANCE) * (gap / spread).max(0.0)
+    } else {
+        TAIL_RELEVANCE * (1.0 - (gap - spread) / (2.0 - spread).max(f32::EPSILON)).max(0.0)
+    }
+}
+
+/// The scale the given matches of one search span.
+fn scale_of<'a>(
+    spread: &SimilaritySpread,
+    matches: impl Iterator<Item = &'a Match>,
+    terms: Option<&QueryTerms>,
+) -> RankScale {
+    let mut best: Option<f32> = None;
+    let mut worst = f32::INFINITY;
+    let mut keyword_best = 0.0f32;
+    for m in matches {
+        if let Some(s) = m.fair.filter(|_| m.near) {
+            best = Some(best.map_or(s, |b| b.max(s)));
+            worst = worst.min(s);
+        }
+        keyword_best = keyword_best.max(m.keyword);
+    }
+    let low = spread.min.max(f32::EPSILON);
+    let high = spread.max.max(low);
+    RankScale {
+        best_similarity: best,
+        similarity_spread: best.map_or(low, |b| (b - worst).clamp(low, high)),
+        keyword_full: match terms {
+            Some(t) if keyword_best > 0.0 => {
+                keyword_best.max(KEYWORD_FULL_MATCH_SHARE * t.ideal_score())
+            }
+            _ => 0.0,
+        },
+    }
+}
+
+/// Best first. Equal scores fall back to the id, so one query always gives
+/// one order.
+fn sort_hits(hits: &mut [RankedHit]) {
+    hits.sort_unstable_by(|a, b| {
+        b.relevance
+            .total_cmp(&a.relevance)
+            .then_with(|| b.id.cmp(&a.id))
+    });
 }
 
 /// Merge two lists of `(memory, distance)`, keeping each memory once at its
@@ -1000,13 +1239,11 @@ mod tests {
         };
         assert!((sim(near.id).unwrap() - 0.8).abs() < 1e-5);
         assert!(sim(worded.id).unwrap().abs() < 1e-5);
-        let again = mgr.rank_ids(
-            &[1.0, 0.0],
-            Some("quarterly revenue"),
-            &[near.id, worded.id],
-            &out.scale,
-        );
-        for h in again {
+        let terms = mgr
+            .bm25
+            .weigh("quarterly revenue", &mgr.owners.view(Scope::default()));
+        for m in mgr.match_ids(&[1.0, 0.0], Some(&terms), &[near.id, worded.id]) {
+            let h = mgr.rank(&m, &out.scale);
             assert!(out.hits.contains(&h), "same scale, same score: {h:?}");
         }
     }

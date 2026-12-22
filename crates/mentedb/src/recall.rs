@@ -23,11 +23,12 @@ use mentedb_cognitive::write_inference::ContradictionPolicy;
 use mentedb_core::MemoryNode;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
-use mentedb_core::memory::MemoryType;
+use mentedb_core::memory::{MemoryType, check_vector};
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 use mentedb_graph::csr::StoredEdge;
-use mentedb_index::RankedHit;
-use mentedb_index::manager::{agent_index_key, user_index_key};
+use mentedb_index::bm25::QueryTerms;
+use mentedb_index::manager::{Match, SearchOrder, SearchRequest};
+use mentedb_index::owners::Scope;
 
 use crate::hosting::HybridOptions;
 use crate::reranker::{RerankCandidate, Reranker};
@@ -39,6 +40,18 @@ const POOL_FACTOR: usize = 3;
 const WIDEN_FACTOR: usize = 4;
 /// Strongest candidates compared pairwise when ordering versions of a fact.
 const VERSION_WINDOW: usize = 32;
+/// Strongest candidates looked through for two values of one sentence. Of
+/// those that start alike, at most `VERSION_WINDOW` are compared pairwise.
+const SENTENCE_WINDOW: usize = 256;
+/// Texts longer than this many bytes are not taken for one sentence with a
+/// value in it.
+const MAX_SENTENCE_BYTES: usize = 1024;
+/// How far into a text the words of a question are looked for when deciding
+/// which of two memories is newer about its subject.
+const MAX_COMPARED_BYTES: usize = 4096;
+/// Most memories one round of a recall loads, unless more results are asked
+/// for than this.
+const MAX_POOL: usize = 4096;
 /// Most times one recall widens its search.
 const WIDEN_ROUNDS: usize = 3;
 
@@ -218,6 +231,13 @@ impl<'a> RecallRequest<'a> {
             options: HybridOptions::default(),
         }
     }
+
+    fn scope(&self) -> Scope {
+        Scope {
+            agent: self.agent,
+            user: self.user,
+        }
+    }
 }
 
 /// One recalled memory.
@@ -259,7 +279,14 @@ impl RecallOutcome {
     }
 }
 
-/// A candidate that passed every visibility check, with its memory loaded.
+/// A match that passed every visibility check, with its memory loaded.
+struct Found {
+    matched: Match,
+    node: MemoryNode,
+    salience: f32,
+}
+
+/// One of these with its place on the scale of the search.
 struct Candidate {
     hit: RecallHit,
     node: MemoryNode,
@@ -345,6 +372,7 @@ impl MenteDb {
         if req.k == 0 {
             return Ok(RecallOutcome::default());
         }
+        check_vector(req.embedding)?;
 
         let reranker: Option<&dyn Reranker> = opts
             .reranker
@@ -358,39 +386,74 @@ impl MenteDb {
         } else {
             POOL_FACTOR
         };
-        let mut pool = req.k.saturating_mul(factor);
-        let mut restrict = opts.provenance.and_then(|f| self.memory_ids_matching(f));
+        let widest = req.k.max(MAX_POOL);
+        let mut pool = req.k.saturating_mul(factor).min(widest);
+        let restrict = opts.provenance.and_then(|f| self.memory_ids_matching(f));
 
-        let mut candidates: Vec<Candidate>;
+        let mut found: Vec<Found>;
         let mut round = 0;
-        let ranked = loop {
-            let ranked = self.index.ranked_search(
-                req.embedding,
-                req.query_text,
-                req.tags,
-                req.tags_or,
-                req.time_range,
-                restrict.as_ref(),
-                pool,
+        // Matches this caller may not see or that are no longer current take
+        // no part: neither in the pool nor in the scale the rest is ranked on.
+        let (matches, scale) = loop {
+            let matches = self.index.matches(
+                &SearchRequest {
+                    text: req.query_text,
+                    tags: req.tags,
+                    tags_or: req.tags_or,
+                    time_range: req.time_range,
+                    restrict: restrict.as_ref(),
+                    scope: req.scope(),
+                    order: match req.order {
+                        RecallOrder::Score => SearchOrder::Relevance,
+                        RecallOrder::Similarity => SearchOrder::Similarity,
+                    },
+                    ..SearchRequest::new(req.embedding, pool)
+                },
+                |id| self.hidden_by_edge(id, at, now),
             );
-            candidates = self.load_visible(&ranked.hits, req, at, now);
-            if candidates.len() >= req.k || !ranked.saturated || round == WIDEN_ROUNDS {
-                break ranked;
-            }
-            // The pool filled up with memories this caller may not see or
-            // that are no longer current. Search the caller's own next, then
-            // deeper.
-            if round == 0
-                && let Some(owned) = self.visible_ids(req.agent, req.user)
+            found = self.load_visible(&matches.found, req, at, now);
+            if found.len() >= req.k || !matches.saturated || round == WIDEN_ROUNDS || pool == widest
             {
-                restrict = Some(match restrict {
-                    Some(r) => r.intersection(&owned).copied().collect(),
-                    None => owned,
-                });
+                let loaded: HashSet<MemoryId> = found.iter().map(|f| f.matched.id).collect();
+                let dropped: HashSet<MemoryId> = matches
+                    .found
+                    .iter()
+                    .map(|m| m.id)
+                    .filter(|id| !loaded.contains(id))
+                    .collect();
+                let scale = self.index.scale(&matches, |id| dropped.contains(&id));
+                break (matches, scale);
             }
-            pool = pool.saturating_mul(WIDEN_FACTOR);
+            // The pool filled up with memories that are no longer current.
+            pool = pool.saturating_mul(WIDEN_FACTOR).min(widest);
             round += 1;
         };
+        let on_scale = |found: Vec<Found>| -> Vec<Candidate> {
+            found
+                .into_iter()
+                .map(|f| {
+                    let hit = self.index.rank(&f.matched, &scale);
+                    Candidate {
+                        hit: RecallHit {
+                            id: hit.id,
+                            score: hit.relevance,
+                            similarity: hit.similarity,
+                            relevance: hit.relevance,
+                            context_boost: 0.0,
+                        },
+                        salience: f.salience,
+                        node: f.node,
+                    }
+                })
+                .collect()
+        };
+        let mut candidates = on_scale(found);
+        candidates.sort_by(|a, b| {
+            b.hit
+                .relevance
+                .total_cmp(&a.hit.relevance)
+                .then_with(|| b.hit.id.cmp(&a.hit.id))
+        });
 
         let boost = opts.context_boost.unwrap_or(cfg.context_boost);
         let boosting = by_score && !boost.is_off();
@@ -401,16 +464,16 @@ impl MenteDb {
         if !extra.is_empty() {
             let mut seen: HashSet<MemoryId> = candidates.iter().map(|c| c.hit.id).collect();
             extra.retain(|id| {
-                seen.insert(*id) && restrict.as_ref().is_none_or(|allowed| allowed.contains(id))
+                seen.insert(*id)
+                    && restrict.as_ref().is_none_or(|allowed| allowed.contains(id))
+                    && !self.hidden_by_edge(*id, at, now)
             });
-            let found = self
+            let more = self
                 .index
-                .rank_ids(req.embedding, req.query_text, &extra, &ranked.scale);
-            candidates.extend(
-                self.load_visible(&found, req, at, now)
-                    .into_iter()
-                    .filter(|c| passes_filters(&c.node, req)),
-            );
+                .match_ids(req.embedding, matches.terms.as_ref(), &extra);
+            let mut more = self.load_visible(&more, req, at, now);
+            more.retain(|f| passes_filters(&f.node, req));
+            candidates.extend(on_scale(more));
         }
         if boosting {
             apply_context_boost(&mut candidates, &boost);
@@ -474,7 +537,7 @@ impl MenteDb {
 
         let mut similarity_bar = None;
         if opts.may_abstain && !candidates.is_empty() {
-            let (stands_out, bar) = self.stands_out(&candidates, req);
+            let (stands_out, bar) = self.stands_out(&candidates, req, matches.terms.as_ref());
             similarity_bar = bar;
             if !stands_out {
                 Self::record_latency(&self.search_latency_us, started.elapsed());
@@ -482,14 +545,14 @@ impl MenteDb {
                     hits: Vec::new(),
                     abstained: true,
                     similarity_bar,
-                    spread_share: ranked.scale.spread_share(),
+                    spread_share: scale.spread_share(),
                 });
             }
         }
 
         if by_score {
-            self.newest_version_first(&mut candidates, at);
-            self.newest_on_subject_first(&mut candidates, at);
+            self.newest_version_first(&mut candidates, at, matches.terms.as_ref());
+            self.newest_on_subject_first(&mut candidates, at, matches.terms.as_ref());
         }
         if want_mmr && candidates.len() > 1 {
             let rel: Vec<f32> = candidates.iter().map(|c| c.hit.score).collect();
@@ -510,8 +573,8 @@ impl MenteDb {
                 c.hit.score = blend(c.hit.score, c.salience);
             }
             sort_candidates(&mut candidates);
-            self.newest_version_first(&mut candidates, at);
-            self.newest_on_subject_first(&mut candidates, at);
+            self.newest_version_first(&mut candidates, at, matches.terms.as_ref());
+            self.newest_on_subject_first(&mut candidates, at, matches.terms.as_ref());
         }
 
         let hits: Vec<RecallHit> = candidates.into_iter().map(|c| c.hit).collect();
@@ -524,7 +587,7 @@ impl MenteDb {
             hits,
             abstained: false,
             similarity_bar,
-            spread_share: ranked.scale.spread_share(),
+            spread_share: scale.spread_share(),
         })
     }
 
@@ -569,41 +632,32 @@ impl MenteDb {
         })
     }
 
-    /// Load the hits a request may return, in order. No lock is held while a
-    /// memory is read from storage, so a waiting writer (and the readers
+    /// Load the matches a request may return, in order. No lock is held while
+    /// a memory is read from storage, so a waiting writer (and the readers
     /// queued behind it) never waits for this recall's I/O.
     fn load_visible(
         &self,
-        hits: &[RankedHit],
+        matches: &[Match],
         req: &RecallRequest<'_>,
         at: Timestamp,
         now: Timestamp,
-    ) -> Vec<Candidate> {
-        let kept: Vec<&RankedHit> = hits
-            .iter()
-            .filter(|h| !self.hidden_by_edge(h.id, at, now))
-            .collect();
+    ) -> Vec<Found> {
         let pages: HashMap<MemoryId, _> = self
-            .pages_of(kept.iter().map(|h| &h.id))
+            .pages_of(matches.iter().map(|m| &m.id))
             .into_iter()
             .collect();
-        kept.into_iter()
-            .filter_map(|h| {
-                let node = self.storage.load_memory(*pages.get(&h.id)?).ok()?;
+        matches
+            .iter()
+            .filter_map(|m| {
+                let node = self.storage.load_memory(*pages.get(&m.id)?).ok()?;
                 if !node_active_at(&node, at, now)
                     || !agent_visible(node.agent_id, req.agent)
                     || !user_visible(node.user_id, req.user)
                 {
                     return None;
                 }
-                Some(Candidate {
-                    hit: RecallHit {
-                        id: h.id,
-                        score: h.relevance,
-                        similarity: h.similarity,
-                        relevance: h.relevance,
-                        context_boost: 0.0,
-                    },
+                Some(Found {
+                    matched: *m,
                     salience: self.decayed_salience_at(&node, at),
                     node,
                 })
@@ -618,33 +672,24 @@ impl MenteDb {
         agent: Option<AgentId>,
         user: Option<UserId>,
     ) -> Option<HashSet<MemoryId>> {
-        let either = |mine: String, shared: String| -> HashSet<MemoryId> {
-            self.index
-                .bitmap
-                .query_tags_or(&[mine.as_str(), shared.as_str()])
-                .into_iter()
-                .collect()
-        };
-        let by_agent = agent.map(|a| either(agent_index_key(a), agent_index_key(AgentId::nil())));
-        let by_user = user.map(|u| either(user_index_key(u), user_index_key(UserId::nil())));
-        match (by_agent, by_user) {
-            (Some(a), Some(u)) => Some(a.intersection(&u).copied().collect()),
-            (a, u) => a.or(u),
-        }
+        let view = self.index.owners.view(Scope { agent, user });
+        (!view.is_open()).then(|| view.ids().copied().collect())
     }
 
     /// Whether any candidate matches better than unrelated memories would,
     /// and the similarity bar used.
-    fn stands_out(&self, candidates: &[Candidate], req: &RecallRequest<'_>) -> (bool, Option<f32>) {
+    fn stands_out(
+        &self,
+        candidates: &[Candidate],
+        req: &RecallRequest<'_>,
+        terms: Option<&QueryTerms>,
+    ) -> (bool, Option<f32>) {
         let cfg = &self.cognitive_config.abstention;
         let Some(noise) = cfg.noise.or_else(|| self.calibration.as_ref()?.noise()) else {
             return (true, None);
         };
-        let searched = self
-            .visible_ids(req.agent, req.user)
-            .map_or_else(|| self.memory_count(), |ids| ids.len())
-            + self.index.passages.len();
-        let bar = noise_ceiling(noise, searched, cfg.chance);
+        let searched = self.index.owners.totals(req.scope());
+        let bar = noise_ceiling(noise, searched.memories + searched.passages, cfg.chance);
         let similar = candidates
             .iter()
             .any(|c| c.hit.similarity.is_some_and(|s| s >= bar));
@@ -652,8 +697,8 @@ impl MenteDb {
             return (true, Some(bar));
         }
         let ids: Vec<MemoryId> = candidates.iter().map(|c| c.hit.id).collect();
-        let by_words = req.query_text.is_some_and(|text| {
-            self.index.bm25.evidence(text, &ids).iter().any(|(_, e)| {
+        let by_words = terms.is_some_and(|terms| {
+            self.index.bm25.evidence(terms, &ids).iter().any(|(_, e)| {
                 e.coverage >= cfg.keyword_coverage
                     || e.expected_by_chance <= cfg.keyword_expected_max
             })
@@ -668,11 +713,32 @@ impl MenteDb {
     /// be two events rather than two values, so among turns the newer only
     /// moves up when it is about as relevant
     /// (`CognitiveConfig::turn_version_gap`).
-    fn newest_version_first(&self, candidates: &mut Vec<Candidate>, at: Timestamp) {
+    ///
+    /// The part that differs may also name another subject ("My friend Ana
+    /// works at the hospital", then the same of Ben). So the newer must hold
+    /// every word the question shares with the older, and without a question
+    /// in words the two may only differ at the end of the sentence.
+    fn newest_version_first(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        at: Timestamp,
+        terms: Option<&QueryTerms>,
+    ) {
+        let asked: Vec<&str> = terms.iter().flat_map(|t| t.words()).collect();
+        let same_subject = |new: &str, old: &str| {
+            if asked.is_empty() {
+                last_word(new) != last_word(old)
+            } else {
+                holds_all_of(&words_held(&asked, new), &words_held(&asked, old))
+            }
+        };
         // A value update keeps the sentence's opening words, so only memories
         // that share an owner, a scope and their first two words can pair up.
         let mut groups: HashMap<VersionGroup<'_>, Vec<MemoryId>> = HashMap::new();
-        for c in candidates.iter() {
+        for c in candidates.iter().take(SENTENCE_WINDOW) {
+            if c.node.content.len() > MAX_SENTENCE_BYTES {
+                continue;
+            }
             let words: Vec<String> = c
                 .node
                 .content
@@ -684,7 +750,7 @@ impl MenteDb {
             if words.len() < 2 || c.node.effective_time() > at {
                 continue;
             }
-            groups
+            let group = groups
                 .entry((
                     c.node.agent_id,
                     c.node.user_id,
@@ -692,8 +758,10 @@ impl MenteDb {
                     c.node.is_raw_turn(),
                     words.join(" "),
                 ))
-                .or_default()
-                .push(c.hit.id);
+                .or_default();
+            if group.len() < VERSION_WINDOW {
+                group.push(c.hit.id);
+            }
         }
         let groups: Vec<Vec<MemoryId>> = groups.into_values().filter(|g| g.len() > 1).collect();
         for group in groups {
@@ -714,6 +782,10 @@ impl MenteDb {
                         .write_inference
                         .newer_version(&candidates[above].node, &candidates[below].node)
                         == Some(candidates[below].hit.id)
+                        && same_subject(
+                            &candidates[below].node.content,
+                            &candidates[above].node.content,
+                        )
                     {
                         let mut newer = candidates.remove(below);
                         newer.hit.score = newer.hit.score.max(candidates[above].hit.score);
@@ -731,10 +803,27 @@ impl MenteDb {
     /// changes: both stay in the result, and a memory only passes one whose
     /// relevance leads by at most `CognitiveConfig::subject_version_gap`
     /// (`turn_version_gap` for events, which are more often both true).
-    fn newest_on_subject_first(&self, candidates: &mut Vec<Candidate>, at: Timestamp) {
+    ///
+    /// Vectors alone cannot tell "Ben works at Meta" from news about Ana, so
+    /// the newer must also hold every word the question shares with the older.
+    /// Without a question in words nothing moves.
+    fn newest_on_subject_first(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        at: Timestamp,
+        terms: Option<&QueryTerms>,
+    ) {
+        let asked: Vec<&str> = terms.iter().flat_map(|t| t.words()).collect();
+        if asked.is_empty() {
+            return;
+        }
         let floor = self.same_subject_floor();
         let apart = self.cognitive_config.subject_version_min_apart_us.max(1);
         let window = candidates.len().min(VERSION_WINDOW);
+        let mut held: Vec<Vec<bool>> = candidates[..window]
+            .iter()
+            .map(|c| words_held(&asked, &c.node.content))
+            .collect();
         let mut above = 0;
         while above < window {
             let old = &candidates[above];
@@ -756,6 +845,8 @@ impl MenteDb {
                         && new.node.user_id == old.node.user_id
                         && old.hit.relevance - new.hit.relevance <= gap
                         && scope_tags(&new.node) == scope
+                        && held[above].contains(&true)
+                        && holds_all_of(&held[j], &held[above])
                         && Self::cosine(&new.node.embedding, &old.node.embedding) >= floor
                 })
                 .max_by_key(|&j| candidates[j].node.effective_time());
@@ -763,6 +854,7 @@ impl MenteDb {
                 let mut newer = candidates.remove(j);
                 newer.hit.score = newer.hit.score.max(candidates[above].hit.score);
                 candidates.insert(above, newer);
+                held[above..=j].rotate_right(1);
             }
             above += 1;
         }
@@ -778,27 +870,38 @@ impl MenteDb {
             .unwrap_or(self.cognitive_config.inference_config.related_min)
     }
 
-    /// Run `f` on the turn line of a session, building it on first use.
+    /// Run `f` on the turn line of a session, building it on first use. The
+    /// session is read without holding the lock all sessions share, unless
+    /// turns keep arriving in it meanwhile.
     fn with_session_line<T>(
         &self,
         key: &SessionKey,
         f: impl FnOnce(&mut Vec<(u64, MemoryId)>) -> T,
     ) -> T {
-        let mut lines = self.session_lines.lock();
-        if !lines.lines.contains_key(key) {
-            if lines.lines.len() >= MAX_SESSION_LINES {
-                lines.lines.clear();
-            }
-            let mut line: Vec<(u64, MemoryId)> = self
-                .memory_ids_in_session(&key.0)
-                .into_iter()
+        let read = || -> (Vec<MemoryId>, Vec<(u64, MemoryId)>) {
+            let ids = self.memory_ids_in_session(&key.0);
+            let mut line: Vec<(u64, MemoryId)> = ids
+                .iter()
                 .filter_map(|id| {
-                    let node = self.get_memory(id).ok()?;
+                    let node = self.get_memory(*id).ok()?;
                     let (k, position) = turn_place(&node)?;
-                    (k == *key).then_some((position?, id))
+                    (k == *key).then_some((position?, *id))
                 })
                 .collect();
             line.sort_unstable();
+            (ids, line)
+        };
+        let known = self.session_lines.lock().lines.contains_key(key);
+        let built = (!known).then(read);
+        let mut lines = self.session_lines.lock();
+        if !lines.lines.contains_key(key) {
+            let line = match built {
+                Some((ids, line)) if self.memory_ids_in_session(&key.0) == ids => line,
+                _ => read().1,
+            };
+            if lines.lines.len() >= MAX_SESSION_LINES {
+                lines.lines.clear();
+            }
             lines.lines.insert(key.clone(), line);
         }
         f(lines.lines.entry(key.clone()).or_default())
@@ -860,6 +963,39 @@ impl MenteDb {
         }
         out
     }
+}
+
+/// For each word asked for, whether `text` holds it or another form of it.
+/// Forms are told by a shared start of at least four letters that covers all
+/// but two of the shorter word ("works" and "work", "moved" and "moving").
+fn words_held(asked: &[&str], text: &str) -> Vec<bool> {
+    let mut text = text;
+    if text.len() > MAX_COMPARED_BYTES {
+        text = &text[..text.floor_char_boundary(MAX_COMPARED_BYTES)];
+    }
+    let words: HashSet<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\'').to_lowercase())
+        .collect();
+    let same = |a: &str, b: &str| {
+        let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        let (a, b) = (a.chars().count(), b.chars().count());
+        shared >= 4 && shared + 2 >= a.min(b) && shared + 3 >= a.max(b)
+    };
+    asked
+        .iter()
+        .map(|a| words.contains(*a) || words.iter().any(|w| same(a, w)))
+        .collect()
+}
+
+fn holds_all_of(new: &[bool], old: &[bool]) -> bool {
+    old.iter().zip(new).all(|(old, new)| *new || !*old)
+}
+
+fn last_word(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .rfind(|w| !w.is_empty())
+        .map(str::to_lowercase)
 }
 
 /// The scope tags of a memory, in a stable order.

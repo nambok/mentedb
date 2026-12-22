@@ -16,6 +16,8 @@ pub mod bm25;
 pub mod hnsw;
 /// Composite index manager for hybrid search across all index types.
 pub mod manager;
+/// Owners of memories and totals per owner.
+pub mod owners;
 /// Extra vectors for the parts of long memories.
 pub mod passages;
 /// Salience index for top k retrieval by importance score.

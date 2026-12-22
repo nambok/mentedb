@@ -62,7 +62,7 @@ use mentedb_consolidation::decay::{DecayConfig, DecayEngine};
 use mentedb_context::{AssemblyConfig, ContextAssembler, ContextWindow, ScoredMemory};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
-use mentedb_core::memory::MemoryType;
+use mentedb_core::memory::{MemoryType, check_vector};
 use mentedb_core::text::split_windows;
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 use mentedb_core::{MemoryEdge, MemoryNode, MenteError, Passages};
@@ -362,6 +362,24 @@ pub enum StoreOutcome {
     /// Not written: it duplicates the existing memory `of`.
     Duplicate { of: MemoryId },
 }
+/// Most texts sent to the embedder in one call. Providers limit both the
+/// number of inputs and the size of a request.
+const EMBED_CHUNK: usize = 64;
+
+/// Embed `texts` in one call, one usable vector for each or an error.
+fn embed_exactly(embedder: &dyn EmbeddingProvider, texts: &[&str]) -> MenteResult<Vec<Vec<f32>>> {
+    let vectors = embedder.embed_batch(texts)?;
+    if vectors.len() != texts.len() {
+        return Err(MenteError::Storage(format!(
+            "embedder returned {} vectors for {} texts",
+            vectors.len(),
+            texts.len()
+        )));
+    }
+    vectors.iter().try_for_each(|v| check_vector(v))?;
+    Ok(vectors)
+}
+
 /// Most memories a vector query with a WHERE clause loads while looking for
 /// enough that pass it.
 const MAX_FILTERED_FETCH: usize = 4096;
@@ -1141,6 +1159,17 @@ impl MenteDb {
             }
         }
 
+        // The owner index is derived from those keys. A memory it still lacks
+        // (stored without a vector after the last snapshot) is indexed now.
+        index.rebuild_owners();
+        for (memory_id, page_id) in &page_map {
+            if !index.owners.contains(*memory_id)
+                && let Ok(node) = storage.load_memory(*page_id)
+            {
+                index.index_memory(&node);
+            }
+        }
+
         let write_inference =
             WriteInferenceEngine::with_config(cognitive_config.inference_config.clone());
         let decay = DecayEngine::new(cognitive_config.decay_config.clone());
@@ -1405,6 +1434,7 @@ impl MenteDb {
         // contradiction checks and dedup. Embed it here when an embedder is
         // configured, so callers that send only text are still searchable.
         self.embed_nodes(std::slice::from_mut(&mut node))?;
+        check_vector(&node.embedding)?;
         let id = node.id;
         debug!("Storing memory {}", id);
 
@@ -1791,10 +1821,14 @@ impl MenteDb {
         Ok(ids)
     }
 
-    /// Embed what these nodes still lack, in one provider call: a vector for
-    /// each that carries text and none, and one per passage for each long
-    /// text (see [`PassageConfig`]). Passages of a text that has changed
-    /// since are dropped. Without an embedder nodes stay as they are.
+    /// Embed what these nodes still lack: a vector for each that carries text
+    /// and none, and one per passage for each long text (see
+    /// [`PassageConfig`]). Passages of a text that has changed since are
+    /// dropped. Without an embedder nodes stay as they are.
+    ///
+    /// A memory needs its own vector, so failing to get one is an error. It
+    /// can do without passages: when those fail the memory is stored as it is
+    /// and [`Self::add_missing_passages`] can add them later.
     fn embed_nodes(&self, nodes: &mut [MemoryNode]) -> MenteResult<()> {
         let cfg = &self.cognitive_config.passages;
         let mut whole: Vec<(usize, String)> = Vec::new();
@@ -1804,7 +1838,14 @@ impl MenteDb {
             if node.passages.as_ref().is_some_and(|p| !p.are_of(&text)) {
                 node.passages = None;
             }
-            if node.passages.is_none() && cfg.max > 0 && text.len() > cfg.from_bytes {
+            // Vectors of another dimension than the memory's own could never
+            // be found by the same query.
+            let fits = node.embedding.is_empty()
+                || self
+                    .embedder
+                    .as_ref()
+                    .is_some_and(|e| e.dimensions() == node.embedding.len());
+            if node.passages.is_none() && cfg.max > 0 && text.len() > cfg.from_bytes && fits {
                 long.push((i, text.clone()));
             }
             if node.embedding.is_empty() && !text.is_empty() {
@@ -1814,38 +1855,66 @@ impl MenteDb {
         let Some(embedder) = &self.embedder else {
             return Ok(());
         };
-        if whole.is_empty() && long.is_empty() {
-            return Ok(());
+        let texts: Vec<&str> = whole.iter().map(|(_, text)| text.as_str()).collect();
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_CHUNK) {
+            vectors.extend(embed_exactly(embedder.as_ref(), chunk)?);
         }
-        let parts: Vec<Vec<&str>> = long
+        for ((i, _), vector) in whole.iter().zip(vectors) {
+            nodes[*i].embedding = vector;
+        }
+
+        let parts: Vec<(usize, &str)> = long
             .iter()
-            .map(|(_, text)| {
+            .enumerate()
+            .flat_map(|(l, (_, text))| {
                 // A text too long for `max` passages gets longer ones, so its
                 // end is never left out. A cut may fall halfway a passage.
                 split_windows(text, cfg.bytes.max((text.len() * 2).div_ceil(cfg.max)))
+                    .into_iter()
+                    .map(move |part| (l, part))
             })
             .collect();
-        let texts: Vec<&str> = whole
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .chain(parts.iter().flatten().copied())
-            .collect();
-        let vectors = embedder.embed_batch(&texts)?;
-        if vectors.len() != texts.len() {
-            return Err(MenteError::Storage(format!(
-                "embedder returned {} vectors for {} texts",
-                vectors.len(),
-                texts.len()
-            )));
+        let mut own: Vec<Vec<Vec<f32>>> = vec![Vec::new(); long.len()];
+        let mut wanted = vec![0usize; long.len()];
+        parts.iter().for_each(|(l, _)| wanted[*l] += 1);
+        for chunk in parts.chunks(EMBED_CHUNK) {
+            let texts: Vec<&str> = chunk.iter().map(|(_, part)| *part).collect();
+            match embed_exactly(embedder.as_ref(), &texts) {
+                Ok(vectors) => {
+                    for ((l, _), v) in chunk.iter().zip(vectors) {
+                        own[*l].push(v);
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "stored without the vectors of some passages");
+                    break;
+                }
+            }
         }
-        let mut vectors = vectors.into_iter();
-        for ((i, _), vector) in whole.iter().zip(vectors.by_ref()) {
-            nodes[*i].embedding = vector;
+        for (((i, text), own), wanted) in long.iter().zip(&own).zip(wanted) {
+            let node = &mut nodes[*i];
+            if own.len() == wanted && own.iter().all(|v| v.len() == node.embedding.len()) {
+                node.passages = Some(Passages::new(text, own));
+            }
         }
-        for ((i, text), parts) in long.iter().zip(&parts) {
-            let own: Vec<Vec<f32>> = vectors.by_ref().take(parts.len()).collect();
-            nodes[*i].passages = Some(Passages::new(text, &own));
+        Ok(())
+    }
+
+    /// Replace the text of a stored memory everywhere: its record, its vector
+    /// and passages, and every index. Without an embedder it keeps its vector,
+    /// which is all a search by meaning could still find it with. When the
+    /// embedder fails it has none until [`Self::reembed_ids`] makes one.
+    fn rewrite_text(&self, page: PageId, mut node: MemoryNode, text: String) -> MenteResult<()> {
+        node.content = text;
+        if self.embedder.is_some() {
+            node.embedding = Vec::new();
         }
+        if let Err(e) = self.embed_nodes(std::slice::from_mut(&mut node)) {
+            warn!(error = %e, id = %node.id, "changed a text without a vector for it");
+        }
+        self.update_node(page, &node)?;
+        self.index.index_memory(&node);
         Ok(())
     }
 
@@ -1858,6 +1927,7 @@ impl MenteDb {
         self.embed_nodes(&mut nodes)?;
         // Validate all embeddings upfront
         for node in &nodes {
+            check_vector(&node.embedding)?;
             if self.embedding_dim > 0
                 && !node.embedding.is_empty()
                 && node.embedding.len() != self.embedding_dim
@@ -3437,13 +3507,10 @@ impl MenteDb {
                 reason,
             } => {
                 debug!("Updating content of {}: {}", memory, reason);
-                if let Ok(mut node) = self.get_memory(memory) {
-                    node.content = new_content;
-                    if let Some(pid) = self.page_of(memory) {
-                        self.update_node(pid, &node)?;
-                    }
-                    self.index.remove_memory(memory, &node);
-                    self.index.index_memory(&node);
+                if let Ok(node) = self.get_memory(memory)
+                    && let Some(page) = self.page_of(memory)
+                {
+                    self.rewrite_text(page, node, new_content)?;
                 }
             }
         }
@@ -3643,6 +3710,7 @@ impl MenteDb {
             if embedding.len() != target {
                 continue;
             }
+            check_vector(&embedding)?;
             self.index.remove_vector_only(node.id);
             node.embedding = embedding;
             node.passages = None;
@@ -4095,7 +4163,12 @@ impl MenteDb {
                 // LIMIT counts results that pass the WHERE clause, so fetch
                 // deeper until enough do, nothing is left, or the limit on
                 // how many memories one query may load is reached.
-                let mut fetch = if filtered { k.saturating_mul(4) } else { *k };
+                let deepest = MAX_FILTERED_FETCH.max(*k);
+                let mut fetch = if filtered {
+                    k.saturating_mul(4).min(deepest)
+                } else {
+                    *k
+                };
                 let mut scored = loop {
                     let hits = self
                         .recall_detailed(&RecallRequest {
@@ -4108,14 +4181,10 @@ impl MenteDb {
                     let exhausted = hits.len() < fetch;
                     let mut scored = self.load_scored_memories(&hits);
                     scored.retain(|sm| matches(&sm.memory));
-                    if scored.len() >= *k
-                        || exhausted
-                        || !filtered
-                        || fetch >= MAX_FILTERED_FETCH.max(*k)
-                    {
+                    if scored.len() >= *k || exhausted || !filtered || fetch >= deepest {
                         break scored;
                     }
-                    fetch = fetch.saturating_mul(4);
+                    fetch = fetch.saturating_mul(4).min(deepest);
                 };
                 scored.truncate(*k);
                 // Optional entity leg: boost candidates linked to an entity the
@@ -4163,6 +4232,7 @@ impl MenteDb {
                         condition.as_ref(),
                         k,
                         now,
+                        false,
                     ) {
                         return Ok(top);
                     }
@@ -4196,6 +4266,22 @@ impl MenteDb {
                             .into_iter()
                             .collect(),
                     ));
+                    let by_salience = order_by
+                        .as_ref()
+                        .is_none_or(|ob| self.salience_top_k_applies(ob));
+                    if self.cognitive_config.mql_salience_top_k
+                        && by_salience
+                        && let Some(top) = self.salience_top_k(
+                            tagged.as_ref(),
+                            filters,
+                            condition.as_ref(),
+                            k,
+                            now,
+                            true,
+                        )
+                    {
+                        return Ok(top);
+                    }
                     let mut scored = self.load_matching(tagged.as_ref(), &[], None, None, now);
                     for sm in &mut scored {
                         sm.score = self.decayed_salience_at(&sm.memory, now);
@@ -4253,7 +4339,7 @@ impl MenteDb {
                 if let Some(ob) = order_by
                     && self.salience_top_k_applies(ob)
                     && let Some(top) =
-                        self.salience_top_k(candidates.as_ref(), filters, None, k, now)
+                        self.salience_top_k(candidates.as_ref(), filters, None, k, now, false)
                 {
                     return Ok(top);
                 }
@@ -5716,15 +5802,9 @@ impl MenteDb {
             {
                 // Update existing summary content
                 let mut updated = mem.clone();
-                updated.content = summary.to_string();
                 hosting::mark_derived(&mut updated, hosting::DerivedKind::Community, &inherited);
-                if let Some(ref embedder) = self.embedder {
-                    updated.embedding = embedder
-                        .embed(summary)
-                        .unwrap_or_else(|_| updated.embedding.clone());
-                }
-                self.update_node(*pid, &updated)?;
                 existing_id = Some(updated.id);
+                self.rewrite_text(*pid, updated, summary.to_string())?;
                 break;
             }
         }
@@ -5859,19 +5939,14 @@ impl MenteDb {
                 // without this the "updated" time stayed frozen at first creation
                 // (a regenerated profile still showed "updated N days ago").
                 let mut updated = mem.clone();
-                updated.content = profile.to_string();
                 hosting::mark_derived(&mut updated, hosting::DerivedKind::Profile, &HashMap::new());
                 updated.created_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_micros() as u64;
-                if let Some(ref embedder) = self.embedder {
-                    updated.embedding = embedder
-                        .embed(profile)
-                        .unwrap_or_else(|_| updated.embedding.clone());
-                }
-                self.update_node(*pid, &updated)?;
-                return Ok(updated.id);
+                let id = updated.id;
+                self.rewrite_text(*pid, updated, profile.to_string())?;
+                return Ok(id);
             }
         }
 
@@ -6185,6 +6260,35 @@ mod order_by_tests {
             ),
             vec!["low".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod update_content_tests {
+    use super::*;
+    use mentedb_embedding::HashEmbeddingProvider;
+
+    #[test]
+    fn a_changed_text_gets_its_own_vector_and_passages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MenteDb::open_with_embedder(dir.path(), Box::new(HashEmbeddingProvider::new(64)))
+            .unwrap();
+        let old: String = (0..300).map(|i| format!("cellar{i} ")).collect();
+        let node = MemoryNode::new(AgentId::nil(), MemoryType::Semantic, old, Vec::new());
+        let id = node.id;
+        db.store(node).unwrap();
+        let new: String = (0..300).map(|i| format!("garden{i} ")).collect();
+        db.apply_inferred_action(InferredAction::UpdateContent {
+            memory: id,
+            new_content: new.clone(),
+            reason: "test".into(),
+        })
+        .unwrap();
+        let kept = db.get_memory(id).unwrap();
+        let vector = db.embed_text(&new).unwrap().unwrap();
+        assert_eq!(kept.embedding, vector);
+        assert!(kept.passages.is_some_and(|p| p.are_of(&new)));
+        assert!(db.recall_similar(&vector, 1).unwrap()[0].1 > 0.99);
     }
 }
 

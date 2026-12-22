@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{MenteError, MenteResult};
 use crate::passages::Passages;
 use crate::provenance::{Provenance, SourceKind};
 use crate::types::*;
@@ -253,6 +254,16 @@ impl MemoryNode {
     /// Returns true if this memory has been invalidated.
     pub fn is_invalidated(&self) -> bool {
         self.valid_until.is_some()
+    }
+}
+
+/// Refuse a vector that would poison every comparison made with it: one with
+/// NaN or infinite values, or so large that its length is infinite.
+pub fn check_vector(v: &[f32]) -> MenteResult<()> {
+    if v.iter().map(|x| x * x).sum::<f32>().is_finite() {
+        Ok(())
+    } else {
+        Err(MenteError::InvalidEmbedding)
     }
 }
 

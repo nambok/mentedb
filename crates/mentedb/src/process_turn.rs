@@ -780,10 +780,13 @@ impl MenteDb {
                     new_content,
                     ..
                 } => {
-                    if let Ok(mut mem) = self.get_memory(*memory) {
-                        mem.content = new_content.clone();
-                        let _ = self.store(mem);
-                        applied += 1;
+                    if let Ok(mem) = self.get_memory(*memory)
+                        && let Some(page) = self.page_of(*memory)
+                    {
+                        match self.rewrite_text(page, mem, new_content.clone()) {
+                            Ok(()) => applied += 1,
+                            Err(e) => tracing::warn!("failed to update a memory: {e}"),
+                        }
                     }
                 }
                 crate::InferredAction::PropagateBeliefChange { root, delta } => {

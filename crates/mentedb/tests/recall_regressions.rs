@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mentedb::MenteDb;
 use mentedb::context::DeltaTracker;
 use mentedb::llm_consolidation::{ConflictDetectionParams, ConsolidationParams};
 use mentedb::process_turn::ProcessTurnInput;
+use mentedb::{CognitiveConfig, MenteDb};
 use mentedb_cognitive::llm::{LlmJudge, LlmJudgeError};
 use mentedb_consolidation::archival::ArchivalDecision;
 use mentedb_core::edge::EdgeType;
@@ -203,16 +203,21 @@ fn similarity_recall_returns_true_cosines() {
     let (db, _dir) = open();
     let mut v = Vectors(99);
     let q = v.random();
-    for i in 0..60u64 {
-        let c = 0.10 + 0.50 * (i as f32 / 60.0);
-        let e = v.at(&q, c);
-        put(
-            &db,
-            fact(&format!("note {i} delta{i}"), e, (60 - i) * DAY_US),
-        );
-    }
+    // One near exact match, far ahead of everything else.
+    let e = v.at(&q, 0.97);
+    let mut nearest = vec![put(&db, fact("the match", e, 0))];
+    let notes: Vec<MemoryId> = (0..60u64)
+        .map(|i| {
+            let e = v.at(&q, 0.50 * (i as f32 / 60.0) - 0.10);
+            put(
+                &db,
+                fact(&format!("note {i} delta{i}"), e, (60 - i) * DAY_US),
+            )
+        })
+        .collect();
+    nearest.extend(notes.iter().rev().take(7));
     let hits = db.recall_similar(&q, 8).unwrap();
-    assert_eq!(hits.len(), 8);
+    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), nearest);
     for (id, score) in &hits {
         let real = dot(&q, &db.get_memory(*id).unwrap().embedding);
         assert!((score - real).abs() < 1e-3, "reported {score}, real {real}");
@@ -329,29 +334,39 @@ fn a_new_value_replaces_an_old_one_behind_many_fresh_memories() {
 }
 
 #[test]
-fn another_owners_memories_do_not_crowd_out_the_callers_own() {
-    let (db, _dir) = open();
+fn another_owners_memories_do_not_crowd_out_or_reorder_the_callers_own() {
     let mut v = Vectors(21);
     let q = v.random();
     let (mine, theirs) = (AgentId::new(), AgentId::new());
-    let mut own = fact("my note about kestrels", v.at(&q, 0.5), 0);
-    own.agent_id = mine;
-    let own = put(&db, own);
+    // Enough of their own that the first round is never short of results.
+    let own: Vec<MemoryNode> = (0..12)
+        .map(|i| {
+            let e = v.at(&q, 0.5 - 0.02 * i as f32);
+            let mut n = fact(&format!("my note{i} about kestrels"), e, i * DAY_US);
+            n.agent_id = mine;
+            n
+        })
+        .collect();
     let others: Vec<MemoryNode> = (0..300)
         .map(|i| {
-            let e = v.at(&q, 0.9);
+            let e = v.at(&q, if i < 6 { 0.9 } else { 0.2 });
             let mut n = fact(&format!("their note {i} kestrels"), e, 0);
             n.agent_id = theirs;
             n
         })
         .collect();
-    db.store_batch(others).unwrap();
-    let hits = db
-        .recall_hybrid_scoped_at_mode(
+    let at = now();
+    let run = |shared: bool| {
+        let (db, _dir) = open();
+        if shared {
+            db.store_batch(others.clone()).unwrap();
+        }
+        db.store_batch(own.clone()).unwrap();
+        db.recall_hybrid_scoped_at_mode(
             &q,
             Some("kestrels"),
             5,
-            now(),
+            at,
             None,
             false,
             None,
@@ -359,8 +374,12 @@ fn another_owners_memories_do_not_crowd_out_the_callers_own() {
             None,
             None,
         )
-        .unwrap();
-    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [own]);
+        .unwrap()
+    };
+    let alone = run(false);
+    assert_eq!(alone, run(true));
+    let expected: Vec<MemoryId> = own[..5].iter().map(|n| n.id).collect();
+    assert_eq!(alone.iter().map(|h| h.0).collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -668,7 +687,8 @@ fn removing_either_half_of_a_turn_removes_the_turn() {
 
 // A change told in other words shares no sentence with the old value and
 // often matches the question a little less well. Both are months old, so age
-// says nothing; what counts is which was said last.
+// says nothing; what counts is which was said last. The newer must name what
+// the question asks about, or it may be news about something else.
 #[test]
 fn a_change_told_in_other_words_comes_before_the_old_value() {
     let (db, _dir) = open();
@@ -689,15 +709,16 @@ fn a_change_told_in_other_words_comes_before_the_old_value() {
     let new = put(
         &db,
         fact(
-            "Brandt took over from the doctor in charge",
+            "Since the spring it is Brandt who runs the Larkspur clinic",
             new,
             60 * DAY_US,
         ),
     );
     // About as relevant and newer still, but on another subject.
     let other = put(&db, fact("parking behind the hall", other, 50 * DAY_US));
+    let asked = Some("Who runs the Larkspur clinic?");
     let hits: Vec<MemoryId> = db
-        .recall_hybrid_at(&q, None, 10, now(), None, None, None)
+        .recall_hybrid_at(&q, asked, 10, now(), None, None, None)
         .unwrap()
         .into_iter()
         .map(|h| h.0)
@@ -737,6 +758,47 @@ async fn the_conflict_budget_goes_to_the_closest_pairs() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert!(seen[0].contains("upstairs"), "{seen:?}");
+}
+
+// One memory cannot use up the calls: its closest neighbours are judged, and
+// only the closest when it already replaced a memory as it was written.
+#[tokio::test]
+async fn conflict_checks_per_memory_are_bounded() {
+    struct Counting(Arc<AtomicUsize>);
+    impl LlmJudge for Counting {
+        async fn complete(&self, _system: &str, _user: &str) -> Result<String, LlmJudgeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(r#"{"verdict":"compatible","reason":"x"}"#.into())
+        }
+    }
+    for (replaced, expected) in [(false, 3), (true, 1)] {
+        let (db, _dir) = open();
+        let mut v = Vectors(41);
+        let q = v.random();
+        for i in 0..6 {
+            let e = v.at(&q, 0.95 - 0.02 * i as f32);
+            put(&db, fact(&format!("alpha{i} beta{i} gamma{i}"), e, 0));
+        }
+        let new = fact("the kitchen now serves upstairs", q.clone(), 0);
+        let id = new.id;
+        if replaced {
+            let e = v.random();
+            let old = put(&db, fact("lunch is in the hall", e, DAY_US));
+            db.supersede_memory(old, new, now()).unwrap();
+        } else {
+            put(&db, new);
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        db.detect_conflicts_with_llm(
+            &[id],
+            Counting(asked.clone()),
+            &ConflictDetectionParams::default(),
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), expected);
+    }
 }
 
 // A reply is the model's text. It is stored as the assistant's and nothing in
@@ -792,4 +854,104 @@ fn context_is_part_of_the_vector() {
         .unwrap();
     assert_eq!(single.get_memory(one).unwrap().embedding, whole);
     assert_eq!(batch.get_memory(many).unwrap().embedding, whole);
+}
+
+/// Two people, one kind of fact. By vector alone the newer looks like news
+/// about the same subject.
+#[test]
+fn a_newer_fact_about_someone_else_never_takes_the_top_place() {
+    let (db, _dir) = open();
+    let mut v = Vectors(31);
+    let q = v.random();
+    // Enough unrelated memories that the two lie close on the scale.
+    for i in 0..20 {
+        let e = v.at(&q, 0.01 * i as f32);
+        put(
+            &db,
+            fact(&format!("item{i} is unrelated{i}"), e, i * DAY_US),
+        );
+    }
+    let ana = v.at(&q, 0.80);
+    // Close to the older fact and a little less so to the question.
+    let mut ben: Vec<f32> = v.at(&ana, 0.9);
+    let pull = 0.71 - dot(&q, &ben);
+    ben = unit(
+        ben.iter()
+            .zip(&q)
+            .map(|(b, q)| b + 1.2 * pull * q)
+            .collect(),
+    );
+    let ana = put(&db, fact("Ana works at Google", ana, 10 * DAY_US));
+    let gap = dot(&q, &ben);
+    assert!((0.6..0.79).contains(&gap), "{gap}");
+    let ben = put(&db, fact("Ben works at Meta", ben, DAY_US));
+    let top = |text: Option<&str>| {
+        let req = mentedb::recall::RecallRequest {
+            query_text: text,
+            ..mentedb::recall::RecallRequest::new(&q, 2)
+        };
+        let hits = db.recall_detailed(&req).unwrap().hits;
+        hits.iter().map(|h| h.id).collect::<Vec<_>>()
+    };
+    assert_eq!(top(None), [ana, ben]);
+    assert_eq!(top(Some("Where does Ana work?")), [ana, ben]);
+}
+
+/// The same for two sentences that differ in one word, which may be the
+/// person and not the value.
+#[test]
+fn one_sentence_about_two_people_is_not_two_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = CognitiveConfig {
+        write_inference: false,
+        ..Default::default()
+    };
+    let db = MenteDb::open_with_config(dir.path(), config).unwrap();
+    let mut v = Vectors(32);
+    let q = v.random();
+    // Enough unrelated memories that the two lie close on the scale.
+    for i in 0..20 {
+        let e = v.at(&q, 0.01 * i as f32);
+        put(
+            &db,
+            fact(&format!("item{i} is unrelated{i}"), e, i * DAY_US),
+        );
+    }
+    let ana = v.at(&q, 0.80);
+    let ben = v.at(&q, 0.71);
+    let ana = put(
+        &db,
+        fact("My friend Ana works at the big hospital", ana, 10 * DAY_US),
+    );
+    put(
+        &db,
+        fact("My friend Ben works at the big hospital", ben, DAY_US),
+    );
+    let req = mentedb::recall::RecallRequest {
+        query_text: Some("Where does Ana work?"),
+        ..mentedb::recall::RecallRequest::new(&q, 1)
+    };
+    assert_eq!(db.recall_detailed(&req).unwrap().hits[0].id, ana);
+}
+
+#[test]
+fn vectors_that_are_not_finite_are_refused() {
+    let (db, _dir) = open();
+    let mut v = Vectors(33);
+    let q = v.random();
+    let kept = put(&db, fact("a plain note", q.clone(), 0));
+    let with = |x: f32| {
+        let mut e = q.clone();
+        e[3] = x;
+        e
+    };
+    // The last is finite, but its length is not.
+    for bad in [f32::INFINITY, f32::NAN, 1e39f64 as f32, 1e25] {
+        let e = with(bad);
+        assert!(db.store(fact("bad", e.clone(), 0)).is_err(), "{bad}");
+        assert!(db.store_batch(vec![fact("bad", e.clone(), 0)]).is_err());
+        assert!(db.recall_similar(&e, 3).is_err(), "{bad}");
+    }
+    let hits = db.recall_similar(&q, 3).unwrap();
+    assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [kept]);
 }

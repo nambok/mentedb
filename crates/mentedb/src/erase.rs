@@ -997,6 +997,14 @@ fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Ver
                 finder: memchr::memmem::Finder::new(packed.as_bytes()).into_owned(),
             });
         }
+        // The same vectors as the index holds them.
+        for v in n.passages.iter().flat_map(|p| p.vectors()) {
+            needles.push(Needle {
+                memory: n.id,
+                kind: "embedding",
+                finder: memchr::memmem::Finder::new(&embedding_bytes(&v)).into_owned(),
+            });
+        }
     }
     let overlap = needles
         .iter()
@@ -1005,6 +1013,19 @@ fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Ver
         .unwrap_or(0)
         .saturating_sub(1);
     let mut hits: HashSet<(String, MemoryId, &'static str)> = HashSet::new();
+    // Passages an earlier edit replaced are no longer in the memory, so no
+    // pattern exists for them. Their file is checked by its structure: it may
+    // hold no vector that belongs to no memory.
+    let passages = dir.join("indexes").join("passages.bin");
+    if mentedb_index::passages::PassageIndex::leftovers(&passages) > 0 {
+        for n in nodes {
+            hits.insert((
+                "indexes/passages.bin".to_string(),
+                n.id,
+                "unowned passage vectors",
+            ));
+        }
+    }
     for (rel, path) in walk(dir) {
         if rel == "LOCK" {
             continue;

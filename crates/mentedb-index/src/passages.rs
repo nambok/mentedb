@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mentedb_core::error::{MenteError, MenteResult};
 use mentedb_core::types::MemoryId;
@@ -22,6 +23,13 @@ use crate::hnsw::{HnswConfig, HnswIndex};
 /// How much further a search looks when a few memories with many passages
 /// filled its first answer.
 const WIDEN: usize = 4;
+
+/// Removed vectors the graph carries on top of the live ones before it is
+/// built anew from the records at the next open.
+const SPARE_NODES: usize = 1000;
+
+/// Length of the stamp that starts the saved file.
+const STAMP: usize = 32;
 
 #[derive(Default)]
 struct Owners {
@@ -36,6 +44,8 @@ type Held = HashMap<MemoryId, (u64, Vec<MemoryId>)>;
 pub struct PassageIndex {
     vectors: HnswIndex,
     owners: RwLock<Owners>,
+    /// Whether anything changed since the last save.
+    changed: AtomicBool,
 }
 
 impl Default for PassageIndex {
@@ -43,6 +53,7 @@ impl Default for PassageIndex {
         Self {
             vectors: HnswIndex::new(HnswConfig::default()),
             owners: RwLock::new(Owners::default()),
+            changed: AtomicBool::new(true),
         }
     }
 }
@@ -74,42 +85,41 @@ impl PassageIndex {
             owners.of.insert(*id, owner);
         }
         owners.held.insert(owner, (print, ids));
+        drop(owners);
+        self.changed.store(true, Ordering::Release);
     }
 
-    fn take(&self, owner: MemoryId) -> Vec<MemoryId> {
-        let mut owners = self.owners.write();
-        let (_, ids) = owners.held.remove(&owner).unwrap_or_default();
-        for id in &ids {
-            owners.of.remove(id);
-        }
-        ids
+    /// Drop the passages of `owner` from search and overwrite their vectors.
+    /// A passage's id is known only here, so once it is dropped no later erase
+    /// could find what it left behind. Returns how many were overwritten.
+    pub fn remove(&self, owner: MemoryId) -> usize {
+        self.erase(owner, &HashSet::new())
     }
 
-    /// Drop the passages of `owner` from search.
-    pub fn remove(&self, owner: MemoryId) {
-        for id in self.take(owner) {
-            let _ = self.vectors.remove(id);
-        }
-    }
-
-    /// Drop the passages of `owner` and overwrite their vectors (see
-    /// [`HnswIndex::erase`]). Returns how many were overwritten. `erasing` is
-    /// everything the same erase removes.
+    /// [`Self::remove`] as one step of erasing all of `erasing`, none of whose
+    /// passages are used in the replacements (see [`HnswIndex::erase`]).
     pub fn erase(&self, owner: MemoryId, erasing: &HashSet<MemoryId>) -> usize {
-        let ids = self.take(owner);
-        let mut among: HashSet<MemoryId> = ids.iter().copied().collect();
-        {
-            let owners = self.owners.read();
+        let (own, among) = {
+            let mut owners = self.owners.write();
+            let Some((_, ids)) = owners.held.remove(&owner) else {
+                return 0;
+            };
+            for id in &ids {
+                owners.of.remove(id);
+            }
+            let own: HashSet<MemoryId> = ids.into_iter().collect();
+            let mut among = own.clone();
             among.extend(
                 erasing
                     .iter()
                     .filter_map(|m| owners.held.get(m))
                     .flat_map(|h| &h.1),
             );
-        }
-        ids.iter()
-            .map(|id| self.vectors.erase_among(*id, &among))
-            .sum()
+            (own, among)
+        };
+        let scrubbed = self.vectors.erase_single(&own, &among);
+        self.changed.store(true, Ordering::Release);
+        scrubbed
     }
 
     /// Memories with passages.
@@ -128,42 +138,49 @@ impl PassageIndex {
     }
 
     /// The memories whose closest passage is nearest to `query`, with its
-    /// distance, nearest first. `among` limits them. Without it there may be
-    /// fewer than `k`, but at least a quarter of `k` where that many exist.
-    pub fn search(
+    /// distance, nearest first. `among` limits them; every passage of those is
+    /// compared.
+    pub fn search_among<'a>(
         &self,
         query: &[f32],
         k: usize,
-        among: Option<&HashSet<MemoryId>>,
+        among: impl Iterator<Item = &'a MemoryId>,
     ) -> Vec<(MemoryId, f32)> {
         let owners = self.owners.read();
         if k == 0 || owners.of.is_empty() {
             return Vec::new();
         }
-        let once_each = |found: Vec<(MemoryId, f32)>| -> Vec<(MemoryId, f32)> {
-            let mut seen = HashSet::new();
-            found
-                .into_iter()
-                .filter_map(|(id, d)| Some((*owners.of.get(&id)?, d)))
-                .filter(|(owner, _)| seen.insert(*owner))
-                .take(k)
-                .collect()
-        };
-        if let Some(memories) = among {
-            let ids = memories
-                .iter()
-                .filter_map(|m| owners.held.get(m))
-                .flat_map(|h| &h.1);
-            return once_each(self.vectors.scan(query, ids, usize::MAX));
+        let ids = among.filter_map(|m| owners.held.get(m)).flat_map(|h| &h.1);
+        once_each(&owners, self.vectors.scan(query, ids, usize::MAX), k)
+    }
+
+    /// [`Self::search_among`] all memories `accept` admits, through the graph.
+    /// There may be fewer than `k`, but at least a quarter of `k` where that
+    /// many exist. None when it would look at more than `budget` vectors.
+    pub fn search_where(
+        &self,
+        query: &[f32],
+        k: usize,
+        budget: usize,
+        accept: impl Fn(MemoryId) -> bool,
+    ) -> Option<Vec<(MemoryId, f32)>> {
+        let owners = self.owners.read();
+        if k == 0 || owners.of.is_empty() {
+            return Some(Vec::new());
         }
-        let found = self.vectors.search(query, k);
+        let nearest = |n: usize| {
+            self.vectors.search_where(query, n, budget, |id| {
+                owners.of.get(&id).is_some_and(|m| accept(*m))
+            })
+        };
+        let found = nearest(k)?;
         let full = found.len() >= k;
-        let hits = once_each(found);
+        let hits = once_each(&owners, found, k);
         // Callers ask for more than they need, so a quarter is plenty.
         if full && hits.len() * WIDEN < k {
-            return once_each(self.vectors.search(query, k.saturating_mul(WIDEN)));
+            return Some(once_each(&owners, nearest(k.saturating_mul(WIDEN))?, k));
         }
-        hits
+        Some(hits)
     }
 
     /// Raise each similarity in `best` to that of the memory's closest passage.
@@ -186,33 +203,107 @@ impl PassageIndex {
     }
 
     /// Save next to the main vectors. `stamp` identifies the `hnsw.bin` this
-    /// belongs to.
-    pub fn save(&self, path: &Path, stamp: [u8; 32]) -> MenteResult<()> {
-        let held = self.owners.read().held.clone();
-        let data = bincode::serialize(&(stamp, held, self.vectors.serialize()?))
-            .map_err(|e| MenteError::Serialization(e.to_string()))?;
-        crate::write_atomic(path, &data)?;
-        Ok(())
+    /// belongs to. When only the stamp is new, only the stamp is written.
+    pub fn save(&self, path: &Path, stamp: [u8; STAMP]) -> MenteResult<()> {
+        if !self.changed.swap(false, Ordering::AcqRel) && restamp(path, stamp) {
+            return Ok(());
+        }
+        let write = || -> MenteResult<()> {
+            let held = self.owners.read().held.clone();
+            let data = bincode::serialize(&(stamp, held, self.vectors.serialize()?))
+                .map_err(|e| MenteError::Serialization(e.to_string()))?;
+            crate::write_atomic(path, &data)?;
+            Ok(())
+        };
+        write().inspect_err(|_| self.changed.store(true, Ordering::Release))
+    }
+
+    /// Make the file at `path` one that belongs to no `hnsw.bin`, until the
+    /// next [`Self::save`].
+    pub fn outdate(&self, path: &Path) -> MenteResult<()> {
+        self.changed.store(true, Ordering::Release);
+        Self::default().save(path, [0; STAMP])
     }
 
     /// Load what [`Self::save`] wrote, or None when there is nothing usable:
-    /// no file, or one that does not belong to the current `hnsw.bin` because
-    /// a release that knows nothing of passages has written since.
-    pub fn load(path: &Path, stamp: [u8; 32], ef_search: usize) -> Option<Self> {
-        let data = std::fs::read(path).ok()?;
-        let (saved, held, vectors): ([u8; 32], Held, Vec<u8>) = bincode::deserialize(&data).ok()?;
-        if saved != stamp {
+    /// no file, one that does not belong to the current `hnsw.bin` because
+    /// a release that knows nothing of passages has written since, or one
+    /// mostly made of removed vectors.
+    pub fn load(path: &Path, stamp: [u8; STAMP], ef_search: usize) -> Option<Self> {
+        let (saved, held, vectors) = read(path, ef_search)?;
+        if saved != stamp || vectors.nodes() > 2 * vectors.len() + SPARE_NODES {
             return None;
         }
         let of = held
             .iter()
             .flat_map(|(owner, (_, ids))| ids.iter().map(|id| (*id, *owner)))
             .collect();
+        // Files from before removed passages were overwritten still hold them.
+        let left = vectors.unscrubbed();
+        vectors.erase_single(&left, &left);
         Some(Self {
-            vectors: HnswIndex::deserialize(&vectors, ef_search).ok()?,
+            vectors,
             owners: RwLock::new(Owners { of, held }),
+            changed: AtomicBool::new(!left.is_empty()),
         })
     }
+
+    /// Removed passages whose vectors the file at `path` still holds, zero
+    /// when there is no such file. For erase to verify itself with.
+    pub fn leftovers(path: &Path) -> usize {
+        read(path, 1).map_or(0, |(_, held, vectors)| {
+            let known: HashSet<&MemoryId> = held.values().flat_map(|h| &h.1).collect();
+            vectors.unscrubbed().len()
+                + vectors
+                    .ids()
+                    .iter()
+                    .filter(|id| !known.contains(id))
+                    .count()
+        })
+    }
+}
+
+fn read(path: &Path, ef_search: usize) -> Option<([u8; STAMP], Held, HnswIndex)> {
+    let data = std::fs::read(path).ok()?;
+    let (stamp, held, vectors): ([u8; STAMP], Held, Vec<u8>) = bincode::deserialize(&data).ok()?;
+    Some((
+        stamp,
+        held,
+        HnswIndex::deserialize(&vectors, ef_search).ok()?,
+    ))
+}
+
+/// Overwrite the stamp of an existing file. A crash half way leaves a stamp
+/// that matches nothing, and the passages are read back from the records.
+fn restamp(path: &Path, stamp: [u8; STAMP]) -> bool {
+    use std::io::Write;
+    // A file with a second name is someone's copy too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(path).map_or(true, |m| m.nlink() != 1) {
+            return false;
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut f| {
+            f.write_all(&stamp)?;
+            f.sync_all()
+        })
+        .is_ok()
+}
+
+/// Turn passages into the memories they belong to, each once, at its closest.
+fn once_each(owners: &Owners, found: Vec<(MemoryId, f32)>, k: usize) -> Vec<(MemoryId, f32)> {
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
+        .filter_map(|(id, d)| Some((*owners.of.get(&id)?, d)))
+        .filter(|(owner, _)| seen.insert(*owner))
+        .take(k)
+        .collect()
 }
 
 fn fingerprint(vectors: &[Vec<f32>]) -> u64 {
@@ -242,9 +333,10 @@ mod tests {
         );
         p.set(b, &[vec![0.0, 0.8, 0.6]]);
         let q = [0.0, 1.0, 0.0];
+        let near = |p: &PassageIndex, k| p.search_where(&q, k, usize::MAX, |_| true).unwrap();
         let ids = |r: Vec<(MemoryId, f32)>| r.into_iter().map(|x| x.0).collect::<Vec<_>>();
-        assert_eq!(ids(p.search(&q, 5, None)), vec![a, b]);
-        assert_eq!(ids(p.search(&q, 5, Some(&HashSet::from([b])))), vec![b]);
+        assert_eq!(ids(near(&p, 5)), vec![a, b]);
+        assert_eq!(ids(p.search_among(&q, 5, [b].iter())), vec![b]);
         let mut best = HashMap::from([(a, 0.3)]);
         p.raise(&q, &[a, b], &mut best);
         assert!((best[&a] - 1.0).abs() < 1e-5 && (best[&b] - 0.8).abs() < 1e-5);
@@ -257,7 +349,7 @@ mod tests {
                 .map(|i| vec![0.01 * i as f32, 1.0, 0.0])
                 .collect::<Vec<_>>(),
         );
-        assert_eq!(p.search(&q, 12, None).len(), 3);
+        assert_eq!(near(&p, 12).len(), 3);
         p.remove(crowd);
 
         // The same vectors again change nothing; new ones replace the old.
@@ -266,7 +358,7 @@ mod tests {
         assert_eq!((p.vectors.len(), p.len()), (before, 4));
         p.set(a, &[vec![0.0, 0.0, 1.0]]);
         assert_eq!(p.len(), 2);
-        assert_eq!(ids(p.search(&q, 1, None)), vec![b]);
+        assert_eq!(ids(near(&p, 1)), vec![b]);
         assert_eq!(p.erase(b, &HashSet::new()), 1);
         assert_eq!(p.owners(), vec![a]);
     }
@@ -280,7 +372,65 @@ mod tests {
         p.set(a, &[vec![1.0, 0.0]]);
         p.save(&path, [1; 32]).unwrap();
         let back = PassageIndex::load(&path, [1; 32], 50).unwrap();
-        assert_eq!(back.search(&[1.0, 0.0], 1, None)[0].0, a);
+        assert_eq!(back.search_among(&[1.0, 0.0], 1, [a].iter())[0].0, a);
         assert!(PassageIndex::load(&path, [2; 32], 50).is_none());
+
+        // Nothing changed, so only the stamp is written, and the file is
+        // whole. Once outdated it is written in full again.
+        back.save(&path, [3; 32]).unwrap();
+        let again = PassageIndex::load(&path, [3; 32], 50).unwrap();
+        assert_eq!(again.owners(), vec![a]);
+        again.outdate(&path).unwrap();
+        assert!(PassageIndex::load(&path, [3; 32], 50).is_none());
+        again.save(&path, [4; 32]).unwrap();
+        assert_eq!(
+            PassageIndex::load(&path, [4; 32], 50).unwrap().owners(),
+            [a]
+        );
+    }
+
+    /// Whether `bytes` hold `v` as consecutive little endian f32.
+    fn holds(bytes: &[u8], v: &[f32]) -> bool {
+        let v: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        bytes.windows(v.len()).any(|w| w == v)
+    }
+
+    #[test]
+    fn replaced_passages_leave_no_bytes_and_old_files_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passages.bin");
+        let vector =
+            |i: usize| -> Vec<f32> { (0..8).map(|d| ((i * 8 + d) as f32 * 1.7).sin()).collect() };
+        let p = PassageIndex::default();
+        for i in 0..10 {
+            p.set(MemoryId::new(), &[vector(100 + 2 * i), vector(101 + 2 * i)]);
+        }
+        let a = MemoryId::new();
+        p.set(a, &[vector(1), vector(2)]);
+        p.set(a, &[vector(3), vector(4)]);
+        p.save(&path, [1; 32]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!holds(&bytes, &vector(1)) && !holds(&bytes, &vector(2)));
+        assert!(holds(&bytes, &vector(3)));
+        assert_eq!(PassageIndex::leftovers(&path), 0);
+
+        // The way removal worked before: mark, and keep the bytes.
+        let ids = p.owners.read().held[&a].1.clone();
+        let mut owners = p.owners.write();
+        owners.held.remove(&a);
+        for id in &ids {
+            owners.of.remove(id);
+            p.vectors.remove(*id).unwrap();
+        }
+        drop(owners);
+        p.changed.store(true, Ordering::Release);
+        p.save(&path, [1; 32]).unwrap();
+        assert!(holds(&std::fs::read(&path).unwrap(), &vector(3)));
+        assert_eq!(PassageIndex::leftovers(&path), 2);
+        let opened = PassageIndex::load(&path, [1; 32], 50).unwrap();
+        opened.save(&path, [1; 32]).unwrap();
+        assert!(!holds(&std::fs::read(&path).unwrap(), &vector(3)));
+        assert_eq!(PassageIndex::leftovers(&path), 0);
+        assert_eq!(opened.owners().len(), 10);
     }
 }

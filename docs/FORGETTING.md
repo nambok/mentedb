@@ -87,6 +87,7 @@ identical content (an exact duplicate) is erased, with reason `identical`.
 | WAL (`records.wal`), the record's writes since the last checkpoint | Forced checkpoint; the old log file is overwritten with zeros through a handle still open on it, after the new log replaced it |
 | Record map (`records_map.bin`) | Rewritten at the checkpoint; holds ids and offsets, never content |
 | Vector index, the HNSW node | Every node that held the id (the current one and the old vectors an update left behind) gets its vector replaced with the mean of its neighbours' vectors, its id cleared and its lookup entry dropped. The node stays as a routing hop, so search quality is unchanged (see below) |
+| Passage index (`indexes/passages.bin`), the vectors of the parts of a long memory | Replaced the same way. This happens at once when a memory is edited, embedded again, forgotten or erased, not only on erase, so no vector of an earlier text waits there. A file that still holds some is cleaned when the database is opened |
 | Keyword index (BM25) | Postings and the document's term list removed; terms no other memory uses go |
 | Tag index | The id is retired and every tag no other memory carries is dropped, since tags can carry names |
 | Temporal and salience indexes | Entries removed |
