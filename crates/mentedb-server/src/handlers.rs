@@ -807,6 +807,8 @@ pub(crate) fn parse_embedding(val: &Value, required: bool) -> Result<Vec<f32>, A
                 })?;
                 emb.push(f as f32);
             }
+            mentedb::core::memory::check_vector(&emb)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
             Ok(emb)
         }
         None if required => Err(ApiError::BadRequest("missing 'embedding' array".into())),

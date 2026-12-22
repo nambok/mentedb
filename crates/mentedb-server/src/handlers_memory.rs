@@ -840,30 +840,15 @@ async fn store_batch(
         .collect::<Result<Vec<_>, _>>()?;
 
     let handle = db.handle.clone();
-    let ids = tokio::task::spawn_blocking(move || {
-        let mut nodes = nodes;
-        let missing: Vec<usize> = nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.embedding.is_empty())
-            .map(|(i, _)| i)
-            .collect();
-        if !missing.is_empty() {
-            let texts: Vec<&str> = missing.iter().map(|&i| nodes[i].content.as_str()).collect();
-            if let Some(vectors) = handle.embed_batch(&texts)? {
-                for (i, v) in missing.into_iter().zip(vectors) {
-                    nodes[i].embedding = v;
-                }
+    let ids = tokio::task::spawn_blocking(move || handle.store_batch(nodes))
+        .await
+        .map_err(task_failed)?
+        .map_err(|e| match e {
+            MenteError::EmbeddingDimensionMismatch { .. } | MenteError::InvalidEmbedding => {
+                ApiError::BadRequest(e.to_string())
             }
-        }
-        handle.store_batch(nodes)
-    })
-    .await
-    .map_err(task_failed)?
-    .map_err(|e| match e {
-        MenteError::EmbeddingDimensionMismatch { .. } => ApiError::BadRequest(e.to_string()),
-        e => engine_error("batch store", e),
-    })?;
+            e => engine_error("batch store", e),
+        })?;
 
     Ok((
         StatusCode::CREATED,

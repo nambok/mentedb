@@ -222,6 +222,7 @@ impl MemoryService for MemoryServiceImpl {
             .as_micros() as u64;
 
         let id = MemoryId::new();
+        checked_vector(&req.embedding)?;
 
         let attributes = req
             .attributes
@@ -311,6 +312,7 @@ impl MemoryService for MemoryServiceImpl {
         if req.embedding.is_empty() {
             return Err(Status::invalid_argument("missing embedding vector"));
         }
+        checked_vector(&req.embedding)?;
 
         let db = &*self.state.db;
         let filter = mentedb::ProvenanceFilter {
@@ -651,6 +653,12 @@ fn parse_edge_type_str(s: &str) -> Result<EdgeType, Status> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Refuse a vector no similarity can be computed from.
+#[allow(clippy::result_large_err)]
+fn checked_vector(v: &[f32]) -> Result<(), Status> {
+    mentedb::core::memory::check_vector(v).map_err(|e| Status::invalid_argument(e.to_string()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1137,6 +1145,20 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn test_grpc_vectors_that_are_not_finite_are_refused() {
+        let (state, _tmp) = make_test_state();
+        let svc = MemoryServiceImpl { state };
+        let result = svc
+            .search(Request::new(pb::SearchRequest {
+                embedding: vec![f32::INFINITY, 0.0],
+                k: 10,
+                ..Default::default()
+            }))
+            .await;
         assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 

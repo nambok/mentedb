@@ -1172,6 +1172,17 @@ stay recallable; other sources are invalidated.
 }
 ```
 
+### `POST /maintenance/passages`
+
+Gives long memories that lack them the vectors of their passages, so a fact
+late in a long text is found by its meaning. Memories stored by an earlier
+version lack them, and so do those stored while the embedder failed halfway.
+Costs embedding calls. Safe to repeat.
+
+```json
+{ "database": "alice", "changed": 17 }
+```
+
 ### `POST /maintenance/sweep`
 
 The full sweep the scheduler runs.

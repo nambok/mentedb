@@ -167,6 +167,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/maintenance/decay", post(maintenance_decay))
         .route("/maintenance/archive", post(maintenance_archive))
         .route("/maintenance/consolidate", post(maintenance_consolidate))
+        .route("/maintenance/passages", post(maintenance_passages))
         .route("/maintenance/sweep", post(maintenance_sweep))
         .route("/enrich", post(enrich))
         .route("/documents", post(store_document))
@@ -287,6 +288,21 @@ async fn maintenance_archive(db: Db) -> Result<Json<Value>, ApiError> {
     })
     .await?;
     Ok(Json(with_database(&db.name, report)))
+}
+
+/// Give long memories that lack them the vectors of their passages. Costs
+/// embedding calls, so nothing runs it on its own.
+async fn maintenance_passages(db: Db) -> Result<Json<Value>, ApiError> {
+    let handle = db.handle.clone();
+    let changed = blocking("passages", move || {
+        let changed = handle
+            .add_missing_passages(&handle.memory_ids())
+            .map_err(internal("passages"))?;
+        handle.flush().map_err(internal("flush"))?;
+        Ok(changed)
+    })
+    .await?;
+    Ok(Json(json!({ "database": db.name, "changed": changed })))
 }
 
 /// Merge duplicates: first the paraphrase dedup pass (the newer restatement
