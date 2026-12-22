@@ -142,6 +142,7 @@ pub async fn store_memory(
             },
             context: None,
             provenance: Some(parse_provenance(&req, agent_id, SourceKind::Api)?),
+            passages: None,
         };
     let session_id = node.session_id().map(str::to_string);
 
@@ -651,6 +652,7 @@ async fn run_extraction(
             event_time: None,
             context: None,
             provenance: Some(provenance.clone()),
+            passages: None,
         };
         match db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored_ids.push(id.to_string()),

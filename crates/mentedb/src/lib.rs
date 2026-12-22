@@ -63,8 +63,9 @@ use mentedb_context::{AssemblyConfig, ContextAssembler, ContextWindow, ScoredMem
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
 use mentedb_core::memory::MemoryType;
+use mentedb_core::text::split_windows;
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
-use mentedb_core::{MemoryEdge, MemoryNode, MenteError};
+use mentedb_core::{MemoryEdge, MemoryNode, MenteError, Passages};
 use mentedb_embedding::provider::EmbeddingProvider;
 use mentedb_graph::{GraphManager, PropagationConfig};
 use mentedb_index::{FusionConfig, IndexManager, SimilaritySpread};
@@ -438,6 +439,8 @@ pub struct CognitiveConfig {
     pub subject_version_min_apart_us: u64,
     /// How strongly a match lifts the turns around it in recall.
     pub context_boost: ContextBoostConfig,
+    /// When a long memory gets a vector per passage.
+    pub passages: PassageConfig,
     /// When injection and turn recall return nothing instead of a weak match.
     pub abstention: AbstentionConfig,
     /// Recall relevance penalty for a memory from a DIFFERENT project than the
@@ -581,6 +584,31 @@ pub struct CognitiveConfig {
     pub storage: mentedb_core::config::StorageConfig,
 }
 
+/// How a long text is cut into passages, each with a vector of its own.
+///
+/// An embedding model reads the start of a text and averages it, so one vector
+/// says little about a fact late in a long reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassageConfig {
+    /// Texts longer than this many bytes get passages.
+    pub from_bytes: usize,
+    /// Length of a passage in bytes. Cuts fall on line breaks or spaces.
+    pub bytes: usize,
+    /// Most passages per memory; longer texts get longer ones. 0 turns
+    /// passages off.
+    pub max: usize,
+}
+
+impl Default for PassageConfig {
+    fn default() -> Self {
+        Self {
+            from_bytes: 768,
+            bytes: 512,
+            max: 64,
+        }
+    }
+}
+
 impl Default for CognitiveConfig {
     fn default() -> Self {
         Self {
@@ -609,6 +637,7 @@ impl Default for CognitiveConfig {
             subject_version_gap: 0.2,
             subject_version_min_apart_us: 1_000_000,
             context_boost: ContextBoostConfig::default(),
+            passages: PassageConfig::default(),
             abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
             rerank_pool_factor: 4,
@@ -1046,6 +1075,17 @@ impl MenteDb {
                 reindexed += 1;
             }
         }
+        // Passage vectors are kept in the records, so they are read back, never
+        // made again.
+        if index.passages_outdated() {
+            for page_id in page_map.values() {
+                if let Ok(node) = storage.load_memory(*page_id)
+                    && node.passages.is_some()
+                {
+                    index.index_passages(&node);
+                }
+            }
+        }
         // After an erase a crash interrupted, the vectors are scrubbed too,
         // not only tombstoned (see `erase::finish_pending_erase`).
         let erase_pending = erase::pending(path);
@@ -1257,6 +1297,9 @@ impl MenteDb {
                 self.write_inference = WriteInferenceEngine::with_config(
                     self.cognitive_config.inference_config.clone(),
                 );
+                if let Some(noise) = cal.noise() {
+                    self.index.set_cosine_noise(noise.std_dev);
+                }
                 self.calibration = Some(cal);
             }
             Err(e) => {
@@ -1361,12 +1404,7 @@ impl MenteDb {
         // A memory stored without a vector is invisible to semantic search,
         // contradiction checks and dedup. Embed it here when an embedder is
         // configured, so callers that send only text are still searchable.
-        if node.embedding.is_empty()
-            && !node.content.is_empty()
-            && let Some(e) = &self.embedder
-        {
-            node.embedding = e.embed(&node.indexed_text())?;
-        }
+        self.embed_nodes(std::slice::from_mut(&mut node))?;
         let id = node.id;
         debug!("Storing memory {}", id);
 
@@ -1723,7 +1761,7 @@ impl MenteDb {
         mut halves: Vec<MemoryNode>,
     ) -> MenteResult<Vec<MemoryId>> {
         let started = std::time::Instant::now();
-        self.embed_missing(&mut halves)?;
+        self.embed_nodes(&mut halves)?;
         let repeats: Vec<Option<MemoryId>> = halves
             .iter()
             .map(|n| {
@@ -1753,30 +1791,60 @@ impl MenteDb {
         Ok(ids)
     }
 
-    /// Embed the nodes that carry text and no vector, in one provider call.
-    fn embed_missing(&self, nodes: &mut [MemoryNode]) -> MenteResult<()> {
-        if let Some(e) = &self.embedder {
-            let missing: Vec<usize> = nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.embedding.is_empty() && !n.content.is_empty())
-                .map(|(i, _)| i)
-                .collect();
-            if !missing.is_empty() {
-                let texts: Vec<_> = missing.iter().map(|&i| nodes[i].indexed_text()).collect();
-                let texts: Vec<&str> = texts.iter().map(|t| t.as_ref()).collect();
-                let vectors = e.embed_batch(&texts)?;
-                if vectors.len() != missing.len() {
-                    return Err(MenteError::Storage(format!(
-                        "embedder returned {} vectors for {} texts",
-                        vectors.len(),
-                        missing.len()
-                    )));
-                }
-                for (i, v) in missing.into_iter().zip(vectors) {
-                    nodes[i].embedding = v;
-                }
+    /// Embed what these nodes still lack, in one provider call: a vector for
+    /// each that carries text and none, and one per passage for each long
+    /// text (see [`PassageConfig`]). Passages of a text that has changed
+    /// since are dropped. Without an embedder nodes stay as they are.
+    fn embed_nodes(&self, nodes: &mut [MemoryNode]) -> MenteResult<()> {
+        let cfg = &self.cognitive_config.passages;
+        let mut whole: Vec<(usize, String)> = Vec::new();
+        let mut long: Vec<(usize, String)> = Vec::new();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let text = node.indexed_text().into_owned();
+            if node.passages.as_ref().is_some_and(|p| !p.are_of(&text)) {
+                node.passages = None;
             }
+            if node.passages.is_none() && cfg.max > 0 && text.len() > cfg.from_bytes {
+                long.push((i, text.clone()));
+            }
+            if node.embedding.is_empty() && !text.is_empty() {
+                whole.push((i, text));
+            }
+        }
+        let Some(embedder) = &self.embedder else {
+            return Ok(());
+        };
+        if whole.is_empty() && long.is_empty() {
+            return Ok(());
+        }
+        let parts: Vec<Vec<&str>> = long
+            .iter()
+            .map(|(_, text)| {
+                // A text too long for `max` passages gets longer ones, so its
+                // end is never left out. A cut may fall halfway a passage.
+                split_windows(text, cfg.bytes.max((text.len() * 2).div_ceil(cfg.max)))
+            })
+            .collect();
+        let texts: Vec<&str> = whole
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .chain(parts.iter().flatten().copied())
+            .collect();
+        let vectors = embedder.embed_batch(&texts)?;
+        if vectors.len() != texts.len() {
+            return Err(MenteError::Storage(format!(
+                "embedder returned {} vectors for {} texts",
+                vectors.len(),
+                texts.len()
+            )));
+        }
+        let mut vectors = vectors.into_iter();
+        for ((i, _), vector) in whole.iter().zip(vectors.by_ref()) {
+            nodes[*i].embedding = vector;
+        }
+        for ((i, text), parts) in long.iter().zip(&parts) {
+            let own: Vec<Vec<f32>> = vectors.by_ref().take(parts.len()).collect();
+            nodes[*i].passages = Some(Passages::new(text, &own));
         }
         Ok(())
     }
@@ -1787,7 +1855,7 @@ impl MenteDb {
     /// flock acquisition, header reload, and LSN scan. Significantly faster
     /// for bulk inserts.
     pub fn store_batch(&self, mut nodes: Vec<MemoryNode>) -> MenteResult<Vec<MemoryId>> {
-        self.embed_missing(&mut nodes)?;
+        self.embed_nodes(&mut nodes)?;
         // Validate all embeddings upfront
         for node in &nodes {
             if self.embedding_dim > 0
@@ -3577,11 +3645,44 @@ impl MenteDb {
             }
             self.index.remove_vector_only(node.id);
             node.embedding = embedding;
+            node.passages = None;
+            self.embed_nodes(std::slice::from_mut(&mut node))?;
             self.update_node(*pid, &node)?;
             self.index.index_memory(&node);
             reembedded += 1;
         }
         Ok(reembedded)
+    }
+
+    /// Give long memories stored before passages existed their passage
+    /// vectors (see [`PassageConfig`]). Returns how many were changed. Nothing
+    /// runs this on its own, since it costs embedding calls. Safe to repeat;
+    /// feed ids in chunks to bound each call's work, as with
+    /// [`Self::reembed_ids`].
+    pub fn add_missing_passages(&self, ids: &[MemoryId]) -> MenteResult<usize> {
+        let mut changed = 0;
+        for id in ids {
+            let Some(page) = self.page_map.read().get(id).copied() else {
+                continue;
+            };
+            let Ok(mut node) = self.storage.load_memory(page) else {
+                continue;
+            };
+            if node.passages.is_some() || node.embedding.is_empty() {
+                continue;
+            }
+            self.embed_nodes(std::slice::from_mut(&mut node))?;
+            if node.passages.is_some() {
+                if changed == 0 {
+                    self.index
+                        .outdate_saved_passages(&self.path.join("indexes"))?;
+                }
+                self.update_node(page, &node)?;
+                self.index.index_passages(&node);
+                changed += 1;
+            }
+        }
+        Ok(changed)
     }
 
     // -----------------------------------------------------------------------

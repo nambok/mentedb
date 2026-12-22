@@ -769,7 +769,17 @@ impl HnswIndex {
         candidates: &HashSet<MemoryId>,
         k: usize,
     ) -> Vec<(MemoryId, f32)> {
-        if k == 0 || candidates.is_empty() {
+        self.scan(query, candidates.iter(), k)
+    }
+
+    /// [`Self::search_filtered`] over ids that need no set of their own.
+    pub(crate) fn scan<'a>(
+        &self,
+        query: &[f32],
+        candidates: impl Iterator<Item = &'a MemoryId>,
+        k: usize,
+    ) -> Vec<(MemoryId, f32)> {
+        if k == 0 {
             return Vec::new();
         }
 
@@ -777,7 +787,6 @@ impl HnswIndex {
         let metric = inner.metric;
 
         let mut results: Vec<(MemoryId, f32)> = candidates
-            .iter()
             .filter_map(|id| {
                 let idx = inner.id_to_idx.get(id)?;
                 if inner.deleted.contains(idx) {

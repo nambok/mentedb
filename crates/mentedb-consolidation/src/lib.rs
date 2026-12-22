@@ -61,6 +61,7 @@ pub(crate) mod test_helpers {
             context: None,
             provenance: None,
             event_time: None,
+            passages: None,
         }
     }
 }

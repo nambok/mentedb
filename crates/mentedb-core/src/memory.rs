@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::passages::Passages;
 use crate::provenance::{Provenance, SourceKind};
 use crate::types::*;
 use crate::types::{AgentId, MemoryId, SpaceId, UserId};
@@ -100,6 +101,10 @@ pub struct MemoryNode {
     /// the memory: only `valid_from` and `valid_until` do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_time: Option<Timestamp>,
+    /// Vectors of the parts of a long text. The engine makes and maintains
+    /// them; leave None when building a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passages: Option<Passages>,
 }
 
 impl MemoryNode {
@@ -135,6 +140,7 @@ impl MemoryNode {
             context: None,
             provenance: None,
             event_time: None,
+            passages: None,
         }
     }
 

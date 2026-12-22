@@ -258,6 +258,7 @@ impl MemoryService for MemoryServiceImpl {
             event_time: req.event_time,
             context: None,
             provenance: Some(provenance),
+            passages: None,
         };
 
         let db = &*self.state.db;

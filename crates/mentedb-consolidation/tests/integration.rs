@@ -30,6 +30,7 @@ fn make_memory(content: &str, embedding: Vec<f32>) -> MemoryNode {
         tags: Vec::new(),
         valid_from: None,
         valid_until: None,
+        passages: None,
     }
 }
 

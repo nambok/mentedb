@@ -11,6 +11,7 @@ use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 use crate::bitmap::BitmapIndex;
 use crate::bm25::Bm25Index;
 use crate::hnsw::{HnswConfig, HnswIndex};
+use crate::passages::PassageIndex;
 use crate::salience::SalienceIndex;
 use crate::temporal::TemporalIndex;
 
@@ -118,6 +119,9 @@ const PREFILTER_MAX_CANDIDATES: usize = 500_000;
 /// Rank constant of Reciprocal Rank Fusion.
 const RRF_K: f32 = 60.0;
 
+/// Spread of cosines between unrelated texts when nothing was measured.
+const DEFAULT_COSINE_NOISE: f32 = 0.08;
+
 /// One ranked candidate, with the parts of its relevance kept separate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankedHit {
@@ -175,6 +179,8 @@ pub struct IndexManagerConfig {
 pub struct IndexManager {
     /// Vector similarity index.
     pub hnsw: HnswIndex,
+    /// Extra vectors of long memories.
+    pub passages: PassageIndex,
     /// BM25 full-text index for keyword search.
     pub bm25: Bm25Index,
     /// Tag and attribute bitmap index.
@@ -187,6 +193,10 @@ pub struct IndexManager {
     fusion: FusionConfig,
     /// Limits of the vector leg's scale.
     spread: SimilaritySpread,
+    /// See [`IndexManager::passages_outdated`].
+    passages_outdated: bool,
+    /// See [`IndexManager::set_cosine_noise`].
+    cosine_noise: f32,
 }
 
 impl IndexManager {
@@ -194,13 +204,30 @@ impl IndexManager {
     pub fn new(config: IndexManagerConfig) -> Self {
         Self {
             hnsw: HnswIndex::new(config.hnsw),
+            passages: PassageIndex::default(),
             bm25: Bm25Index::new(),
             bitmap: BitmapIndex::new(),
             temporal: TemporalIndex::new(),
             salience: SalienceIndex::new(),
             fusion: config.fusion,
             spread: SimilaritySpread::default(),
+            passages_outdated: false,
+            cosine_noise: DEFAULT_COSINE_NOISE,
         }
+    }
+
+    /// Set the standard deviation of cosines between unrelated texts for the
+    /// embedder in use. A memory with many passages has as many chances to
+    /// look similar, and this is what those chances are worth.
+    pub fn set_cosine_noise(&mut self, std_dev: f32) {
+        self.cosine_noise = std_dev.max(0.0);
+    }
+
+    /// True when the saved passage vectors did not belong to the saved main
+    /// vectors and were left out: the write was cut short, or an older release
+    /// changed the database in between. Fill them in from the stored records.
+    pub fn passages_outdated(&self) -> bool {
+        self.passages_outdated
     }
 
     /// Set the limits of the vector leg's scale (see [`SimilaritySpread`]).
@@ -217,7 +244,14 @@ impl IndexManager {
     /// Save all indexes to the given directory (bincode format).
     pub fn save(&self, dir: &Path) -> MenteResult<()> {
         std::fs::create_dir_all(dir)?;
-        self.hnsw.save(&dir.join("hnsw.bin"))?;
+        let vectors = self.hnsw.serialize()?;
+        // Passages first: cut short in between, the two do not match and the
+        // next open rebuilds the passages.
+        let passages = dir.join("passages.bin");
+        if !self.passages.is_empty() || passages.exists() {
+            self.passages.save(&passages, stamp(&vectors))?;
+        }
+        crate::write_atomic(&dir.join("hnsw.bin"), &vectors)?;
         self.bm25.save(&dir.join("bm25.bin"))?;
         self.bitmap.save(&dir.join("bitmap.bin"))?;
         self.temporal.save(&dir.join("temporal.bin"))?;
@@ -225,10 +259,25 @@ impl IndexManager {
         Ok(())
     }
 
+    /// Mark the passage vectors saved in `dir` as outdated until the next
+    /// [`Self::save`], so that a crash in between rebuilds them.
+    pub fn outdate_saved_passages(&self, dir: &Path) -> MenteResult<()> {
+        std::fs::create_dir_all(dir)?;
+        PassageIndex::default().save(&dir.join("passages.bin"), [0; 32])
+    }
+
     /// Load all indexes from the given directory. Tries `.bin` first, falls back to `.json`.
     pub fn load(dir: &Path) -> MenteResult<Self> {
         let hnsw_path = Self::resolve_path(dir, "hnsw");
-        let hnsw = HnswIndex::load(&hnsw_path, HnswConfig::default().ef_search)?;
+        let ef_search = HnswConfig::default().ef_search;
+        let vectors = std::fs::read(&hnsw_path)?;
+        let hnsw = HnswIndex::deserialize(&vectors, ef_search)?;
+        let saved = dir.join("passages.bin");
+        let passages = saved
+            .exists()
+            .then(|| PassageIndex::load(&saved, stamp(&vectors), ef_search));
+        let passages_outdated = matches!(passages, Some(None));
+        let passages = passages.flatten().unwrap_or_default();
 
         let bm25_bin = dir.join("bm25.bin");
         let bm25_json = dir.join("bm25.json");
@@ -245,6 +294,9 @@ impl IndexManager {
         let salience = SalienceIndex::load(&Self::resolve_path(dir, "salience"))?;
         Ok(Self {
             hnsw,
+            passages,
+            passages_outdated,
+            cosine_noise: DEFAULT_COSINE_NOISE,
             bm25,
             bitmap,
             temporal,
@@ -307,6 +359,7 @@ impl IndexManager {
         if !node.embedding.is_empty() {
             self.hnsw.upsert(node.id, &node.embedding);
         }
+        self.index_passages(node);
 
         // BM25 full-text index, over the context-prefixed text so contextual
         // retrieval also matches the caller's situating blurb.
@@ -329,6 +382,15 @@ impl IndexManager {
         self.salience.insert(node.id, node.salience);
     }
 
+    /// Index the passage vectors a memory's record carries, replacing any
+    /// indexed before.
+    pub fn index_passages(&self, node: &MemoryNode) {
+        match &node.passages {
+            Some(p) => self.passages.set(node.id, &p.vectors()),
+            None => self.passages.remove(node.id),
+        }
+    }
+
     /// True when the memory's vector is indexed and live.
     pub fn contains_vector(&self, id: MemoryId) -> bool {
         self.hnsw.contains(id)
@@ -343,12 +405,14 @@ impl IndexManager {
     /// time reconciliation when a snapshot is newer than the last forget.
     pub fn remove_vector_only(&self, id: MemoryId) {
         let _ = self.hnsw.remove(id);
+        self.passages.remove(id);
         self.bm25.remove(id);
     }
 
     /// Remove a memory from all indexes.
     pub fn remove_memory(&self, id: MemoryId, node: &MemoryNode) {
         let _ = self.hnsw.remove(id);
+        self.passages.remove(id);
         self.bm25.remove(id);
         self.bitmap.remove_all(id);
         self.temporal.remove(id, node.created_at);
@@ -359,7 +423,7 @@ impl IndexManager {
     /// its creation time and salience are unknown: every entry for the id
     /// goes, found by id.
     pub fn erase_orphan(&self, id: MemoryId, erasing: &HashSet<MemoryId>) -> usize {
-        let scrubbed = self.hnsw.erase_among(id, erasing);
+        let scrubbed = self.hnsw.erase_among(id, erasing) + self.passages.erase(id, erasing);
         self.bm25.remove(id);
         self.bitmap.erase(id);
         self.temporal.remove_by_id(id);
@@ -380,7 +444,7 @@ impl IndexManager {
         node: &MemoryNode,
         erasing: &HashSet<MemoryId>,
     ) -> usize {
-        let scrubbed = self.hnsw.erase_among(id, erasing);
+        let scrubbed = self.hnsw.erase_among(id, erasing) + self.passages.erase(id, erasing);
         self.bm25.remove(id);
         self.bitmap.erase(id);
         self.temporal.remove(id, node.created_at);
@@ -532,12 +596,20 @@ impl IndexManager {
         let text = query_text.filter(|_| !self.bm25.is_empty());
         let (mut vector_leg, mut keyword_leg) = match scan {
             Some(cs) => (
-                self.hnsw.search_filtered(query_embedding, cs, fetch_k),
+                closest(
+                    self.hnsw.search_filtered(query_embedding, cs, fetch_k),
+                    self.passages.search(query_embedding, fetch_k, Some(cs)),
+                    fetch_k,
+                ),
                 text.map(|qt| self.bm25.search_filtered(qt, fetch_k, cs))
                     .unwrap_or_default(),
             ),
             None => (
-                self.hnsw.search(query_embedding, fetch_k),
+                closest(
+                    self.hnsw.search(query_embedding, fetch_k),
+                    self.passages.search(query_embedding, fetch_k, None),
+                    fetch_k,
+                ),
                 text.map(|qt| self.bm25.search(qt, fetch_k))
                     .unwrap_or_default(),
             ),
@@ -563,13 +635,14 @@ impl IndexManager {
             .map(|(id, _)| *id)
             .filter(|id| seen.insert(*id))
             .collect();
-        let similarity = self.hnsw.similarities(query_embedding, &ids);
+        let similarity = self.similarities(query_embedding, &ids);
         let keyword: HashMap<MemoryId, f32> = keyword_leg.iter().copied().collect();
-        let scale = self.scale_of(&vector_leg, &similarity, &keyword_leg, text);
+        let fair = self.fair_similarities(query_embedding, &ids, &similarity);
+        let scale = self.scale_of(&vector_leg, &fair, &keyword_leg, text);
 
         let mut hits: Vec<RankedHit> = if self.fusion.magnitude_aware {
             ids.iter()
-                .map(|id| self.rank_one(*id, &scale, &similarity, &keyword))
+                .map(|id| self.rank_one(*id, &scale, &similarity, &fair, &keyword))
                 .collect()
         } else {
             let legs = [&vector_leg, &keyword_leg];
@@ -615,7 +688,8 @@ impl IndexManager {
         if ids.is_empty() {
             return Vec::new();
         }
-        let similarity = self.hnsw.similarities(query_embedding, ids);
+        let similarity = self.similarities(query_embedding, ids);
+        let fair = self.fair_similarities(query_embedding, ids, &similarity);
         let keyword: HashMap<MemoryId, f32> = match query_text {
             Some(qt) if scale.keyword_full > 0.0 => {
                 let set: HashSet<MemoryId> = ids.iter().copied().collect();
@@ -627,8 +701,38 @@ impl IndexManager {
             _ => HashMap::new(),
         };
         ids.iter()
-            .map(|id| self.rank_one(*id, scale, &similarity, &keyword))
+            .map(|id| self.rank_one(*id, scale, &similarity, &fair, &keyword))
             .collect()
+    }
+
+    /// True cosine between the query and the closest part of each memory.
+    fn similarities(&self, query: &[f32], ids: &[MemoryId]) -> HashMap<MemoryId, f32> {
+        let mut best = self.hnsw.similarities(query, ids);
+        self.passages.raise(query, ids, &mut best);
+        best
+    }
+
+    /// The similarities to rank by. A memory of ten passages is compared with
+    /// the query ten times, so by luck alone its best is higher than that of a
+    /// short memory. That much is taken off, but never below what the vector
+    /// of the whole text gives.
+    fn fair_similarities(
+        &self,
+        query: &[f32],
+        ids: &[MemoryId],
+        best: &HashMap<MemoryId, f32>,
+    ) -> HashMap<MemoryId, f32> {
+        let mut fair = best.clone();
+        if self.passages.is_empty() {
+            return fair;
+        }
+        let whole = self.hnsw.similarities(query, ids);
+        for (id, s) in &mut fair {
+            let luck = crate::stats::lift_of_best(self.passages.count(*id)) as f32;
+            let lowered = *s - luck * self.cosine_noise;
+            *s = whole.get(id).map_or(lowered, |w| w.max(lowered));
+        }
+        fair
     }
 
     fn scale_of(
@@ -665,9 +769,10 @@ impl IndexManager {
         id: MemoryId,
         scale: &RankScale,
         similarity: &HashMap<MemoryId, f32>,
+        fair: &HashMap<MemoryId, f32>,
         keyword: &HashMap<MemoryId, f32>,
     ) -> RankedHit {
-        let sim = similarity.get(&id).copied();
+        let sim = fair.get(&id).copied();
         let mut sum = 0.0;
         let mut weight = 0.0;
         if let Some(best) = scale.best_similarity {
@@ -686,7 +791,7 @@ impl IndexManager {
         RankedHit {
             id,
             relevance: self.with_salience(id, relevance),
-            similarity: sim,
+            similarity: similarity.get(&id).copied(),
         }
     }
 
@@ -699,6 +804,31 @@ impl IndexManager {
         let salience = self.salience.get_salience(id).unwrap_or(0.5);
         (relevance + w * salience) / (1.0 + w)
     }
+}
+
+/// Merge two lists of `(memory, distance)`, keeping each memory once at its
+/// smaller distance, nearest first.
+fn closest(
+    whole: Vec<(MemoryId, f32)>,
+    parts: Vec<(MemoryId, f32)>,
+    k: usize,
+) -> Vec<(MemoryId, f32)> {
+    if parts.is_empty() {
+        return whole;
+    }
+    let mut all = whole;
+    all.extend(parts);
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut seen = HashSet::with_capacity(all.len());
+    all.retain(|(id, _)| seen.insert(*id));
+    all.truncate(k);
+    all
+}
+
+/// Identifies one saved `hnsw.bin`.
+fn stamp(vectors: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(vectors).into()
 }
 
 impl Default for IndexManager {
@@ -940,5 +1070,36 @@ mod tests {
             results.iter().any(|(id, _)| *id == hit.id),
             "keyword-only match must survive magnitude-aware fusion"
         );
+    }
+
+    #[test]
+    fn many_passages_do_not_win_by_luck_but_a_real_match_does() {
+        let mut m = IndexManager::default();
+        m.set_cosine_noise(0.1);
+        let whole = |c: f32| vec![c, (1.0 - c * c).sqrt(), 0.0];
+        let mut long = make_node(whole(0.1), vec![], 0.5, 1000);
+        let short = MemoryNode {
+            id: MemoryId::new(),
+            embedding: whole(0.45),
+            ..long.clone()
+        };
+        let q = [1.0, 0.0, 0.0];
+        let parts = |best: f32| {
+            let mut v = vec![whole(0.0); 9];
+            v.push(whole(best));
+            Some(mentedb_core::Passages::new("x", &v))
+        };
+        for (best, winner) in [(0.5, short.id), (0.9, long.id)] {
+            long.passages = parts(best);
+            m.index_memory(&long);
+            m.index_memory(&short);
+            let hits = m.ranked_search(&q, None, None, false, None, None, 2).hits;
+            assert_eq!(hits[0].id, winner, "best passage {best}");
+            let sim = hits.iter().find(|h| h.id == long.id).unwrap().similarity;
+            assert!(
+                (sim.unwrap() - best).abs() < 0.02,
+                "true cosine is reported"
+            );
+        }
     }
 }

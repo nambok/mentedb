@@ -528,6 +528,8 @@ decayed = salience × 2^(-Δt / half_life) + boost × ln(1 + access_count)
 
 `recall_detailed` returns each hit's ranking `score` and its true cosine `similarity`. Use the similarity, never the score, for a threshold.
 
+Long memories are found by any part of them. A text over 768 bytes gets a vector for each passage of about 512 bytes as well as one for the whole, and comes back once, as similar as its closest passage. Set `CognitiveConfig::passages` to change the sizes, or `max` to 0 to turn it off. `add_missing_passages` does the same for memories stored by earlier versions.
+
 Context recall (`recall_for_injection`, `process_turn`) may find nothing relevant. The bar follows the size of the store: with n memories, a match must be more similar than the best of n unrelated ones would be by chance, or share the query's words. Direct searches always return their best matches unless `may_abstain` is set.
 
 ### Memory Consolidation (on-demand)

@@ -121,6 +121,7 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             event_time: None,
             context: None,
             provenance: Some(provenance.clone()),
+            passages: None,
         };
         match req.db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored += 1,

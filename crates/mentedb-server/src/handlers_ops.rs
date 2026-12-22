@@ -580,6 +580,7 @@ async fn store_document(
                     event_time: None,
                     context: None,
                     provenance: Some(provenance.clone()),
+                    passages: None,
                 }
             })
             .collect();

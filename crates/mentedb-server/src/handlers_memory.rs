@@ -923,6 +923,7 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         event_time: optional_u64("event_time")?,
         context: None,
         provenance: Some(parse_provenance(req, agent_id, SourceKind::Api)?),
+        passages: None,
     })
 }
 

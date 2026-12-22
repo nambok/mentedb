@@ -16,8 +16,12 @@ pub mod bm25;
 pub mod hnsw;
 /// Composite index manager for hybrid search across all index types.
 pub mod manager;
+/// Extra vectors for the parts of long memories.
+pub mod passages;
 /// Salience index for top k retrieval by importance score.
 pub mod salience;
+/// Small statistical helpers for ranking.
+pub mod stats;
 /// Temporal index for timestamp range queries.
 pub mod temporal;
 
@@ -31,5 +35,6 @@ pub use manager::{
     FusionConfig, IndexManager, IndexManagerConfig, RankScale, RankedHit, RankedSearch,
     SimilaritySpread,
 };
+pub use passages::PassageIndex;
 pub use salience::SalienceIndex;
 pub use temporal::TemporalIndex;

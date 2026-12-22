@@ -158,56 +158,7 @@ impl Default for AbstentionConfig {
 pub fn noise_ceiling(noise: NoiseLevel, n: usize, chance: f32) -> f32 {
     let chance = f64::from(chance.clamp(1e-6, 1.0 - 1e-6));
     let q = (1.0 - chance).powf(1.0 / n.max(1) as f64);
-    noise.mean + noise.std_dev * inverse_normal(q) as f32
-}
-
-/// Inverse of the standard normal distribution function (Acklam's rational
-/// approximation, relative error below 1.2e-9).
-fn inverse_normal(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969683028665376e1,
-        2.209460984245205e2,
-        -2.759285104469687e2,
-        1.383_577_518_672_69e2,
-        -3.066479806614716e1,
-        2.506628277459239,
-    ];
-    const B: [f64; 5] = [
-        -5.447609879822406e1,
-        1.615858368580409e2,
-        -1.556989798598866e2,
-        6.680131188771972e1,
-        -1.328068155288572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784894002430293e-3,
-        -3.223964580411365e-1,
-        -2.400758277161838,
-        -2.549732539343734,
-        4.374664141464968,
-        2.938163982698783,
-    ];
-    const D: [f64; 4] = [
-        7.784695709041462e-3,
-        3.224671290700398e-1,
-        2.445134137142996,
-        3.754408661907416,
-    ];
-    let p = p.clamp(1e-12, 1.0 - 1e-12);
-    let tail = |q: f64| {
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    };
-    if p < 0.02425 {
-        tail((-2.0 * p.ln()).sqrt())
-    } else if p > 1.0 - 0.02425 {
-        -tail((-2.0 * (1.0 - p).ln()).sqrt())
-    } else {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    }
+    noise.mean + noise.std_dev * mentedb_index::stats::inverse_normal(q) as f32
 }
 
 /// What recall orders results by.
@@ -691,7 +642,8 @@ impl MenteDb {
         };
         let searched = self
             .visible_ids(req.agent, req.user)
-            .map_or_else(|| self.memory_count(), |ids| ids.len());
+            .map_or_else(|| self.memory_count(), |ids| ids.len())
+            + self.index.passages.len();
         let bar = noise_ceiling(noise, searched, cfg.chance);
         let similar = candidates
             .iter()
@@ -1009,7 +961,10 @@ mod tests {
             (0.01, -2.326_347_874),
             (0.9999, 3.719_016_485),
         ] {
-            assert!((inverse_normal(p) - z).abs() < 1e-6, "{p}");
+            assert!(
+                (mentedb_index::stats::inverse_normal(p) - z).abs() < 1e-6,
+                "{p}"
+            );
         }
     }
 

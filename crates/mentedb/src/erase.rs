@@ -989,6 +989,15 @@ fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Ver
             });
         }
     }
+    for n in nodes {
+        for packed in n.passages.iter().flat_map(|p| p.packed()) {
+            needles.push(Needle {
+                memory: n.id,
+                kind: "embedding",
+                finder: memchr::memmem::Finder::new(packed.as_bytes()).into_owned(),
+            });
+        }
+    }
     let overlap = needles
         .iter()
         .map(|n| n.finder.needle().len())
