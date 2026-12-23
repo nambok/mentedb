@@ -1066,6 +1066,16 @@ async fn facts_hidden_for_their_wording_come_back_when_still_true() {
             .unwrap();
         assert_eq!(done, (1, 0));
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // The graph is saved by the caller. Stopped before that, the fact is
+        // hidden again and its pair is listed again, so nothing is lost.
+        let early = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), early.path());
+        {
+            let db = MenteDb::open(early.path()).unwrap();
+            assert!(!db.is_active_at(&db.get_memory(ana).unwrap(), now()));
+            assert_eq!(db.replaced_on_wording().len(), 2);
+        }
+        db.save_rechecked().unwrap();
         // Not closed: what was restored must already be on disk.
         std::mem::forget(db);
     }

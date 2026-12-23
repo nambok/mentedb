@@ -632,6 +632,7 @@ impl MenteDb {
     /// back every older memory that is still true beside the newer one.
     /// Conversation turns record what was said and come back without a call.
     /// Returns `(restored, failed)`; a pair whose call failed stays as it was.
+    /// Saves nothing by itself: see [`Self::save_rechecked`].
     pub async fn recheck_replaced_with_llm<J: LlmJudge>(
         &self,
         pairs: &[(MemoryId, MemoryId)],
@@ -660,12 +661,19 @@ impl MenteDb {
             self.undo_replacement(newer, older)?;
             restored += 1;
         }
-        if restored > 0 {
-            // Edge removals are not logged, so they need a fresh snapshot.
-            self.graph().compact();
-            self.flush_full()?;
-        }
         Ok((restored, failed))
+    }
+
+    /// Make what [`Self::recheck_replaced_with_llm`] brought back last. Call it
+    /// after the last batch, not after each one: it rewrites the whole graph and
+    /// index, which takes many seconds on a large database.
+    ///
+    /// Link removals are not logged. Without this call, or after a crash before
+    /// it, the links are there again at the next open, their older memories are
+    /// hidden again, and [`Self::replaced_on_wording`] lists the pairs again.
+    pub fn save_rechecked(&self) -> MenteResult<()> {
+        self.graph().compact();
+        self.flush_full()
     }
 
     /// Make `older` current again after `newer` wrongly replaced it.
