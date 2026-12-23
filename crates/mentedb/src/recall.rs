@@ -709,6 +709,11 @@ impl MenteDb {
             .iter()
             .filter_map(|m| {
                 let node = self.storage.load_memory(*pages.get(&m.id)?).ok()?;
+                // What is to be done later comes up when its time or moment
+                // does, never because a message resembles it.
+                if req.options.unasked && node.intention.is_some() {
+                    return None;
+                }
                 if (hold_below.is_some_and(|floor| m.similarity.is_none_or(|s| s < floor))
                     && waits_for_its_situation(&node))
                     || !node_active_at(&node, at, now)

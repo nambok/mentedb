@@ -36,6 +36,7 @@ use uuid::Uuid;
 use crate::MenteDb;
 use crate::hosting::HybridOptions;
 use crate::injection::OmittedPin;
+use crate::intentions::IntentionScope;
 use crate::recall::RecallRequest;
 
 /// Matches recalled for one turn, beside pinned memories.
@@ -556,6 +557,20 @@ impl MenteDb {
             };
             woken += 1;
             context.retain(|m| m.memory.id != hit.id);
+            context.push(ScoredMemory {
+                memory,
+                score: PINNED_CONTEXT_SCORE,
+            });
+        }
+        // So does what is to be done now.
+        let scope = IntentionScope {
+            agent,
+            user,
+            project: None,
+            excluded: &pinned,
+        };
+        for (memory, _) in self.intentions_for(Some(user_message), Some(query_embedding), &scope) {
+            woken += 1;
             context.push(ScoredMemory {
                 memory,
                 score: PINNED_CONTEXT_SCORE,

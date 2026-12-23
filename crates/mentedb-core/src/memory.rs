@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MenteError, MenteResult};
+use crate::intention::Intention;
 use crate::passages::Passages;
 use crate::provenance::{Provenance, SourceKind};
 use crate::types::*;
@@ -122,6 +123,10 @@ pub struct MemoryNode {
     /// (see [`UseLinks`]); leave None when building a memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_links: Option<UseLinks>,
+    /// Set when this memory is something to do later: when, and what has
+    /// become of it (see [`Intention`]). The content says what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intention: Option<Intention>,
 }
 
 impl MemoryNode {
@@ -161,6 +166,7 @@ impl MemoryNode {
             situations: Vec::new(),
             situation_vectors: None,
             use_links: None,
+            intention: None,
         }
     }
 
@@ -172,6 +178,45 @@ impl MemoryNode {
     ) -> Self {
         self.situations = situations.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Make this something to do later (builder style). See
+    /// [`MemoryNode::intention`].
+    pub fn with_intention(mut self, intention: Intention) -> Self {
+        self.intention = Some(intention);
+        self
+    }
+
+    /// Whether this memory is a record of its own that the engine never merges
+    /// with, replaces by or takes for another on its own: a conversation turn,
+    /// or something to do later, which ends when someone says so.
+    pub fn stands_alone(&self) -> bool {
+        self.is_raw_turn() || self.intention.is_some()
+    }
+
+    /// Fingerprint of what a reader is told by this memory: its text, whose
+    /// word it is, and for something to do later its state and time. It
+    /// changes when any of these do, and stays the same across releases.
+    pub fn version(&self, now: Timestamp) -> String {
+        let mut text = format!(
+            "{}\0{}",
+            self.content,
+            self.origin_note().unwrap_or_default()
+        );
+        if let Some(i) = &self.intention {
+            let state = i.state_at(now);
+            let state = if state.is_open() {
+                "open"
+            } else {
+                state.as_str()
+            };
+            text += &format!(
+                "\0{state}\0{}\0{}",
+                i.when.as_deref().unwrap_or_default(),
+                i.due.unwrap_or(0)
+            );
+        }
+        format!("{:016x}", crate::passages::fingerprint(&text))
     }
 
     /// The situations as one text, which their vectors are kept for.
@@ -301,14 +346,17 @@ impl MemoryNode {
     }
 
     /// The text to index and embed: the context (when present) prefixed to the
-    /// content, so retrieval matches on both while the stored `content` stays
+    /// content, and the moment something is to be done after it, so retrieval matches on all while the stored `content` stays
     /// exactly what the caller wrote.
     pub fn indexed_text(&self) -> std::borrow::Cow<'_, str> {
-        match &self.context {
-            Some(ctx) if !ctx.is_empty() => {
-                std::borrow::Cow::Owned(format!("{ctx}\n{}", self.content))
+        let context = self.context.as_deref().filter(|c| !c.is_empty());
+        let when = self.intention.as_ref().and_then(|i| i.when.as_deref());
+        match (context, when) {
+            (None, None) => std::borrow::Cow::Borrowed(&self.content),
+            (context, when) => {
+                let parts = [context, Some(self.content.as_str()), when];
+                std::borrow::Cow::Owned(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
             }
-            _ => std::borrow::Cow::Borrowed(&self.content),
         }
     }
 }

@@ -37,6 +37,7 @@ use mentedb_storage::PageId;
 
 use crate::MenteDb;
 use crate::hosting::HybridOptions;
+use crate::intentions::IntentionScope;
 use crate::recall::RecallRequest;
 use crate::use_links::InjectionOutcome;
 
@@ -198,7 +199,8 @@ pub struct InjectionQuery<'a> {
     /// The session issuing the query. Memories tagged `session:<id>` with
     /// this ID are excluded: they are already in that session's context.
     pub session_id: Option<&'a str>,
-    /// Memory IDs already delivered within the current context lifetime.
+    /// Memory IDs already delivered within the current context lifetime. They
+    /// are not returned, and no weaker match takes their place.
     pub exclude_ids: &'a [MemoryId],
     /// Maximum items returned beyond pinned memories.
     pub max_items: usize,
@@ -231,6 +233,24 @@ pub enum SelectionReason {
     /// The message matches a situation the memory is for (see
     /// [`crate::situations`]).
     Situation,
+    /// Something to do later whose time has come (see [`crate::intentions`]).
+    Due,
+    /// Something to do later whose moment the message tells of.
+    Moment,
+}
+
+impl SelectionReason {
+    /// Stable name for APIs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Relevant => "relevant",
+            Self::ModeRule => "mode_rule",
+            Self::Situation => "situation",
+            Self::Due => "due",
+            Self::Moment => "moment",
+        }
+    }
 }
 
 /// One injection-ready memory with its selection metadata.
@@ -409,7 +429,7 @@ impl MenteDb {
         &self,
         query: &InjectionQuery<'_>,
     ) -> MenteResult<Vec<InjectionCandidate>> {
-        Ok(self.select_for_injection(query, false)?.items)
+        Ok(self.select_for_injection(query, None, false)?.items)
     }
 
     /// [`Self::recall_for_injection`] with pinned memories bounded in number
@@ -419,7 +439,19 @@ impl MenteDb {
         &self,
         query: &InjectionQuery<'_>,
     ) -> MenteResult<InjectionReport> {
-        self.select_for_injection(query, true)
+        self.select_for_injection(query, None, true)
+    }
+
+    /// [`Self::recall_for_injection_report`] for a query that is more than the
+    /// user's `message`, such as one with the message before it blended in.
+    /// Things to do later come up by the message alone, so that a moment told
+    /// earlier does not come up again.
+    pub fn recall_for_message(
+        &self,
+        message: &str,
+        query: &InjectionQuery<'_>,
+    ) -> MenteResult<InjectionReport> {
+        self.select_for_injection(query, Some(message), true)
     }
 
     /// The pinned memories this scope can see. Expired and replaced pins are
@@ -496,6 +528,7 @@ impl MenteDb {
     fn select_for_injection(
         &self,
         query: &InjectionQuery<'_>,
+        message: Option<&str>,
         bounded_pins: bool,
     ) -> MenteResult<InjectionReport> {
         let cfg = self.cognitive_config.injection_config.clone();
@@ -532,9 +565,6 @@ impl MenteDb {
         for hit in hits {
             // The multipliers below act on a fraction of the best match.
             let (id, score) = (hit.id, recalled.fraction_of_best(hit.score));
-            if excluded.contains(&id) {
-                continue;
-            }
             let Ok(node) = self.get_memory(id) else {
                 continue;
             };
@@ -947,7 +977,11 @@ impl MenteDb {
             if woken >= self.cognitive_config.situations.max_woken {
                 break;
             }
-            if excluded.contains(&hit.id) || result.iter().any(|c| c.node.id == hit.id) {
+            if excluded.contains(&hit.id) {
+                woken += 1;
+                continue;
+            }
+            if result.iter().any(|c| c.node.id == hit.id) {
                 continue;
             }
             let Ok(node) = self.get_memory(hit.id) else {
@@ -968,8 +1002,39 @@ impl MenteDb {
                 reason: SelectionReason::Situation,
             });
         }
+        // What is to be done now comes with the rules, before what is only
+        // relevant, also when this very session asked for it.
+        let mut held = excluded.clone();
+        held.extend(result.iter().map(|c| c.node.id));
+        let now_due = self.intentions_for(
+            message.or(query.query_text),
+            // The vector of a blended query is not that of the message.
+            (message.is_none() || message == query.query_text).then_some(query.embedding),
+            &IntentionScope {
+                agent: query.agent_id,
+                user: query.user_id,
+                project: query.current_project,
+                excluded: &held,
+            },
+        );
+        for (node, close) in now_due {
+            woken += 1;
+            result.push(InjectionCandidate {
+                node,
+                score: close.unwrap_or(0.0),
+                reason: match close {
+                    Some(_) => SelectionReason::Moment,
+                    None => SelectionReason::Due,
+                },
+            });
+        }
         let abstained = abstained && woken == 0;
 
+        // What the reader has keeps its place and is only not sent again. Were
+        // it left out from the start, weaker matches would move up to fill the
+        // room, and each message would bring what the one before was too good
+        // for.
+        selected.retain(|c| !excluded.contains(&c.node.id));
         result.extend(selected);
         let total = t_start.elapsed();
         if total >= std::time::Duration::from_millis(self.cognitive_config.slow_recall_log_ms) {
@@ -1036,6 +1101,7 @@ impl MenteDb {
                 continue;
             };
             bump_attr(&mut node, ATTR_INJECTION_SHOWN);
+            Self::note_intention_shown(&mut node, now);
 
             // Retrieval reinforcement: being surfaced at all is an access. Refresh
             // the decay clock and bump the access count for every shown memory, not

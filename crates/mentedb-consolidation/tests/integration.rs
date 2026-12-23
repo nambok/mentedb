@@ -34,6 +34,7 @@ fn make_memory(content: &str, embedding: Vec<f32>) -> MemoryNode {
         situations: Vec::new(),
         situation_vectors: None,
         use_links: None,
+        intention: None,
     }
 }
 

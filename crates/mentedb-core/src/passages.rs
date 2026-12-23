@@ -63,7 +63,7 @@ fn unpack(hex: &str) -> Vec<f32> {
 }
 
 /// FNV-1a, fixed forever because it is stored.
-fn fingerprint(text: &str) -> u64 {
+pub(crate) fn fingerprint(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })

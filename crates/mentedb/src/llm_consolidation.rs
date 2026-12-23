@@ -184,7 +184,7 @@ impl MenteDb {
                 continue;
             };
             // Turns are sources: they are never merged into something else.
-            if new_node.is_invalidated() || new_node.embedding.is_empty() || new_node.is_raw_turn()
+            if new_node.is_invalidated() || new_node.embedding.is_empty() || new_node.stands_alone()
             {
                 continue;
             }
@@ -212,7 +212,7 @@ impl MenteDb {
                 if cand.agent_id != new_node.agent_id
                     || cand.user_id != new_node.user_id
                     || cand.is_invalidated()
-                    || cand.is_raw_turn()
+                    || cand.stands_alone()
                     || scope_key(&cand.tags).map(|s| s.to_string()) != new_scope
                     // A merged text would lose that one of them was only
                     // suggested, planned or someone else's view.
@@ -366,7 +366,7 @@ impl MenteDb {
     /// `survivor` was derived from it. A conversation turn stays recallable. Best effort: edge/invalidation failures
     /// do not abort the consolidation.
     fn hide_into(&self, survivor: MemoryId, source: MemoryId, now: u64) {
-        if self.get_memory(source).is_ok_and(|n| !n.is_raw_turn()) {
+        if self.get_memory(source).is_ok_and(|n| !n.stands_alone()) {
             let _ = self.invalidate_memory(source, now);
         }
         let _ = self.relate(MemoryEdge {
@@ -426,7 +426,7 @@ impl MenteDb {
             let Ok(node) = self.get_memory(cid) else {
                 continue;
             };
-            if node.is_invalidated() || node.embedding.is_empty() || node.is_raw_turn() {
+            if node.is_invalidated() || node.embedding.is_empty() || node.stands_alone() {
                 continue;
             }
             let scope = scope_key(&node.tags).map(|s| s.to_string());
@@ -462,7 +462,7 @@ impl MenteDb {
                 if other.is_invalidated()
                     || other.agent_id != node.agent_id
                     || other.user_id != node.user_id
-                    || other.is_raw_turn()
+                    || other.stands_alone()
                     || other.content == node.content
                     || (sim >= params.near_identical && same_words(&other.content, &node.content))
                     || scope_key(&other.tags).map(|s| s.to_string()) != scope
@@ -643,7 +643,7 @@ impl MenteDb {
             let (Ok(n), Ok(o)) = (self.get_memory(newer), self.get_memory(older)) else {
                 continue;
             };
-            if !n.is_raw_turn() && !o.is_raw_turn() {
+            if !n.stands_alone() && !o.stands_alone() {
                 match svc
                     .detect_contradiction(&conflict_summary(&o), &conflict_summary(&n))
                     .await

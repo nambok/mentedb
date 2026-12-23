@@ -12,7 +12,7 @@ use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
 use mentedb_core::memory::AttributeValue;
 use mentedb_core::types::{AgentId, MemoryId, Timestamp};
-use mentedb_core::{MemoryEdge, MemoryNode, MenteError};
+use mentedb_core::{Intention, MemoryEdge, MemoryNode, MenteError};
 use tracing::warn;
 
 use crate::provenance::ProvenanceFilter;
@@ -82,6 +82,9 @@ pub struct MemoryPatch {
     pub valid_until: Option<Option<Timestamp>>,
     /// Replaces when the memory matters (`MemoryNode::situations`) when set.
     pub situations: Option<Vec<String>>,
+    /// Replaces when it is to be done and what became of it
+    /// (`MemoryNode::intention`) when set.
+    pub intention: Option<Intention>,
 }
 
 /// One page of [`MenteDb::list_memories_page`].
@@ -216,17 +219,28 @@ impl MenteDb {
         if let Some(until) = patch.valid_until {
             node.valid_until = until;
         }
-        if let Some(situations) = &patch.situations
-            && *situations != old.situations
-        {
+        if let Some(intention) = &patch.intention {
+            node.intention = Some(intention.clone());
+        }
+        if let Some(situations) = &patch.situations {
             node.situations = situations.clone();
+        }
+        crate::intentions::settle_tags(&mut node);
+        // What is embedded and searched for names the moment too.
+        let reworded = node.indexed_text() != old.indexed_text();
+        if reworded && self.embedder.is_some() {
+            node.embedding.clear();
+        }
+        if reworded || node.situations != old.situations {
             self.embed_nodes(std::slice::from_mut(&mut node))?;
             // A crash before the next snapshot must not bring the old ones back.
             self.index
                 .outdate_saved_situations(&self.path.join("indexes"))?;
         }
         self.update_node(page, &node)?;
-        if node.situations != old.situations {
+        if reworded {
+            self.index.index_memory(&node);
+        } else if node.situations != old.situations {
             self.index.index_situations(&node);
         }
         if node.tags != old.tags {

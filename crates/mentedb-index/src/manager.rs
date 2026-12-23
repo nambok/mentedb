@@ -572,9 +572,14 @@ impl IndexManager {
     }
 
     /// Index the situation vectors a memory's record carries, replacing any
-    /// indexed before.
+    /// indexed before. Those of something to do later are compared apart, so
+    /// that reminders do not raise the bar for rules.
     pub fn index_situations(&self, node: &MemoryNode) {
-        match &node.situation_vectors {
+        match node
+            .situation_vectors
+            .as_ref()
+            .filter(|_| node.intention.is_none())
+        {
             Some(v) => self.situations.set(node.id, &v.vectors()),
             None => {
                 self.situations.remove(node.id);

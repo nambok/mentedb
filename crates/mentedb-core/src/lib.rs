@@ -4,6 +4,7 @@
 //!
 //! - [`MemoryNode`]: The atomic unit of knowledge with embeddings, metadata, and tags
 //! - [`Provenance`]: Where a memory came from, recorded once at write time
+//! - [`Intention`]: Something to do later, and what has become of it
 //! - [`MemoryEdge`]: Typed, weighted relationships between memories
 //! - [`MemoryTier`]: Cognitive inspired storage hierarchy
 //! - [`MenteError`]: Unified error type for the workspace
@@ -18,6 +19,7 @@ pub mod conflict;
 pub mod edge;
 pub mod error;
 pub mod event;
+pub mod intention;
 pub mod limits;
 pub mod memory;
 pub mod metrics;
@@ -36,6 +38,7 @@ pub use conflict::{Conflict, ConflictResolver, ConflictVersion, Resolution};
 pub use edge::MemoryEdge;
 pub use error::MenteError;
 pub use event::{EventBus, MenteEvent};
+pub use intention::{Intention, IntentionChange, IntentionState};
 pub use limits::{ResourceLimits, ResourceTracker};
 pub use memory::MemoryNode;
 pub use metrics::Metrics;

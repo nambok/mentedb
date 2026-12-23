@@ -84,7 +84,7 @@ pub(crate) fn tidy(situations: &mut Vec<String>, max: usize) {
 impl MenteDb {
     /// What unrelated texts score with the installed embedder, when situations
     /// are on and that is known.
-    fn situation_noise(&self) -> Option<NoiseLevel> {
+    pub(crate) fn situation_noise(&self) -> Option<NoiseLevel> {
         if self.cognitive_config.situations.max_per_memory == 0 {
             return None;
         }

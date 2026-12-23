@@ -372,7 +372,7 @@ impl WriteInferenceEngine {
             // A conversation turn records what was said, and "I ran on Monday"
             // does not undo "I ran on Tuesday". Turns only get links here;
             // which of two is newer is settled when they are recalled.
-            let keeps_turns = new_memory.is_raw_turn() || existing.is_raw_turn();
+            let keeps_turns = new_memory.stands_alone() || existing.stands_alone();
             if !keeps_turns
                 && existing.content == new_memory.content
                 && existing.same_origin(new_memory)
@@ -488,7 +488,7 @@ impl WriteInferenceEngine {
                 .iter()
                 .filter(|m| {
                     m.id != new_memory.id
-                        && !m.is_raw_turn()
+                        && !m.stands_alone()
                         && !value_update_handled.contains(&m.id)
                         && new_memory.may_replace(m)
                 })
@@ -545,8 +545,8 @@ impl WriteInferenceEngine {
             // to avoid burning tokens on completely unrelated pairs
             if sim > 0.5
                 && existing.agent_id == new_memory.agent_id
-                && !new_memory.is_raw_turn()
-                && !existing.is_raw_turn()
+                && !new_memory.stands_alone()
+                && !existing.stands_alone()
             {
                 let old_summary = memory_to_summary(existing);
 
@@ -650,7 +650,7 @@ impl WriteInferenceEngine {
         if new_memory.memory_type == MemoryType::Correction
             && let Some(original) = existing_memories
                 .iter()
-                .filter(|m| m.id != new_memory.id && !m.is_raw_turn())
+                .filter(|m| m.id != new_memory.id && !m.stands_alone())
                 .max_by(|a, b| {
                     cosine_similarity(&new_memory.embedding, &a.embedding)
                         .partial_cmp(&cosine_similarity(&new_memory.embedding, &b.embedding))

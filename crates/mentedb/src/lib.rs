@@ -128,6 +128,8 @@ pub mod reranker;
 /// and batched access statistics: the primitives a hosting server needs.
 pub mod hosting;
 pub use hosting::{HybridOptions, MemoryPage, MemoryPatch};
+pub use in_view::{Correction, InView, ViewChange};
+pub use intentions::IntentionConfig;
 pub use situations::SituationConfig;
 pub use use_links::{InjectionOutcome, UseLinkConfig};
 
@@ -137,6 +139,12 @@ pub(crate) mod mmr;
 
 /// Memories that come up in the situations they are for.
 pub mod situations;
+
+/// Things to do later, and when they come up.
+pub mod intentions;
+
+/// What a reader was told that is no longer so.
+pub mod in_view;
 
 /// Links between memories, learned from replies that used them together.
 pub mod use_links;
@@ -167,6 +175,7 @@ pub mod memory_tool;
 /// later one, deriving it for engine made memories, and finding memories by
 /// session and source through the bitmap index.
 pub mod provenance;
+pub use mentedb_core::intention::{Intention, IntentionChange, IntentionState};
 pub use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 pub use provenance::ProvenanceFilter;
 
@@ -469,6 +478,8 @@ pub struct CognitiveConfig {
     pub passages: PassageConfig,
     /// How memories that say when they matter are woken.
     pub situations: SituationConfig,
+    /// When things to do later come up.
+    pub intentions: IntentionConfig,
     /// How memories used together bring each other along.
     pub use_links: UseLinkConfig,
     /// When injection and turn recall return nothing instead of a weak match.
@@ -669,6 +680,7 @@ impl Default for CognitiveConfig {
             context_boost: ContextBoostConfig::default(),
             passages: PassageConfig::default(),
             situations: SituationConfig::default(),
+            intentions: IntentionConfig::default(),
             use_links: UseLinkConfig::default(),
             abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
@@ -1615,6 +1627,7 @@ impl MenteDb {
         if new_tokens.is_empty() {
             return None;
         }
+        let now = Self::now_micros();
         for (id, _) in candidates {
             if id == node.id {
                 continue;
@@ -1632,6 +1645,15 @@ impl MenteDb {
             // said them or meant them otherwise: the user deciding on what the
             // assistant had only suggested must not be lost in the suggestion.
             if existing.is_raw_turn() || !existing.same_origin(node) {
+                continue;
+            }
+            // Something to do later is the same only as one that is still
+            // open for the same moment: asked for again after it was done, it
+            // is to be done again.
+            let open = |n: &MemoryNode| n.intention.as_ref().filter(|i| i.is_open_at(now)).cloned();
+            if (node.intention.is_some() || existing.intention.is_some())
+                && !matches!((open(node), open(&existing)), (Some(a), Some(b)) if (&a.when, a.due) == (&b.when, b.due))
+            {
                 continue;
             }
             // Scope tags are part of a memory's identity: the same sentence
@@ -1722,8 +1744,8 @@ impl MenteDb {
             let Ok(node) = self.get_memory(*id) else {
                 continue;
             };
-            // A merge removes one of the two, and turns are never removed.
-            if node.is_raw_turn() {
+            // A merge removes one of the two, and these are never removed.
+            if node.stands_alone() {
                 continue;
             }
             let Some(dup_id) = self.find_sweep_duplicate_of(&node) else {
@@ -1856,6 +1878,7 @@ impl MenteDb {
         let mut whole: Vec<(usize, String)> = Vec::new();
         let mut long: Vec<(usize, String)> = Vec::new();
         for (i, node) in nodes.iter_mut().enumerate() {
+            intentions::settle_tags(node);
             if self.cognitive_config.situations.max_per_memory > 0 {
                 situations::tidy(
                     &mut node.situations,
@@ -2303,6 +2326,11 @@ impl MenteDb {
             let Ok(node) = self.get_memory(hit.id) else {
                 continue;
             };
+            // Something to do later shows when its moment has come, not because
+            // it resembles what is being done.
+            if node.intention.is_some() {
+                continue;
+            }
             let weight = cfg.action_type_weights[action_type_index(node.memory_type)];
             if weight <= 0.0 {
                 continue;
@@ -2712,7 +2740,7 @@ impl MenteDb {
             .filter(|older| {
                 older.agent_id == node.agent_id
                     && older.user_id == node.user_id
-                    && !older.is_raw_turn()
+                    && !older.stands_alone()
                     && older.is_settled()
                     && older.content.trim() != node.content.trim()
             })
@@ -3662,6 +3690,7 @@ impl MenteDb {
                 .any(|e| e == t)
         });
         tagged
+            || memory.intention.is_some()
             || self
                 .cognitive_config
                 .decay_exempt_attribute
@@ -6024,7 +6053,7 @@ impl MenteDb {
                 }
                 // A profile says who the user is, so only what is theirs and so
                 // today belongs in it, never a suggestion or a plan.
-                if !mem.is_settled() {
+                if !mem.is_settled() || mem.intention.is_some() {
                     continue;
                 }
                 match mem.memory_type {
