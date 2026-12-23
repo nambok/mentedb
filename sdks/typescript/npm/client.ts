@@ -1,6 +1,7 @@
 import {
   MemoryType,
   EdgeType,
+  type OutcomeOptions,
   type StoreOptions,
   type RecallResult,
   type SearchResult,
@@ -118,6 +119,7 @@ export class MenteDB {
       source,
       sourceRef,
       eventTime,
+      situations,
     } = options;
     return this.native.store(
       content,
@@ -129,7 +131,23 @@ export class MenteDB {
       source ?? null,
       sourceRef ?? null,
       eventTime ?? null,
+      situations ?? null,
     );
+  }
+
+  /**
+   * Report what became of the memories shown for a prompt. Memories one reply
+   * drew on, more than once, bring each other along in later searches. Returns
+   * how many were counted as shown and as used.
+   */
+  recordOutcome(options: OutcomeOptions): { shown: number; used: number } {
+    const [shown, used] = this.native.recordOutcome(
+      options.shown,
+      options.reply ?? null,
+      options.used ?? null,
+      options.replyEmbedding ?? null,
+    );
+    return { shown, used };
   }
 
   /** One stored memory with its provenance. Throws when the id is unknown. */

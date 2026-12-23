@@ -143,6 +143,8 @@ pub struct JsMemory {
     pub created_at: f64,
     /// When what it says happened or became true, if given.
     pub event_time: Option<f64>,
+    /// When it would matter, as its writer put it.
+    pub situations: Vec<String>,
     /// None for a memory written before provenance existed.
     pub provenance: Option<JsProvenance>,
 }
@@ -272,7 +274,8 @@ impl MenteDB {
     /// file, api, mcp, import, or another name; default api) and
     /// `source_ref` are recorded as its provenance on the first write.
     /// `event_time` (microseconds) is when what it says happened or became
-    /// true; of two values of a fact the later one is current.
+    /// true; of two values of a fact the later one is current. `situations`
+    /// says when the memory would matter, in a few short texts.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -286,6 +289,7 @@ impl MenteDB {
         source: Option<String>,
         source_ref: Option<String>,
         event_time: Option<i64>,
+        situations: Option<Vec<String>>,
     ) -> Result<String> {
         let mt = parse_memory_type(&memory_type)?;
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
@@ -299,6 +303,7 @@ impl MenteDB {
         if let Some(t) = tags {
             node.tags = t;
         }
+        node.situations = situations.unwrap_or_default();
         node.event_time = event_time.and_then(|v| u64::try_from(v).ok());
         let kind = source
             .filter(|s| !s.is_empty())
@@ -315,6 +320,38 @@ impl MenteDB {
         Ok(id.to_string())
     }
 
+    /// Report what became of the memories shown for a prompt: the ids shown,
+    /// the reply, those known to have been used, and an embedding of the
+    /// reply. Memories one reply drew on bring each other along later. Returns
+    /// how many were counted as shown and as used.
+    #[napi]
+    pub fn record_outcome(
+        &self,
+        shown: Vec<String>,
+        reply: Option<String>,
+        used: Option<Vec<String>>,
+        reply_embedding: Option<Vec<f64>>,
+    ) -> Result<Vec<u32>> {
+        let ids = |of: Vec<String>| {
+            of.iter()
+                .map(|s| parse_uuid(s).map(MemoryId))
+                .collect::<Result<Vec<_>>>()
+        };
+        let (shown, used) = (ids(shown)?, ids(used.unwrap_or_default())?);
+        let embedding: Option<Vec<f32>> =
+            reply_embedding.map(|v| v.iter().map(|x| *x as f32).collect());
+        let (shown, used) = self
+            .inner
+            .record_outcome(&mentedb::InjectionOutcome {
+                shown: &shown,
+                used: &used,
+                reply: reply.as_deref(),
+                reply_embedding: embedding.as_deref(),
+            })
+            .map_err(mente_err)?;
+        Ok(vec![shown as u32, used as u32])
+    }
+
     /// One stored memory, with its provenance.
     #[napi]
     pub fn get_memory(&self, memory_id: String) -> Result<JsMemory> {
@@ -328,6 +365,7 @@ impl MenteDB {
             tags: node.tags.clone(),
             created_at: node.created_at as f64,
             event_time: node.event_time.map(|v| v as f64),
+            situations: node.situations.clone(),
             provenance: node.provenance.as_ref().map(provenance_to_js),
         })
     }

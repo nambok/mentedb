@@ -70,6 +70,25 @@ export interface StoreOptions {
    * two values of a fact, the one with the later event time is current.
    */
   eventTime?: number;
+  /**
+   * When the memory would matter, in a few short texts, such as "someone is
+   * about to change a large table that is in use". A rule then comes up in
+   * the situations it is for, even when they share no words with it, and
+   * stays out of the way otherwise.
+   */
+  situations?: string[];
+}
+
+/** What became of the memories shown for a prompt. */
+export interface OutcomeOptions {
+  /** Ids of the memories the model was given. */
+  shown: string[];
+  /** What it answered. */
+  reply?: string;
+  /** Ids known to have been used, if any. */
+  used?: string[];
+  /** Embedding of the reply, from the same model as the memories. */
+  replyEmbedding?: number[];
 }
 
 /**
@@ -99,6 +118,8 @@ export interface Memory {
   createdAt: number;
   /** When what it says happened or became true, if given (microseconds). */
   eventTime?: number | null;
+  /** When it would matter, as its writer put it. */
+  situations: string[];
   /** Absent for a memory written before provenance existed. */
   provenance?: Provenance | null;
 }

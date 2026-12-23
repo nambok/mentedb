@@ -302,9 +302,10 @@ impl MenteDB {
     /// provenance, once, on its first write. Without `agent_id` the memory
     /// is shared: every agent sees it. `event_time` (microseconds) is
     /// when what it says happened or became true; it decides which of two
-    /// values of a fact is the current one.
+    /// values of a fact is the current one. `situations` says when the memory
+    /// would matter, in a few short texts.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None))]
+    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None))]
     fn store(
         &self,
         content: &str,
@@ -317,6 +318,7 @@ impl MenteDB {
         source: Option<String>,
         source_ref: Option<String>,
         event_time: Option<u64>,
+        situations: Option<Vec<String>>,
     ) -> PyResult<String> {
         let db = self
             .db
@@ -351,6 +353,7 @@ impl MenteDB {
             node.valid_from = Some(ts);
         }
         node.event_time = event_time;
+        node.situations = situations.unwrap_or_default();
         let kind = source
             .filter(|s| !s.is_empty())
             .map(|s| mentedb::SourceKind::parse(&s))
@@ -543,6 +546,7 @@ impl MenteDB {
                     mentedb::injection::SelectionReason::Pinned => "pinned",
                     mentedb::injection::SelectionReason::Relevant => "relevant",
                     mentedb::injection::SelectionReason::ModeRule => "mode_rule",
+                    mentedb::injection::SelectionReason::Situation => "situation",
                 };
                 dict.set_item("reason", reason)?;
                 let tags: Vec<&str> = c.node.tags.iter().map(|s| s.as_str()).collect();
@@ -3723,6 +3727,40 @@ impl MenteDB {
         serde_json::to_string(&receipt).map_err(to_pyerr)
     }
 
+    /// Tell the engine what became of the memories shown for a prompt: the ids
+    /// shown, those known to have been used, and the reply. Memories one reply
+    /// drew on bring each other along later. Returns how many were counted as
+    /// shown and as used.
+    #[pyo3(signature = (shown, reply=None, used=None))]
+    fn record_outcome(
+        &self,
+        shown: Vec<String>,
+        reply: Option<String>,
+        used: Option<Vec<String>>,
+    ) -> PyResult<(usize, usize)> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
+        let ids = |of: Vec<String>| {
+            of.iter()
+                .map(|s| parse_memory_id(s))
+                .collect::<PyResult<Vec<_>>>()
+        };
+        let (shown, used) = (ids(shown)?, ids(used.unwrap_or_default())?);
+        let embedding = match (&reply, &self.embedder) {
+            (Some(text), Some(embedder)) => Some(embedder.embed(text).map_err(to_pyerr)?),
+            _ => None,
+        };
+        db.record_outcome(&mentedb::InjectionOutcome {
+            shown: &shown,
+            used: &used,
+            reply: reply.as_deref(),
+            reply_embedding: embedding.as_deref(),
+        })
+        .map_err(to_pyerr)
+    }
+
     /// Retrieve a memory by its UUID string.
     /// Returns a dict with id, content, memory_type, tags, created_at and
     /// provenance (a dict, or None for a memory written before provenance).
@@ -3743,6 +3781,7 @@ impl MenteDB {
             dict.set_item("tags", tags)?;
             dict.set_item("created_at", node.created_at)?;
             dict.set_item("event_time", node.event_time)?;
+            dict.set_item("situations", &node.situations)?;
             dict.set_item(
                 "provenance",
                 provenance_to_py(py, node.provenance.as_ref())?,

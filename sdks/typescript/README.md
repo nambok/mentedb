@@ -133,7 +133,8 @@ See [the memory tool guide](../../docs/MEMORY_TOOL.md) and
 | Method | Description |
 |--------|-------------|
 | `new MenteDB(dataDir)` | Open or create a database at the given path. |
-| `store(options)` | Store a memory. Returns its UUID string. |
+| `store(options)` | Store a memory. Returns its UUID string. `situations` says when it would matter |
+| `recordOutcome(options)` | Report which memories a prompt was given and what was answered, so memories used together bring each other along |
 | `recall(query)` | Recall memories via an MQL query. Returns `RecallResult`. |
 | `search(embedding, k)` | Vector similarity search. Returns `SearchResult[]`, each with its cosine as `score` and `similarity`. |
 | `searchHybrid(embedding, k, options?)` | Vector and keyword search ranked by relevance. `score` orders the results, `similarity` is the cosine. |

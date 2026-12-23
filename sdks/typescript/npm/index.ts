@@ -4,6 +4,7 @@ export type {
   RecallResult,
   SearchResult,
   HybridSearchOptions,
+  OutcomeOptions,
   StoreOptions,
   ErasureReceipt,
   SessionErasureReceipt,

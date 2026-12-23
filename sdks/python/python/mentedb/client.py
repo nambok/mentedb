@@ -100,6 +100,7 @@ class MenteDB:
         source: str | None = None,
         source_ref: str | None = None,
         event_time: int | None = None,
+        situations: list[str] | None = None,
     ) -> str:
         """Store a memory and return its UUID.
 
@@ -119,13 +120,35 @@ class MenteDB:
         happened or became true, when that differs from when it is stored. Of
         two values of the same fact, the one with the later event time is the
         current one.
+
+        ``situations`` says when the memory would matter, in a few short
+        texts such as "someone is about to change a large table that is in
+        use". A rule then comes up in ``recall_for_injection`` in the
+        situations it is for, even when they share no words with it, and stays
+        out of the way otherwise.
         """
         if isinstance(memory_type, MemoryType):
             memory_type = memory_type.value
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
-            session_id, source, source_ref, event_time,
+            session_id, source, source_ref, event_time, situations,
         )
+
+    def record_outcome(
+        self,
+        shown: list[str],
+        reply: str | None = None,
+        used: list[str] | None = None,
+    ) -> tuple[int, int]:
+        """Report what became of the memories shown for a prompt.
+
+        ``shown`` are the ids the model was given, ``reply`` is what it
+        answered and ``used`` the ids known to have been used, if any.
+        Memories that one reply drew on, more than once, bring each other
+        along in later searches. Returns how many were counted as shown and
+        as used.
+        """
+        return self._db.record_outcome(shown, reply, used)
 
     def recall(self, query: str):
         """Recall memories using an MQL query string."""

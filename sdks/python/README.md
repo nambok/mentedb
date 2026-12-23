@@ -171,7 +171,8 @@ warnings = pain.check_triggers(["deploy"])
 | Method | Description |
 |--------|-------------|
 | `process_turn(user_message, assistant_response, turn_id, project_context, agent_id, session_id, user_id)` | **Primary API.** Process a conversation turn through the full cognitive pipeline |
-| `store(content, memory_type, embedding, agent_id, tags, created_at, session_id, source, source_ref, event_time)` | Store a memory, returns its UUID. Without `agent_id` it is shared by every agent. `event_time` is when what it says was true |
+| `store(content, memory_type, embedding, agent_id, tags, created_at, session_id, source, source_ref, event_time, situations)` | Store a memory, returns its UUID. Without `agent_id` it is shared by every agent. `event_time` is when what it says was true, `situations` a few short texts saying when it would matter |
+| `record_outcome(shown, reply, used)` | Report which memories a prompt was given and what was answered, so memories used together bring each other along |
 | `recall(query)` | Recall memories using MQL |
 | `search(embedding, k)` | Vector similarity search |
 | `search_text(query, k, tags, after, before)` | Similarity search with the configured embedding provider |
