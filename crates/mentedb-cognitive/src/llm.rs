@@ -254,22 +254,6 @@ Rules:
 
 Respond with ONLY a JSON object:
 {"summary": "The user works with Python and Rust for systems programming, uses PostgreSQL for databases, and deploys on AWS."}"#;
-
-    pub const USER_PROFILE_SYSTEM: &str = r#"You are a profile generator for an AI agent's long-term memory system.
-
-Given a collection of facts, preferences, and patterns about a user, generate a concise profile that captures the most important information an AI assistant should know.
-
-Rules:
-- Prioritize: preferences > active projects > skills > relationships > habits
-- Be factual — only include what the evidence supports
-- Keep it under 200 words
-- Write in third person ("The user...")
-- Group related facts together
-- Include specific names, tools, and preferences — not vague generalities
-- This profile will be included in EVERY conversation, so only include persistently relevant facts
-
-Respond with ONLY a JSON object:
-{"profile": "The user is a software engineer who prefers Rust and Python. They are building MenteDB, a cognitive memory database..."}"#;
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +410,8 @@ impl<J: LlmJudge> CognitiveLlmService<J> {
         parse_json_response::<CommunitySummary>(&response)
     }
 
-    /// Generate a user profile from accumulated knowledge.
+    /// Generate a user profile from accumulated knowledge: who the user is, and
+    /// a list of what they said they prefer. See [`crate::profile`].
     pub async fn generate_user_profile(
         &self,
         facts: &[String],
@@ -437,11 +422,7 @@ impl<J: LlmJudge> CognitiveLlmService<J> {
         if !facts.is_empty() {
             sections.push(format!(
                 "Known facts about the user:\n{}",
-                facts
-                    .iter()
-                    .map(|f| format!("- {}", f))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                crate::profile::numbered(facts)
             ));
         }
 
@@ -466,9 +447,12 @@ impl<J: LlmJudge> CognitiveLlmService<J> {
 
         let response = self
             .judge
-            .complete(prompts::USER_PROFILE_SYSTEM, &user_prompt)
+            .complete(crate::profile::PROMPT, &user_prompt)
             .await?;
-        parse_json_response::<UserProfile>(&response)
+        parse_json_response::<crate::profile::ProfileDraft>(&response)?
+            .text(facts.len())
+            .map(|profile| UserProfile { profile })
+            .ok_or_else(|| LlmJudgeError::ParseError("an empty profile".into()))
     }
 }
 
@@ -964,5 +948,34 @@ mod tests {
         assert!(system.contains("memory validity judge"));
         assert!(user.contains("Alice works at Acme"));
         assert!(user.contains("Alice joined Google"));
+    }
+
+    #[tokio::test]
+    async fn a_profile_lists_only_preferences_a_fact_states() {
+        let judge = CapturingJudge::new(
+            r#"{"about": "The user runs a bakery.", "said": [
+                {"text": "prefers orders by mail", "from": [2]},
+                {"text": "prefers hotels"}]}"#,
+        );
+        let service = CognitiveLlmService::new(judge);
+        let facts = [
+            "The user stayed at a hotel once.".to_string(),
+            "The user said they prefer orders by mail.".to_string(),
+        ];
+        let got = service.generate_user_profile(&facts, &[]).await.unwrap();
+        assert_eq!(
+            got.profile,
+            "The user runs a bakery.\n\nThe user said:\n- prefers orders by mail"
+        );
+        let asked = service.judge.calls();
+        assert_eq!(asked[0].0, crate::profile::PROMPT);
+        assert!(asked[0].1.contains("2. The user said they prefer"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_profile_is_not_stored_over_a_good_one() {
+        let service = CognitiveLlmService::new(MockLlmJudge::new(r#"{"about": "", "said": []}"#));
+        let facts = ["The user has a cat.".to_string()];
+        assert!(service.generate_user_profile(&facts, &[]).await.is_err());
     }
 }

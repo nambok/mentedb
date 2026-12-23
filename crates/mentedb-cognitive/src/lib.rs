@@ -19,6 +19,9 @@
 //! - [`phantom`]: Detects references to entities not present in the knowledge base
 //!   (phantom memories). Flags gaps so the agent can acquire missing knowledge.
 //!
+//! - [`profile`]: The user profile: who the user is, and apart from that the
+//!   preferences they stated themselves, each named with the facts that say so.
+//!
 //! - [`speculative`]: Pre-assembles context windows for predicted upcoming queries
 //!   based on conversation trajectory. Uses cosine similarity on embeddings with
 //!   keyword overlap as fallback.
@@ -46,6 +49,7 @@ pub mod llm;
 pub mod pain;
 /// Phantom memory detection for knowledge gaps.
 pub mod phantom;
+pub mod profile;
 /// Speculative context pre assembly cache.
 pub mod speculative;
 /// Real time LLM output stream monitoring.

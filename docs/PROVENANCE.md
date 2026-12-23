@@ -56,6 +56,11 @@ What they change:
 - A memory made from others takes their origin only when they all share it.
 - Only settled memories enter the user profile: what the user said as true, and
   what nobody recorded an origin for.
+- The profile keeps who the user is apart from what they prefer. Under "The user
+  said:" it lists the preferences they put into words themselves, and each has to
+  name a fact that says so (`mentedb_cognitive::profile`). What someone merely
+  did is not a preference they stated: a guess like that reads the same and is
+  often wrong.
 
 `MenteDb::earlier_version` gives the version of a fact that a memory replaced.
 Recall hides a replaced memory, so a client that shows the current one adds
