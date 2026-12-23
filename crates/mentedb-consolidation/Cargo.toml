@@ -15,7 +15,6 @@ mentedb-core = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }
 ahash = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

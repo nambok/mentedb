@@ -284,10 +284,12 @@ pub struct TokenVerifier {
 }
 
 impl TokenVerifier {
-    /// Verify HS256 tokens signed with `secret`.
+    /// Verify HS256 tokens signed with `secret`. Panics when it is empty: anyone
+    /// could sign a token with an empty secret.
     pub fn shared_secret(secret: &str) -> Self {
         Self {
-            key: DecodingKey::from_secret(secret.as_bytes()),
+            key: DecodingKey::from_secret(secret.as_bytes())
+                .expect("the token secret must not be empty"),
             validation: Validation::default(),
             policy: TokenPolicy::default(),
             issuer: None,
@@ -485,7 +487,7 @@ pub fn create_token_with(
     encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).expect("the token secret must not be empty"),
     )
     .unwrap_or_default()
 }
@@ -828,7 +830,7 @@ mod scope_tests {
         let t = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         assert!(v.authenticate(&t).is_err());
@@ -921,7 +923,7 @@ mod scope_tests {
             if let Some(aud) = aud {
                 claims["aud"] = aud;
             }
-            let key = EncodingKey::from_secret(b"s");
+            let key = EncodingKey::from_secret(b"s").unwrap();
             v.verify(&encode(&Header::default(), &claims, &key).unwrap())
                 .is_ok()
         };
