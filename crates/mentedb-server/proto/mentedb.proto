@@ -141,6 +141,12 @@ message StoreRequest {
     // planned, suggested, quoted, rejected). Empty when not known.
     string said_by = 17;
     string status = 18;
+    // Something to do later: the moment it is for in words, and the time from
+    // which it comes up. Either makes the memory one. After expires it stays
+    // quiet; unset, 30 days after due. Times are microseconds.
+    string when = 19;
+    optional uint64 due = 20;
+    optional uint64 expires = 21;
 }
 
 message StoreResponse {

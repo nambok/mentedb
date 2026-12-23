@@ -267,6 +267,7 @@ impl MemoryService for MemoryServiceImpl {
             situations: req.situations,
             situation_vectors: None,
             use_links: None,
+            intention: mentedb::Intention::for_moment_or_time(Some(req.when), req.due, req.expires),
         };
 
         let db = &*self.state.db;

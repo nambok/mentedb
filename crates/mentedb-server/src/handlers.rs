@@ -146,6 +146,7 @@ pub async fn store_memory(
             situations: crate::handlers_memory::string_array(&req, "situations")?,
             situation_vectors: None,
             use_links: None,
+            intention: crate::handlers_intentions::parse_intention(&req)?,
         };
     let session_id = node.session_id().map(str::to_string);
 
@@ -679,6 +680,7 @@ async fn run_extraction(
             situations: Vec::new(),
             situation_vectors: None,
             use_links: None,
+            intention: None,
         };
         match db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored_ids.push(id.to_string()),
@@ -913,6 +915,7 @@ pub(crate) fn memory_node_to_json_with(node: &MemoryNode, include_embedding: boo
         "attributes": attrs,
         "tags": node.tags,
         "situations": node.situations,
+        "intention": crate::handlers_intentions::intention_to_json(node),
         "provenance": provenance_to_json(node.provenance.as_ref()),
         "date": node.date(),
         "note": node.origin_note(),

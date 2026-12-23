@@ -41,6 +41,7 @@ fn database_routes() -> Router<Arc<AppState>> {
             post(crate::handlers_memory_tool::memory_tool),
         )
         .merge(crate::handlers_memory::routes())
+        .merge(crate::handlers_intentions::routes())
         .merge(crate::handlers_ops::routes())
         .merge(hosting::routes())
 }

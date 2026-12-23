@@ -29,6 +29,7 @@ pub mod grpc;
 /// HTTP request handlers for the REST API.
 pub mod handlers;
 /// Memory feature endpoints.
+mod handlers_intentions;
 pub mod handlers_memory;
 /// Memory tool endpoint: `/memories` file commands for the client side memory tool.
 pub mod handlers_memory_tool;

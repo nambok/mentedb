@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use mentedb::InjectionOutcome;
-use mentedb::injection::{InjectionQuery, SelectionReason};
+use mentedb::injection::InjectionQuery;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteError;
 use mentedb_core::types::{AgentId, MemoryId, SpaceId, UserId};
@@ -84,7 +84,7 @@ impl Default for MemoryApiLimits {
 }
 
 type Limits = Extension<Arc<MemoryApiLimits>>;
-type Caller = Option<Extension<AuthenticatedAgent>>;
+pub(crate) type Caller = Option<Extension<AuthenticatedAgent>>;
 
 /// Routes on one database, mounted under `/v1` and `/v1/db/{db}`.
 pub fn routes() -> Router<Arc<AppState>> {
@@ -273,18 +273,22 @@ async fn context(
         .min(max_items);
     let session_id = body_str(&req, "session_id");
     let project = body_str(&req, "project");
-    let exclude_ids = string_array(&req, "exclude_ids")?
+    let mut exclude_ids = string_array(&req, "exclude_ids")?
         .iter()
         .map(|s| {
             s.parse::<MemoryId>()
                 .map_err(|_| ApiError::BadRequest(format!("invalid id in 'exclude_ids': {s}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let message = body_str(&req, "message");
+    let in_view = in_view(&req)?;
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
     let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    // What is in view is not sent again.
+    exclude_ids.extend(in_view.iter().map(|v| v.id));
 
     let handle = db.handle.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let (report, corrections) = tokio::task::spawn_blocking(move || {
         let query = InjectionQuery {
             embedding: &embedding,
             query_text: query_text.as_deref(),
@@ -296,23 +300,41 @@ async fn context(
             user_id: user_scope,
             current_project: project.as_deref(),
         };
-        handle.recall_for_injection_report(&query)
+        let report = match &message {
+            Some(message) => handle.recall_for_message(message, &query)?,
+            None => handle.recall_for_injection_report(&query)?,
+        };
+        let corrections = handle.corrections(&in_view, agent_scope, user_scope);
+        Ok::<_, MenteError>((report, corrections))
     })
     .await
     .map_err(task_failed)?
     .map_err(|e| engine_error("context recall", e))?;
 
+    let handle = &db.handle;
+    let corrections: Vec<Value> = corrections
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id.to_string(),
+                "change": c.change.as_str(),
+                "version": c.version,
+                "now": c.change.now().map(|n| {
+                    with_fields(n, json!({ "version": handle.version_in_view(n) }))
+                }),
+            })
+        })
+        .collect();
     let memories: Vec<Value> = report
         .items
         .iter()
         .map(|c| {
-            let reason = match c.reason {
-                SelectionReason::Pinned => "pinned",
-                SelectionReason::Relevant => "relevant",
-                SelectionReason::ModeRule => "mode_rule",
-                SelectionReason::Situation => "situation",
-            };
-            with_fields(&c.node, json!({ "score": c.score, "reason": reason }))
+            let version = handle.version_in_view(&c.node);
+            let reason = c.reason.as_str();
+            with_fields(
+                &c.node,
+                json!({ "score": c.score, "reason": reason, "version": version }),
+            )
         })
         .collect();
     Ok(Json(json!({
@@ -320,7 +342,29 @@ async fn context(
         "memories": memories,
         "omitted_pins": crate::handlers::omitted_pins_json(&report.omitted_pins),
         "abstained": report.abstained,
+        "corrections": corrections,
     })))
+}
+
+/// The `in_view` list of a request: the `id` and `version` of memories the
+/// reader was given before.
+fn in_view(req: &Value) -> Result<Vec<mentedb::InView>, ApiError> {
+    let bad = || ApiError::BadRequest("'in_view' must hold objects with 'id' and 'version'".into());
+    let list = match req.get("in_view") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(v) => v.as_array().ok_or_else(bad)?,
+    };
+    list.iter()
+        .map(|v| {
+            Ok(mentedb::InView {
+                id: v["id"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(bad)?,
+                version: v["version"].as_str().ok_or_else(bad)?.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// What became of the memories served for a prompt. Memories one reply drew on
@@ -959,6 +1003,7 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         situations: string_array(req, "situations")?,
         situation_vectors: None,
         use_links: None,
+        intention: crate::handlers_intentions::parse_intention(req)?,
     })
 }
 
@@ -1001,18 +1046,18 @@ async fn recent(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn now_micros() -> u64 {
+pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
 }
 
-fn task_failed(e: tokio::task::JoinError) -> ApiError {
+pub(crate) fn task_failed(e: tokio::task::JoinError) -> ApiError {
     ApiError::Internal(format!("engine task failed: {e}"))
 }
 
-fn engine_error(what: &str, e: MenteError) -> ApiError {
+pub(crate) fn engine_error(what: &str, e: MenteError) -> ApiError {
     error!("{what} failed: {e}");
     ApiError::Internal(format!("{what} failed: {e}"))
 }
@@ -1084,7 +1129,7 @@ fn body_context_boost(req: &Value) -> Result<Option<mentedb::ContextBoostConfig>
     }
 }
 
-fn body_str(req: &Value, field: &str) -> Option<String> {
+pub(crate) fn body_str(req: &Value, field: &str) -> Option<String> {
     req.get(field)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -1148,7 +1193,7 @@ fn visible(owner: Option<AgentId>, node: &MemoryNode) -> bool {
 }
 
 /// Load a memory and check the caller may use it.
-fn load_owned(agent: &Caller, db: &Db, id: MemoryId) -> Result<MemoryNode, ApiError> {
+pub(crate) fn load_owned(agent: &Caller, db: &Db, id: MemoryId) -> Result<MemoryNode, ApiError> {
     let node = db
         .get_memory(id)
         .map_err(|_| ApiError::NotFound(format!("memory {id} not found")))?;
