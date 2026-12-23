@@ -404,14 +404,35 @@ impl WriteInferenceEngine {
                     );
                     continue;
                 }
-                // Same sentence frame, different value: one supersedes the other.
-                // The value-update rule owns this pair (so the correction handler
-                // skips it), and the winner is decided deterministically rather
-                // than by arrival order: a correction beats a plain fact, else the
-                // later-created wins. Batch enrichment stores extracted facts in
-                // arbitrary order with near-equal timestamps, so an order-dependent
-                // rule fired only about half the time; this resolves the same way
-                // whether the correction arrives before or after the original.
+                // The shape of two sentences cannot tell a changed value from a
+                // second fact: "my friend Ana works at the hospital" and the
+                // same about Ben are both true. So shape alone retires nothing.
+                // Recall places the newer one first (see `newer_version`), and
+                // a judge that reads both decides whether the older one is over.
+                let corrects = [new_memory, existing]
+                    .iter()
+                    .any(|m| m.memory_type == MemoryType::Correction);
+                if !corrects && self.config.contradiction_policy == ContradictionPolicy::Flag {
+                    actions.push(InferredAction::FlagContradiction {
+                        existing: existing.id,
+                        new: new_memory.id,
+                        reason: "same sentence frame with a different value".to_string(),
+                    });
+                    continue;
+                }
+                if !corrects {
+                    actions.push(InferredAction::CreateEdge {
+                        source: new_memory.id,
+                        target: existing.id,
+                        edge_type: EdgeType::Related,
+                        weight: sim,
+                    });
+                    continue;
+                }
+                // A correction says so itself, and it wins whether it arrives
+                // before or after the original: batch enrichment stores facts in
+                // arbitrary order with near-equal timestamps. The correction
+                // handler below skips this pair.
                 value_update_handled.push(existing.id);
                 if let Some((winner, loser, loser_confidence)) =
                     value_update_resolution(new_memory, existing)
@@ -751,7 +772,7 @@ mod tests {
         let mut new_mem = make_memory(
             "The user's favorite coffee order is a flat white",
             vec![0.98, 0.02, 0.0],
-            MemoryType::Semantic,
+            MemoryType::Correction,
         );
         new_mem.agent_id = agent;
         new_mem.created_at = 2000;
@@ -840,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn value_update_supersedes_the_old_fact() {
+    fn a_correction_on_the_same_frame_supersedes_the_old_fact() {
         // The canonical correction shape: same sentence frame, new value at the
         // tail. The newer memory must supersede the older one so recall serves
         // only the corrected fact (live bug: both coffee facts coexisted).
@@ -854,7 +875,7 @@ mod tests {
         let mut new_mem = make_memory(
             "The user's favorite coffee order is a flat white",
             vec![0.98, 0.02, 0.0],
-            MemoryType::Semantic,
+            MemoryType::Correction,
         );
         new_mem.agent_id = agent;
         new_mem.created_at = 2000;
@@ -897,7 +918,7 @@ mod tests {
         let mut new_mem = make_memory(
             "The user's favorite coffee order is a flat white",
             vec![0.6, 0.8, 0.0],
-            MemoryType::Semantic,
+            MemoryType::Correction,
         );
         new_mem.agent_id = agent;
         new_mem.created_at = 2000;
@@ -929,7 +950,7 @@ mod tests {
         let mut new_mem = make_memory(
             "The user uses React for the front end",
             vec![0.4, 0.9165, 0.0],
-            MemoryType::Semantic,
+            MemoryType::Correction,
         );
         new_mem.agent_id = agent;
         new_mem.created_at = 2000;
@@ -1077,6 +1098,47 @@ mod tests {
             )),
             "coexisting facts at equal timestamps must not supersede, got: {actions:?}"
         );
+    }
+
+    #[test]
+    fn shape_alone_retires_nothing() {
+        // Each pair shares its sentence and differs in a few words, and in the
+        // first three both are true. Nothing in the shape tells them apart.
+        for (old, new) in [
+            (
+                "My friend Ana works at the big hospital",
+                "My friend Ben works at the big hospital",
+            ),
+            ("The user likes coffee", "The user likes tea"),
+            (
+                "The user has a dog named Rex",
+                "The user has a dog named Max",
+            ),
+            (
+                "The user uses Next.js for the front end",
+                "The user uses React for the front end",
+            ),
+        ] {
+            let agent = AgentId::new();
+            let mut a = make_memory(old, vec![1.0, 0.0, 0.0], MemoryType::Semantic);
+            a.agent_id = agent;
+            let mut b = make_memory(new, vec![0.98, 0.02, 0.0], MemoryType::Semantic);
+            b.agent_id = agent;
+            b.created_at = 2000;
+            let engine = WriteInferenceEngine::new();
+            let actions = engine.infer_on_write(&b, &[a.clone()], &[]);
+            assert!(
+                matches!(
+                    actions[..],
+                    [InferredAction::CreateEdge {
+                        edge_type: EdgeType::Related,
+                        ..
+                    }]
+                ),
+                "{new}: {actions:?}"
+            );
+            assert_eq!(engine.newer_version(&a, &b), Some(b.id), "{new}");
+        }
     }
 
     #[test]

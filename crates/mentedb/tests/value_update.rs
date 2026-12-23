@@ -1,4 +1,4 @@
-//! The value-update supersession loop, end to end: storing a corrected fact
+//! The value-update supersession loop, end to end: storing a correction
 //! with the same sentence frame must hide the outdated one from recall (the
 //! live bug: "cortado" and "flat white" favorites coexisted and recall served
 //! both).
@@ -31,7 +31,7 @@ fn corrected_fact_supersedes_and_recall_serves_only_it() {
 
     let mut new = MemoryNode::new(
         agent,
-        MemoryType::Semantic,
+        MemoryType::Correction,
         "The user's favorite coffee order is a flat white".into(),
         vec![0.99, 0.08, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
     );
@@ -101,4 +101,40 @@ fn different_subjects_both_survive() {
     let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
     assert!(ids.contains(&dog_id), "the dog fact must survive");
     assert!(ids.contains(&cat_id), "the cat fact must survive");
+}
+
+/// Two facts on one sentence frame can both be true, so neither is hidden.
+#[test]
+fn facts_that_differ_in_a_name_both_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MenteDb::open(dir.path()).unwrap();
+    let agent = AgentId::new();
+    let mut ids = Vec::new();
+    for (i, name) in ["Ana", "Ben"].iter().enumerate() {
+        let mut n = MemoryNode::new(
+            agent,
+            MemoryType::Semantic,
+            format!("My friend {name} works at the big hospital"),
+            vec![1.0, 0.05 * i as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        n.created_at = now_us() + i as u64;
+        ids.push(n.id);
+        db.store(n).unwrap();
+    }
+    for (name, id) in ["Ana", "Ben"].iter().zip(&ids) {
+        assert!(!db.get_memory(*id).unwrap().is_invalidated(), "{name}");
+        let hits = db
+            .recall_hybrid_at(
+                &[1.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                Some(&format!("where does {name} work")),
+                5,
+                now_us() + 10,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, *id, "{name}");
+    }
 }

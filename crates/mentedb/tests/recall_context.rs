@@ -102,17 +102,20 @@ fn an_old_value_imported_late_does_not_replace_the_current_one() {
         .with_event_time(march),
     );
     assert!(db.get_memory(current).unwrap().valid_until.is_none());
-    assert_eq!(db.get_memory(late).unwrap().valid_until, Some(june));
 
     let q = query();
     let at = |t: u64| -> Vec<MemoryId> {
-        db.recall_similar_at(&q, 5, t)
-            .unwrap()
-            .into_iter()
-            .map(|h| h.0)
-            .collect()
+        db.recall_detailed(&RecallRequest {
+            at: Some(t),
+            ..RecallRequest::new(&q, 5)
+        })
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.id)
+        .collect()
     };
-    assert_eq!(at(now()), [current]);
+    assert_eq!(at(now()), [current, late]);
     assert_eq!(at(march + DAY_US), [late], "as of then, the old value held");
 }
 
@@ -139,14 +142,18 @@ fn a_change_dated_in_the_future_leaves_the_present_value_in_force() {
     );
     let q = query();
     let ids = |t: u64| -> Vec<MemoryId> {
-        db.recall_similar_at(&q, 5, t)
-            .unwrap()
-            .into_iter()
-            .map(|h| h.0)
-            .collect()
+        db.recall_detailed(&RecallRequest {
+            at: Some(t),
+            ..RecallRequest::new(&q, 5)
+        })
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.id)
+        .collect()
     };
     assert_eq!(ids(now()), [today, planned]);
-    assert_eq!(ids(next_week + DAY_US), [planned]);
+    assert_eq!(ids(next_week + DAY_US), [planned, today]);
 }
 
 // A pair write inference never compared (stored with it off) is still
@@ -691,6 +698,7 @@ fn a_database_from_the_previous_release_works_without_migration() {
     .with_user_id(user)
     .with_event_time(T + 9_000_000);
     newer.agent_id = agent;
+    newer.memory_type = MemoryType::Correction;
     let newer = put(&db, newer);
     assert_eq!(
         db.get_memory(id(0x202)).unwrap().valid_until,

@@ -1,5 +1,5 @@
-//! Contradiction policy, end to end: the same contradicting pair either closes
-//! the older memory (Supersede, the default) or keeps both valid and records a
+//! Contradiction policy, end to end: a correction either closes the older memory
+//! (Supersede, the default), or keeps both valid and records a
 //! Contradicts edge for the caller to resolve (Flag).
 
 use mentedb::prelude::*;
@@ -14,8 +14,8 @@ fn now_us() -> u64 {
 }
 
 /// Store "cortado" then "flat white" on the same sentence frame, the shape the
-/// value update rule treats as a contradiction. Returns (old_id, new_id).
-fn store_pair(db: &MenteDb) -> (MemoryId, MemoryId) {
+/// value update rule compares. Returns (old_id, new_id).
+fn store_pair(db: &MenteDb, new_type: MemoryType) -> (MemoryId, MemoryId) {
     let agent = AgentId::new();
     let mut old = MemoryNode::new(
         agent,
@@ -29,7 +29,7 @@ fn store_pair(db: &MenteDb) -> (MemoryId, MemoryId) {
 
     let mut new = MemoryNode::new(
         agent,
-        MemoryType::Semantic,
+        new_type,
         "The user's favorite coffee order is a flat white".into(),
         vec![0.99, 0.08, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
     );
@@ -86,7 +86,7 @@ fn default_policy_is_supersede() {
 fn supersede_closes_the_older_memory() {
     let dir = tempfile::tempdir().unwrap();
     let db = MenteDb::open_with_config(dir.path(), config(ContradictionPolicy::Supersede)).unwrap();
-    let (old_id, new_id) = store_pair(&db);
+    let (old_id, new_id) = store_pair(&db, MemoryType::Correction);
 
     let old = db.get_memory(old_id).unwrap();
     assert!(
@@ -111,7 +111,7 @@ fn supersede_closes_the_older_memory() {
 fn flag_keeps_both_valid_and_records_a_contradicts_edge() {
     let dir = tempfile::tempdir().unwrap();
     let db = MenteDb::open_with_config(dir.path(), config(ContradictionPolicy::Flag)).unwrap();
-    let (old_id, new_id) = store_pair(&db);
+    let (old_id, new_id) = store_pair(&db, MemoryType::Semantic);
 
     assert!(
         db.get_memory(old_id).unwrap().valid_until.is_none(),

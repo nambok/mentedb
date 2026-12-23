@@ -302,7 +302,7 @@ async fn nearly_identical_vectors_with_different_words_are_judged() {
 }
 
 #[test]
-fn a_new_value_replaces_an_old_one_behind_many_fresh_memories() {
+fn a_correction_replaces_an_old_value_behind_many_fresh_memories() {
     for fresh in [5usize, 19, 30, 60] {
         let (db, _dir) = open();
         let mut v = Vectors(5);
@@ -321,7 +321,10 @@ fn a_new_value_replaces_an_old_one_behind_many_fresh_memories() {
         }
         let new = put(
             &db,
-            fact("the main office wifi password is heron", q.clone(), 0),
+            MemoryNode {
+                memory_type: MemoryType::Correction,
+                ..fact("the main office wifi password is heron", q.clone(), 0)
+            },
         );
         assert!(
             db.get_memory(old).unwrap().is_invalidated(),
@@ -634,6 +637,9 @@ fn a_replaced_fact_does_not_come_back_from_the_cache() {
     let store = |text: &str, age| {
         let mut n = fact(text, db.embed_text(text).unwrap().unwrap(), age);
         n.agent_id = AgentId::nil();
+        if age == 0 {
+            n.memory_type = MemoryType::Correction;
+        }
         put(&db, n)
     };
     let old = store("my favorite coffee is a cortado", DAY_US);

@@ -126,15 +126,16 @@ mentedb-server --data-dir ./data --embedding-provider candle
 
 ### Contradictions: supersede or flag
 
-When a new memory contradicts an older one (the same sentence with a changed
-value, like "my favorite coffee is a cortado" then "... a flat white", or an
-LLM verdict that one fact replaces the other), the engine resolves it at write
-time. `MENTEDB_CONTRADICTION_POLICY` picks how:
+A memory contradicts an older one when it is stored with the `correction` type,
+or when an LLM has read both and says that one replaces the other. Two facts
+that only share their wording ("my friend Ana works at the hospital", then the
+same about Ben) can both be true, so both stay, and recall puts the newer one
+first. `MENTEDB_CONTRADICTION_POLICY` picks what a contradiction does:
 
 - `supersede` (default): the older memory is closed. Its `valid_until` is set,
   a `supersedes` edge links the two, and recall serves only the newer one.
 - `flag`: both memories stay valid and recallable, and a `contradicts` edge
-  links them. Use this when your application wants to show the conflict to a
+  links them, also when only their wording matches. Use this when your application wants to show the conflict to a
   person or an agent and let it decide.
 
 Memories stored with the explicit `correction` type always supersede, under

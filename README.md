@@ -500,7 +500,7 @@ Every time a memory is stored, the engine finds the 20 most similar existing mem
 | **0.6 – 0.85** | Related | Creates `Related` edge with similarity as weight |
 | **< 0.6** | No action | Memories are independent |
 
-When a memory is superseded (a value update, an LLM invalidation verdict, or a `Correction`), the engine also halves its confidence and propagates that drop to the memories that depend on it over `Caused` and `Supports` edges, damped per hop (0.9 and 0.5 of the change). `Contradicts` and `Supersedes` edges are not followed by default, so the winning memory is never lowered.
+When a memory is superseded (by an LLM verdict or a `Correction`), the engine also halves its confidence and propagates that drop to the memories that depend on it over `Caused` and `Supports` edges, damped per hop (0.9 and 0.5 of the change). `Contradicts` and `Supersedes` edges are not followed by default, so the winning memory is never lowered.
 
 ### Salience Decay (automatic on retrieval)
 

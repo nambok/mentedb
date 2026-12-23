@@ -76,6 +76,7 @@ fn store_winner(db: &MenteDb, agent: AgentId) -> MemoryId {
         vec![0.99, 0.08, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
         0.9,
     );
+    new.memory_type = MemoryType::Correction;
     new.created_at = now_us() + 1;
     let id = new.id;
     db.store(new).unwrap();
