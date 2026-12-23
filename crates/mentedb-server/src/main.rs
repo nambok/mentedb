@@ -901,7 +901,11 @@ fn comma_list(v: &str) -> Vec<String> {
 fn cognitive_config_from(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<mentedb::CognitiveConfig, String> {
-    let mut cfg = mentedb::CognitiveConfig::default();
+    let mut cfg = mentedb::CognitiveConfig {
+        // The scheduled sweep merges similar memories, so no turn has to wait for it.
+        consolidate_every_hours: 0,
+        ..Default::default()
+    };
     if let Some(v) = get("MENTEDB_CONTRADICTION_POLICY").filter(|v| !v.trim().is_empty()) {
         cfg.inference_config.contradiction_policy = v
             .parse::<mentedb_cognitive::ContradictionPolicy>()

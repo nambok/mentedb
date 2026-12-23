@@ -33,6 +33,10 @@ a `mentedb-server` on the host at `:6677`; add more nodes or the platform gatewa
 (`:8080`) as extra targets. `/metrics` is aggregate only (no per-account labels),
 so it is safe to scrape without auth.
 
+## Use a Grafana you already have
+
+Import [`crates/mentedb-server/grafana-dashboard.json`](../crates/mentedb-server/grafana-dashboard.json).
+
 ## Files
 
 - `prometheus.yml` — scrape config.

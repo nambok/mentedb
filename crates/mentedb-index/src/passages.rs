@@ -254,21 +254,27 @@ impl PassageIndex {
     }
 
     /// Make the file at `path` one that belongs to no `hnsw.bin`, until the
-    /// next [`Self::save`].
+    /// next [`Self::save`]. What it holds stays, as a start for the next open.
     pub fn outdate(&self, path: &Path) -> MenteResult<()> {
         self.changed.store(true, Ordering::Release);
+        if path.exists() && restamp(path, [0; STAMP]) {
+            return Ok(());
+        }
         Self::default().save(path, [0; STAMP])
     }
 
-    /// Load what [`Self::save`] wrote, or None when there is nothing usable:
-    /// no file, one that does not belong to the current `hnsw.bin` because
-    /// a release that knows nothing of passages has written since, or one
-    /// mostly made of removed vectors.
-    pub fn load(path: &Path, stamp: [u8; STAMP], ef_search: usize) -> Option<Self> {
+    /// Load what [`Self::save`] wrote, and whether it belongs to the current
+    /// `hnsw.bin`. When it does not, because the last write was cut short or a
+    /// release that knows nothing of passages has written since, most of it is
+    /// still right: [`Self::set`] every memory again, which costs nothing for
+    /// those that did not change, and [`Self::remove`] the others. None when
+    /// there is nothing usable: no file, or one mostly made of removed vectors.
+    pub fn load(path: &Path, stamp: [u8; STAMP], ef_search: usize) -> Option<(Self, bool)> {
         let (saved, held, vectors) = read(path, ef_search)?;
-        if saved != stamp || vectors.nodes() > 2 * vectors.len() + SPARE_NODES {
+        if vectors.nodes() > 2 * vectors.len() + SPARE_NODES {
             return None;
         }
+        let current = saved == stamp;
         let of = held
             .iter()
             .flat_map(|(owner, (_, ids))| ids.iter().map(|id| (*id, *owner)))
@@ -276,11 +282,12 @@ impl PassageIndex {
         // Files from before removed passages were overwritten still hold them.
         let left = vectors.unscrubbed();
         vectors.erase_single(&left, &left);
-        Some(Self {
+        let index = Self {
             vectors,
             owners: RwLock::new(Owners { of, held }),
             changed: AtomicBool::new(!left.is_empty()),
-        })
+        };
+        Some((index, current))
     }
 
     /// Removed passages whose vectors the file at `path` still holds, zero
@@ -399,29 +406,32 @@ mod tests {
     }
 
     #[test]
-    fn a_file_from_another_snapshot_is_refused() {
+    fn a_file_from_another_snapshot_is_told_apart_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("passages.bin");
         let p = PassageIndex::default();
         let a = MemoryId::new();
         p.set(a, &[vec![1.0, 0.0]]);
         p.save(&path, [1; 32]).unwrap();
-        let back = PassageIndex::load(&path, [1; 32], 50).unwrap();
+        let (back, current) = PassageIndex::load(&path, [1; 32], 50).unwrap();
+        assert!(current);
         assert_eq!(back.search_among(&[1.0, 0.0], 1, [a].iter())[0].0, a);
-        assert!(PassageIndex::load(&path, [2; 32], 50).is_none());
+        assert!(!PassageIndex::load(&path, [2; 32], 50).unwrap().1);
 
         // Nothing changed, so only the stamp is written, and the file is
         // whole. Once outdated it is written in full again.
         back.save(&path, [3; 32]).unwrap();
-        let again = PassageIndex::load(&path, [3; 32], 50).unwrap();
+        let (again, current) = PassageIndex::load(&path, [3; 32], 50).unwrap();
+        assert!(current);
         assert_eq!(again.owners(), vec![a]);
         again.outdate(&path).unwrap();
-        assert!(PassageIndex::load(&path, [3; 32], 50).is_none());
+        let (stale, current) = PassageIndex::load(&path, [3; 32], 50).unwrap();
+        assert!(!current);
+        assert_eq!(stale.owners(), [a]);
         again.save(&path, [4; 32]).unwrap();
-        assert_eq!(
-            PassageIndex::load(&path, [4; 32], 50).unwrap().owners(),
-            [a]
-        );
+        let (saved, current) = PassageIndex::load(&path, [4; 32], 50).unwrap();
+        assert!(current);
+        assert_eq!(saved.owners(), [a]);
     }
 
     /// Whether `bytes` hold `v` as consecutive little endian f32.
@@ -462,7 +472,7 @@ mod tests {
         p.save(&path, [1; 32]).unwrap();
         assert!(holds(&std::fs::read(&path).unwrap(), &vector(3)));
         assert_eq!(PassageIndex::leftovers(&path), 2);
-        let opened = PassageIndex::load(&path, [1; 32], 50).unwrap();
+        let opened = PassageIndex::load(&path, [1; 32], 50).unwrap().0;
         opened.save(&path, [1; 32]).unwrap();
         assert!(!holds(&std::fs::read(&path).unwrap(), &vector(3)));
         assert_eq!(PassageIndex::leftovers(&path), 0);

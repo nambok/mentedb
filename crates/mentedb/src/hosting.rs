@@ -28,6 +28,8 @@ pub const ORIGIN_DERIVED: &str = "derived";
 pub const DERIVED_KIND_ATTRIBUTE: &str = "derived_kind";
 /// File under a database directory holding the enrichment watermark.
 const WATERMARK_FILE: &str = "enrichment_watermark";
+/// File under a database directory saying when similar memories were last merged.
+const CONSOLIDATED_FILE: &str = "consolidated_at";
 
 /// Per call options for [`MenteDb::recall_hybrid_scoped_with`].
 #[derive(Clone, Copy, Default)]
@@ -141,22 +143,41 @@ pub(crate) fn mark_derived(
 
 /// The enrichment watermark persisted in `dir`, or 0 when none was written.
 pub(crate) fn read_enrichment_watermark(dir: &Path) -> u64 {
-    std::fs::read_to_string(dir.join(WATERMARK_FILE))
+    read_mark(dir, WATERMARK_FILE)
+}
+
+/// Persist the enrichment watermark.
+pub(crate) fn write_enrichment_watermark(dir: &Path, value: u64) -> std::io::Result<()> {
+    write_mark(dir, WATERMARK_FILE, value)
+}
+
+/// When similar memories were last merged, or 0 when they never were.
+pub(crate) fn read_consolidated_at(dir: &Path) -> Timestamp {
+    read_mark(dir, CONSOLIDATED_FILE)
+}
+
+/// Persist when similar memories were last merged.
+pub(crate) fn write_consolidated_at(dir: &Path, at: Timestamp) -> std::io::Result<()> {
+    write_mark(dir, CONSOLIDATED_FILE, at)
+}
+
+fn read_mark(dir: &Path, file: &str) -> u64 {
+    std::fs::read_to_string(dir.join(file))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
-/// Persist the enrichment watermark: written to a temporary file, synced, and
-/// renamed over the old one, so a crash leaves either value, never a torn one.
-pub(crate) fn write_enrichment_watermark(dir: &Path, value: u64) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{WATERMARK_FILE}.tmp"));
+/// Written to a temporary file, synced, and renamed over the old one, so a
+/// crash leaves either value, never a torn one.
+fn write_mark(dir: &Path, file: &str, value: u64) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{file}.tmp"));
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(value.to_string().as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, dir.join(WATERMARK_FILE))
+    std::fs::rename(&tmp, dir.join(file))
 }
 
 fn now_micros() -> Timestamp {

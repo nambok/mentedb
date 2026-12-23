@@ -1217,23 +1217,12 @@ impl MenteDb {
             }
         }
 
-        // Every 200 turns: consolidation
-        if turn_id.is_multiple_of(200) {
-            match self.find_consolidation_candidates(2, 0.85) {
-                Ok(candidates) => {
-                    for candidate in &candidates {
-                        let _ = self.consolidate_cluster(&candidate.memories);
-                    }
-                    debug!(
-                        turn_id,
-                        clusters = candidates.len(),
-                        "auto-maintenance: consolidation"
-                    );
-                }
-                Err(e) => {
-                    warn!(turn_id, error = %e, "auto-maintenance: consolidation failed");
-                }
-            }
+        // By the clock, not the turn number: turns are counted per conversation,
+        // and most conversations are short.
+        match self.consolidate_if_due() {
+            Ok(Some(merged)) => debug!(turn_id, merged, "auto-maintenance: consolidation"),
+            Ok(None) => {}
+            Err(e) => warn!(turn_id, error = %e, "auto-maintenance: consolidation failed"),
         }
 
         // Enrichment trigger: mark pending when interval is reached

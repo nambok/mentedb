@@ -13,6 +13,112 @@ responsibility. The facade crate (`mentedb`) wires them together behind a small,
 coherent API: `open`, `store`, `recall`, `relate`, `forget`, `close`, and the
 one call turn pipeline `process_turn`.
 
+## The parts
+
+```mermaid
+graph TD
+    subgraph Fleet["Fleet (optional sharding)"]
+        ROUTE["Request Routing<br/>forward to owner"]
+        GOSSIP["Gossip Membership"]
+        PLACE["Rendezvous Placement"]
+    end
+
+    subgraph API["API Layer"]
+        MQL["MQL Parser"]
+        QE["Query Planner"]
+        GRPC["gRPC / REST / MCP"]
+    end
+
+    subgraph Extraction["Memory Extraction"]
+        LLM["LLM Provider<br/>OpenAI / Anthropic / AWS Bedrock / Ollama"]
+        ENT["Entity Extraction<br/>typed attributes, resolution"]
+        QF["Quality Filter"]
+        DEDUP["Deduplication"]
+        CONTRA_EX["Contradiction Check"]
+    end
+
+    subgraph Embeddings["Embedding Providers"]
+        EMB["Candle local / OpenAI / Cohere / Voyage / AWS Bedrock Titan / hash"]
+    end
+
+    subgraph Retrieval["Retrieval"]
+        HYB["Hybrid Fusion<br/>BM25 + vector, RRF<br/>+ project scope weight"]
+        RERANK["Optional Reranker<br/>pluggable second pass"]
+        MMR["Optional MMR<br/>diversity selection"]
+    end
+
+    subgraph Cognitive["Cognitive Engine"]
+        CTX["Context Assembly<br/>U curve, delta aware"]
+        INJ["Injection / Attention Policy<br/>outcome learning"]
+        STREAM["Stream Cognition<br/>live push corrections"]
+        PAIN["Pain Signals<br/>mistake aversion"]
+        PHANTOM["Phantom Memories<br/>knowledge gap tracking"]
+        TRAJ["Trajectory Tracking"]
+        SPEC["Speculative Pre-assembly"]
+    end
+
+    subgraph Intelligence["Inference Layer"]
+        BP["Belief Propagation"]
+        WI["Write Time Inference"]
+        INTERF["Interference Detection"]
+    end
+
+    subgraph Index["Index Layer"]
+        HNSW["HNSW Vector Index"]
+        BM25["BM25 Keyword Index<br/>context-aware"]
+        ROAR["Roaring Bitmap Tags"]
+        TEMP["Temporal / Bi-temporal Index"]
+    end
+
+    subgraph Graph["Knowledge Graph"]
+        CSR["CSR/CSC Storage"]
+        TRAV["BFS / DFS Traversal"]
+        ENTG["Entity Graph<br/>Derived edges, resolution"]
+    end
+
+    subgraph Lifecycle["Consolidation"]
+        DECAY["Decay / Salience"]
+        ARCH["Archival / Compression"]
+        FORGET["GDPR Forget"]
+    end
+
+    subgraph Storage["Storage Engine"]
+        BUF["Record Cache<br/>byte bounded, CLOCK"]
+        WAL["Write Ahead Log<br/>LZ4, crash safe"]
+        PAGE["Record File<br/>512 byte blocks"]
+    end
+
+    GRPC --> ROUTE
+    ROUTE --> GOSSIP
+    ROUTE --> PLACE
+    ROUTE --> QE
+
+    LLM --> ENT --> QF --> DEDUP --> CONTRA_EX --> WI
+    EMB --> HNSW
+
+    MQL --> QE
+    QE --> Index
+    QE --> Graph
+    HNSW --> HYB
+    BM25 --> HYB
+    HYB --> RERANK
+    RERANK --> MMR
+    MMR --> CTX
+    CTX --> INJ
+
+    WI --> Graph
+    WI --> Index
+    BP --> Graph
+    INTERF --> Index
+
+    Index --> Storage
+    Graph --> Storage
+    Lifecycle --> Storage
+
+    BUF --> PAGE
+    WAL --> PAGE
+```
+
 ## Crate Map
 
 ```
@@ -486,8 +592,8 @@ can decide how to intervene.
 When a new memory is stored, the inference engine compares it against
 existing memories and automatically:
 
-- Flags contradictions (cosine similarity above 0.95 with conflicting content)
-- Marks obsolete memories (high similarity, newer version, correction type).
+- Replaces an exact duplicate, and lets a `Correction` close the fact it corrects.
+- Leaves every other contradiction to a model that reads both texts.
   Which of two values is newer is decided by a correction first, then by
   `event_time` (else `valid_from`, else `created_at`), so an old conversation
   imported late never replaces a current value. Conversation turns are a record
@@ -631,7 +737,7 @@ Key subsystems:
   `/entities`, `/recent`, `/maintenance/*`, `/enrich`, `/documents`, `/backup`
   and `/backups`, plus the admin routes under `/admin`. Global: `/v1/databases`,
   `/v1/spaces`, `/v1/auth/token`, `/v1/health`, `/v1/live` and `/v1/ready`. The
-  full list is in the [server API reference](docs/SERVER_API.md)
+  full list is in the [server API reference](SERVER_API.md)
 - **Hosting** (`hosting.rs`): the routes a shared multi tenant deployment needs:
   a paged, token scoped `GET /memories` narrowed by the tag and agent bitmaps,
   `PATCH /memories/{id}` and `POST /memories/{id}/supersede` (both on engine
@@ -677,7 +783,7 @@ Configurable via CLI flags (`--data-dir`, `--port`, `--grpc-port`, `--jwt-secret
 `--auto-extract`, `--embedding-provider`, `--maintenance-interval-hours`,
 `--tls-cert`, `--tls-key`) and `MENTEDB_*` environment variables, some of which
 have no flag (for example `MENTEDB_JWT_PUBLIC_KEY_FILE`); see
-[Self-hosting](docs/SELF_HOSTING.md). Shuts down gracefully on Ctrl+C or
+[Self-hosting](SELF_HOSTING.md). Shuts down gracefully on Ctrl+C or
 SIGTERM: it stops accepting connections, lets requests in flight finish for up
 to `MENTEDB_SHUTDOWN_DRAIN_SECS`, then flushes and closes every open database
 and exits with status 0.
@@ -725,7 +831,7 @@ maintenance, and the cognitive features):
 | `recall_similar(embedding, k)` | Vector similarity search returning top-k matches |
 | `relate(edge)` | Adds a typed, weighted edge between two memories |
 | `forget(id)` | Removes a memory from storage, indexes, and graph |
-| `erase(id, opts)` | Removes a memory and everything derived from it, overwrites every copy of their bytes, returns a checkable receipt (see [docs/FORGETTING.md](docs/FORGETTING.md)) |
+| `erase(id, opts)` | Removes a memory and everything derived from it, overwrites every copy of their bytes, returns a checkable receipt (see [FORGETTING.md](FORGETTING.md)) |
 | `close()` | Checkpoints and closes the database |
 
 ## Data Flow
