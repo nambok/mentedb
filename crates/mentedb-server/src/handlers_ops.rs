@@ -4,6 +4,7 @@
 //!
 //! - `POST /maintenance/decay`, `/maintenance/archive`, `/maintenance/consolidate`,
 //!   `/maintenance/sweep`: the rule based upkeep jobs, on demand.
+//! - `POST /maintenance/passages`: add the passages that memories are missing.
 //! - `POST /enrich`: the LLM enrichment pipeline (extraction, entity linking,
 //!   communities, user model).
 //! - `POST /documents`, `DELETE /documents/{document_id}`: load a long text as
