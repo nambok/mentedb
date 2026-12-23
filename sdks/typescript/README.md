@@ -133,7 +133,9 @@ See [the memory tool guide](../../docs/MEMORY_TOOL.md) and
 | Method | Description |
 |--------|-------------|
 | `new MenteDB(dataDir)` | Open or create a database at the given path. |
-| `store(options)` | Store a memory. Returns its UUID string. `situations` says when it would matter |
+| `store(options)` | Store a memory. Returns its UUID string. `situations` says when it would matter. `when` (a moment in words) or `due` (a time) make it something to do later |
+| `intentions(closed?, agentId?)` | The things to do later that are still open, with `closed` also the others |
+| `changeIntention(memoryId, change)` | Mark one `done`, `cancelled`, `moved` or `waiting` |
 | `recordOutcome(options)` | Report which memories a prompt was given and what was answered, so memories used together bring each other along |
 | `recall(query)` | Recall memories via an MQL query. Returns `RecallResult`. |
 | `search(embedding, k)` | Vector similarity search. Returns `SearchResult[]`, each with its cosine as `score` and `similarity`. |

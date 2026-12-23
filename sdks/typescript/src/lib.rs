@@ -149,8 +149,46 @@ pub struct JsMemory {
     pub event_time: Option<f64>,
     /// When it would matter, as its writer put it.
     pub situations: Vec<String>,
+    /// Set for something to do later.
+    pub intention: Option<JsIntention>,
     /// None for a memory written before provenance existed.
     pub provenance: Option<JsProvenance>,
+}
+
+/// When something is to be done and what became of it. Times are microseconds.
+#[napi(object)]
+pub struct JsIntention {
+    /// waiting, shown, moved, done, cancelled or expired.
+    pub state: String,
+    pub when: Option<String>,
+    pub due: Option<f64>,
+    pub expires: Option<f64>,
+    pub shown_count: u32,
+}
+
+fn memory_to_js(node: &MemoryNode) -> JsMemory {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    JsMemory {
+        id: node.id.to_string(),
+        content: node.content.clone(),
+        memory_type: format!("{:?}", node.memory_type).to_lowercase(),
+        agent_id: node.agent_id.to_string(),
+        tags: node.tags.clone(),
+        created_at: node.created_at as f64,
+        event_time: node.event_time.map(|v| v as f64),
+        situations: node.situations.clone(),
+        intention: node.intention.as_ref().map(|i| JsIntention {
+            state: i.state_at(now).as_str().to_string(),
+            when: i.when.clone(),
+            due: i.due.map(|v| v as f64),
+            expires: i.ends().map(|v| v as f64),
+            shown_count: i.shown_count,
+        }),
+        provenance: node.provenance.as_ref().map(provenance_to_js),
+    }
 }
 
 fn provenance_to_js(p: &mentedb::Provenance) -> JsProvenance {
@@ -283,7 +321,9 @@ impl MenteDB {
     /// true; of two values of a fact the later one is current. `situations`
     /// says when the memory would matter, in a few short texts. `said_by`
     /// (user, assistant, other) is whose word it is and `status` (stated,
-    /// planned, suggested, quoted, rejected) how it was meant.
+    /// planned, suggested, quoted, rejected) how it was meant. `when` (a
+    /// moment, in words) or `due` (microseconds) make it something to do
+    /// later, until `expires`.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -300,6 +340,9 @@ impl MenteDB {
         situations: Option<Vec<String>>,
         said_by: Option<String>,
         status: Option<String>,
+        when: Option<String>,
+        due: Option<i64>,
+        expires: Option<i64>,
     ) -> Result<String> {
         let mt = parse_memory_type(&memory_type)?;
         let unknown = |field: &str, v: &str| Error::from_reason(format!("unknown {field}: {v}"));
@@ -321,6 +364,8 @@ impl MenteDB {
             node.tags = t;
         }
         node.situations = situations.unwrap_or_default();
+        let time = |t: Option<i64>| t.and_then(|v| u64::try_from(v).ok());
+        node.intention = mentedb::Intention::for_moment_or_time(when, time(due), time(expires));
         node.event_time = event_time.and_then(|v| u64::try_from(v).ok());
         let kind = source
             .filter(|s| !s.is_empty())
@@ -375,17 +420,43 @@ impl MenteDB {
     pub fn get_memory(&self, memory_id: String) -> Result<JsMemory> {
         let id = MemoryId(parse_uuid(&memory_id)?);
         let node = self.inner.get_memory(id).map_err(mente_err)?;
-        Ok(JsMemory {
-            id: node.id.to_string(),
-            content: node.content.clone(),
-            memory_type: format!("{:?}", node.memory_type).to_lowercase(),
-            agent_id: node.agent_id.to_string(),
-            tags: node.tags.clone(),
-            created_at: node.created_at as f64,
-            event_time: node.event_time.map(|v| v as f64),
-            situations: node.situations.clone(),
-            provenance: node.provenance.as_ref().map(provenance_to_js),
-        })
+        Ok(memory_to_js(&node))
+    }
+
+    /// The things to do later, open ones by their time and then the newest
+    /// first. With `closed`, those done, cancelled and expired follow.
+    #[napi]
+    pub fn intentions(
+        &self,
+        closed: Option<bool>,
+        agent_id: Option<String>,
+    ) -> Result<Vec<JsMemory>> {
+        let agent = agent_id.map(|s| parse_uuid(&s).map(AgentId)).transpose()?;
+        let found = self.inner.intentions(agent, None, closed.unwrap_or(false));
+        Ok(found.iter().map(memory_to_js).collect())
+    }
+
+    /// Say what became of something to do later: `state` is done, cancelled,
+    /// waiting (open again) or moved, which needs the new `when` or `due`.
+    #[napi]
+    pub fn change_intention(
+        &self,
+        memory_id: String,
+        state: String,
+        when: Option<String>,
+        due: Option<i64>,
+        situations: Option<Vec<String>>,
+    ) -> Result<JsMemory> {
+        let id = MemoryId(parse_uuid(&memory_id)?);
+        let due = due.and_then(|v| u64::try_from(v).ok());
+        let change =
+            mentedb::IntentionChange::from_words(&state, when, due, situations.unwrap_or_default())
+                .map_err(Error::from_reason)?;
+        let node = self
+            .inner
+            .change_intention(id, &change)
+            .map_err(mente_err)?;
+        Ok(memory_to_js(&node))
     }
 
     /// Ids of every memory written in `session_id`, from the index.

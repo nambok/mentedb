@@ -82,6 +82,36 @@ export interface StoreOptions {
    * stays out of the way otherwise.
    */
   situations?: string[];
+  /**
+   * Makes it something to do later: the moment it is for in words, like "the
+   * release is out". `situations` then are messages someone might send once
+   * that moment has come.
+   */
+  when?: string;
+  /** Makes it something to do from this time on (microseconds). */
+  due?: number;
+  /** After this it is pointless. 30 days after `due` when left out. */
+  expires?: number;
+}
+
+/** When something is to be done and what became of it. */
+export interface Intention {
+  state: 'waiting' | 'shown' | 'moved' | 'done' | 'cancelled' | 'expired';
+  when?: string | null;
+  due?: number | null;
+  expires?: number | null;
+  shownCount: number;
+}
+
+/** What to say of something to do later. */
+export interface IntentionChange {
+  state: 'done' | 'cancelled' | 'waiting' | 'moved';
+  /** For moved: the new moment, in words. */
+  when?: string;
+  /** For moved: the new time, in microseconds. */
+  due?: number;
+  /** For moved: messages someone might send at the new moment. */
+  situations?: string[];
 }
 
 /** What became of the memories shown for a prompt. */
@@ -129,6 +159,8 @@ export interface Memory {
   eventTime?: number | null;
   /** When it would matter, as its writer put it. */
   situations: string[];
+  /** Set for something to do later. */
+  intention?: Intention | null;
   /** Absent for a memory written before provenance existed. */
   provenance?: Provenance | null;
 }

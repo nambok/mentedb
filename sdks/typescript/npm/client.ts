@@ -10,6 +10,7 @@ import {
   type IngestResult,
   type ErasureReceipt,
   type SessionErasureReceipt,
+  type IntentionChange,
   type Memory,
   type ProvenanceFilter,
 } from './types';
@@ -122,6 +123,9 @@ export class MenteDB {
       situations,
       saidBy,
       status,
+      when,
+      due,
+      expires,
     } = options;
     return this.native.store(
       content,
@@ -136,6 +140,31 @@ export class MenteDB {
       situations ?? null,
       saidBy ?? null,
       status ?? null,
+      when ?? null,
+      due ?? null,
+      expires ?? null,
+    );
+  }
+
+  /**
+   * The things to do later: open ones by their time, then the newest first.
+   * With `closed`, those done, cancelled and expired follow.
+   */
+  intentions(closed = false, agentId?: string): Memory[] {
+    return this.native.intentions(closed, agentId ?? null);
+  }
+
+  /**
+   * Say what became of something to do later. `moved` needs the new `when` or
+   * `due`. Being shown is not being done: until then it comes up again.
+   */
+  changeIntention(memoryId: string, change: IntentionChange): Memory {
+    return this.native.changeIntention(
+      memoryId,
+      change.state,
+      change.when ?? null,
+      change.due ?? null,
+      change.situations ?? null,
     );
   }
 

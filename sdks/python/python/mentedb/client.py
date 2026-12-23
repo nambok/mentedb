@@ -103,6 +103,9 @@ class MenteDB:
         situations: list[str] | None = None,
         said_by: str | None = None,
         status: str | None = None,
+        when: str | None = None,
+        due: int | None = None,
+        expires: int | None = None,
     ) -> str:
         """Store a memory and return its UUID.
 
@@ -132,14 +135,54 @@ class MenteDB:
         ``said_by`` (``user``, ``assistant`` or ``other``) is whose word it is
         and ``status`` (``stated``, ``planned``, ``suggested``, ``quoted`` or
         ``rejected``) how it was meant. Leave out what is not known.
+
+        ``when`` or ``due`` make it something to do later, see
+        :meth:`intentions`. ``when`` is the moment it is for in words, like
+        "the release is out"; ``situations`` then are messages someone might
+        send once it has come. ``due`` is a time in microseconds. It comes up
+        in ``recall_for_injection`` at that moment or from that time on, until
+        it is marked done or cancelled, or until ``expires`` (30 days after
+        ``due`` when left out).
         """
         if isinstance(memory_type, MemoryType):
             memory_type = memory_type.value
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
             session_id, source, source_ref, event_time, situations,
-            said_by, status,
+            said_by, status, when, due, expires,
         )
+
+    def intentions(self, closed: bool = False, agent_id: str | None = None) -> list[dict]:
+        """The things to do later: open ones by their time, then the newest
+        first. With ``closed``, those done, cancelled and expired follow."""
+        return self._db.intentions(closed, agent_id)
+
+    def change_intention(
+        self,
+        memory_id: str,
+        state: str,
+        when: str | None = None,
+        due: int | None = None,
+        situations: list[str] | None = None,
+    ) -> dict:
+        """Say what became of something to do later.
+
+        ``state`` is ``done``, ``cancelled``, ``waiting`` (open again) or
+        ``moved``, which needs the new ``when`` or ``due``. Being shown is not
+        being done: until one of these is said it comes up again.
+        """
+        return self._db.change_intention(memory_id, state, when, due, situations)
+
+    def corrections(self, in_view: dict[str, str], agent_id: str | None = None) -> list[dict]:
+        """Which memories in front of a model say something else now.
+
+        ``in_view`` maps the id of each memory shown to the ``version`` that
+        ``recall_for_injection`` returned with it. Each result has ``id``,
+        ``change`` (``edited``, ``replaced``, ``ended`` or ``removed``),
+        ``version`` (keep it instead, and the change is told once) and ``now``,
+        the memory that holds, or None.
+        """
+        return self._db.corrections(in_view, agent_id)
 
     def record_outcome(
         self,
@@ -185,18 +228,24 @@ class MenteDB:
     def recall_for_injection(self, query: str, k: int = 8,
                              agent_id: str | None = None,
                              query_embedding: list[float] | None = None,
-                             report: bool = False) -> list[dict] | dict:
+                             report: bool = False,
+                             exclude_ids: list[str] | None = None) -> list[dict] | dict:
         """Injection ready context for a turn: relevance, pins, mode rules.
 
         The same selection get_injection_context serves in production, with
-        content, reason (relevant, pinned, mode_rule), score, and tags.
+        content, reason (relevant, pinned, mode_rule, situation, or due and
+        moment for something to do later), score, tags, and the version to
+        keep for :meth:`corrections`. ``exclude_ids`` are left out: what the
+        model has in front of it already.
 
         With ``report=True`` returns a dict: ``items`` (that list),
         ``omitted_pins`` (pinned memories left out because they expired or
         went over the limits, with the reason) and ``abstained`` (True when no
         memory stood out from unrelated ones).
         """
-        return self._db.recall_for_injection(query, k, agent_id, query_embedding, report)
+        return self._db.recall_for_injection(
+            query, k, agent_id, query_embedding, report, exclude_ids,
+        )
 
     def recall_for_action(self, trigger: str, agent_id: str | None = None,
                           k: int = 6) -> list[dict]:

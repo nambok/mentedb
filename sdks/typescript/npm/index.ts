@@ -9,6 +9,8 @@ export type {
   ErasureReceipt,
   SessionErasureReceipt,
   ErasureOutcome,
+  Intention,
+  IntentionChange,
   Memory,
   Provenance,
   ProvenanceFilter,

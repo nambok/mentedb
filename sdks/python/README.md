@@ -171,13 +171,16 @@ warnings = pain.check_triggers(["deploy"])
 | Method | Description |
 |--------|-------------|
 | `process_turn(user_message, assistant_response, turn_id, project_context, agent_id, session_id, user_id)` | **Primary API.** Process a conversation turn through the full cognitive pipeline |
-| `store(content, memory_type, embedding, agent_id, tags, created_at, session_id, source, source_ref, event_time, situations, said_by, status)` | Store a memory, returns its UUID. Without `agent_id` it is shared by every agent. `event_time` is when what it says was true, `situations` a few short texts saying when it would matter, `said_by` (user, assistant, other) whose word it is and `status` (stated, planned, suggested, quoted, rejected) how it was meant |
+| `store(content, memory_type, embedding, agent_id, tags, created_at, session_id, source, source_ref, event_time, situations, said_by, status, when, due, expires)` | Store a memory, returns its UUID. Without `agent_id` it is shared by every agent. `event_time` is when what it says was true, `situations` a few short texts saying when it would matter, `said_by` (user, assistant, other) whose word it is and `status` (stated, planned, suggested, quoted, rejected) how it was meant. `when` (a moment in words) or `due` (a time) make it something to do later |
+| `intentions(closed, agent_id)` | The things to do later that are still open, with `closed` also the others |
+| `change_intention(memory_id, state, when, due, situations)` | Mark one `done`, `cancelled`, `moved` or `waiting` |
+| `corrections(in_view, agent_id)` | Which memories shown to a model were changed, replaced or removed since, from their ids and versions |
 | `record_outcome(shown, reply, used)` | Report which memories a prompt was given and what was answered, so memories used together bring each other along |
 | `recall(query)` | Recall memories using MQL |
 | `search(embedding, k)` | Vector similarity search |
 | `search_text(query, k, tags, after, before)` | Similarity search with the configured embedding provider |
 | `search_hybrid(query, k, ...)` | Vector and keyword search. Each result has a ranking `score` and its cosine `similarity` |
-| `recall_for_injection(query, k, agent_id, query_embedding, report)` | Context for a prompt. With `report=True` also names pins left out and whether nothing relevant was found |
+| `recall_for_injection(query, k, agent_id, query_embedding, report, exclude_ids)` | Context for a prompt, without the memories in `exclude_ids`. With `report=True` also names pins left out and whether nothing relevant was found |
 | `get_memory(memory_id)` | Fetch one memory as a dict |
 | `relate(source, target, edge_type, weight, valid_from, valid_until)` | Add a relationship |
 | `forget(memory_id)` | Remove a memory |

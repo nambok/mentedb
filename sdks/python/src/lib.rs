@@ -63,6 +63,21 @@ fn provenance_filter(
     }
 }
 
+/// When something is to be done and what became of it, None for a memory that
+/// is not something to do later.
+fn intention_to_py(py: Python<'_>, node: &MemoryNode) -> PyResult<Py<PyAny>> {
+    let Some(i) = &node.intention else {
+        return Ok(py.None());
+    };
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("state", i.state_at(now_us()).as_str())?;
+    dict.set_item("when", i.when.as_deref())?;
+    dict.set_item("due", i.due)?;
+    dict.set_item("expires", i.ends())?;
+    dict.set_item("shown_count", i.shown_count)?;
+    Ok(dict.into())
+}
+
 /// A memory's provenance as a Python dict, or None for a memory written
 /// before provenance existed.
 fn provenance_to_py(py: Python<'_>, p: Option<&mentedb::Provenance>) -> PyResult<Py<PyAny>> {
@@ -307,9 +322,11 @@ impl MenteDB {
     /// values of a fact is the current one. `situations` says when the memory
     /// would matter, in a few short texts. `said_by` (user, assistant, other)
     /// is whose word it is and `status` (stated, planned, suggested, quoted,
-    /// rejected) how it was meant; leave out what is not known.
+    /// rejected) how it was meant; leave out what is not known. `when` (a
+    /// moment, in words) or `due` (microseconds) make it something to do
+    /// later, until `expires`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None, said_by=None, status=None))]
+    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None, said_by=None, status=None, when=None, due=None, expires=None))]
     fn store(
         &self,
         content: &str,
@@ -325,6 +342,9 @@ impl MenteDB {
         situations: Option<Vec<String>>,
         said_by: Option<String>,
         status: Option<String>,
+        when: Option<String>,
+        due: Option<u64>,
+        expires: Option<u64>,
     ) -> PyResult<String> {
         let db = self
             .db
@@ -369,6 +389,7 @@ impl MenteDB {
         }
         node.event_time = event_time;
         node.situations = situations.unwrap_or_default();
+        node.intention = mentedb::Intention::for_moment_or_time(when, due, expires);
         let kind = source
             .filter(|s| !s.is_empty())
             .map(|s| mentedb::SourceKind::parse(&s))
@@ -505,8 +526,9 @@ impl MenteDB {
     /// With `report` the result is a dict instead: `items` (that list),
     /// `omitted_pins` (pinned memories left out, with the reason) and
     /// `abstained` (nothing relevant stood out). Pins are then bounded by
-    /// the configured count and size.
-    #[pyo3(signature = (query, k = 8, agent_id = None, query_embedding = None, report = false))]
+    /// the configured count and size. `exclude_ids` are left out: what the
+    /// model has in front of it already.
+    #[pyo3(signature = (query, k = 8, agent_id = None, query_embedding = None, report = false, exclude_ids = None))]
     fn recall_for_injection(
         &self,
         query: &str,
@@ -514,6 +536,7 @@ impl MenteDB {
         agent_id: Option<&str>,
         query_embedding: Option<Vec<f32>>,
         report: bool,
+        exclude_ids: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
         let db = self
             .db
@@ -530,11 +553,16 @@ impl MenteDB {
             Some(v) => v,
             None => db.embed_text(query).map_err(to_pyerr)?.unwrap_or_default(),
         };
+        let exclude_ids = exclude_ids
+            .unwrap_or_default()
+            .iter()
+            .map(|s| parse_memory_id(s))
+            .collect::<PyResult<Vec<_>>>()?;
         let iq = mentedb::injection::InjectionQuery {
             embedding: &embedding,
             query_text: Some(query),
             session_id: None,
-            exclude_ids: &[],
+            exclude_ids: &exclude_ids,
             max_items: k,
             max_episodic: 2,
             agent_id: aid,
@@ -558,13 +586,9 @@ impl MenteDB {
                 dict.set_item("id", c.node.id.to_string())?;
                 dict.set_item("content", &c.node.content)?;
                 dict.set_item("score", c.score)?;
-                let reason = match c.reason {
-                    mentedb::injection::SelectionReason::Pinned => "pinned",
-                    mentedb::injection::SelectionReason::Relevant => "relevant",
-                    mentedb::injection::SelectionReason::ModeRule => "mode_rule",
-                    mentedb::injection::SelectionReason::Situation => "situation",
-                };
-                dict.set_item("reason", reason)?;
+                dict.set_item("reason", c.reason.as_str())?;
+                dict.set_item("version", db.version_in_view(&c.node))?;
+                dict.set_item("intention", intention_to_py(py, &c.node)?)?;
                 let tags: Vec<&str> = c.node.tags.iter().map(|s| s.as_str()).collect();
                 dict.set_item("tags", tags)?;
                 list.append(dict)?;
@@ -739,7 +763,10 @@ impl MenteDB {
                 at: as_of,
                 tags: (!tag_strs.is_empty()).then_some(tag_strs.as_slice()),
                 agent: agent_id.map(parse_agent_id).transpose()?,
-                user: user_id.map(parse_uuid).transpose()?.map(mentedb_core::types::UserId),
+                user: user_id
+                    .map(parse_uuid)
+                    .transpose()?
+                    .map(mentedb_core::types::UserId),
                 current_project: project,
                 options: mentedb::HybridOptions {
                     record_access: true,
@@ -3777,6 +3804,103 @@ impl MenteDB {
         .map_err(to_pyerr)
     }
 
+    /// The things to do later, open ones by their time and then the newest
+    /// first. With `closed`, those done, cancelled and expired follow.
+    #[pyo3(signature = (closed=false, agent_id=None))]
+    fn intentions(&self, closed: bool, agent_id: Option<&str>) -> PyResult<Py<PyAny>> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
+        let agent = agent_id.map(parse_agent_id).transpose()?;
+        let found = db.intentions(agent, None, closed);
+        Python::attach(|py| {
+            let list = pyo3::types::PyList::empty(py);
+            for node in &found {
+                let dict = pyo3::types::PyDict::new(py);
+                dict.set_item("id", node.id.to_string())?;
+                dict.set_item("content", &node.content)?;
+                dict.set_item("intention", intention_to_py(py, node)?)?;
+                list.append(dict)?;
+            }
+            Ok(list.into())
+        })
+    }
+
+    /// Say what became of something to do later: `state` is done, cancelled,
+    /// waiting (open again) or moved, which needs the new `when` or `due`.
+    /// Returns its state afterwards.
+    #[pyo3(signature = (memory_id, state, when=None, due=None, situations=None))]
+    fn change_intention(
+        &self,
+        memory_id: &str,
+        state: &str,
+        when: Option<String>,
+        due: Option<u64>,
+        situations: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
+        let id = parse_memory_id(memory_id)?;
+        let change =
+            mentedb::IntentionChange::from_words(state, when, due, situations.unwrap_or_default())
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let node = db.change_intention(id, &change).map_err(to_pyerr)?;
+        Python::attach(|py| intention_to_py(py, &node))
+    }
+
+    /// Which memories in front of a model say something else now. `in_view`
+    /// maps the id of each one shown to the `version` it was returned with.
+    /// Returns dicts with id, change (edited, replaced, ended, removed),
+    /// version (to keep from now on) and now (id, content and version of the
+    /// memory that holds, or None).
+    #[pyo3(signature = (in_view, agent_id=None))]
+    fn corrections(
+        &self,
+        in_view: std::collections::HashMap<String, String>,
+        agent_id: Option<&str>,
+    ) -> PyResult<Py<PyAny>> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
+        let agent = agent_id.map(parse_agent_id).transpose()?;
+        let shown = in_view
+            .into_iter()
+            .map(|(id, version)| {
+                Ok(mentedb::InView {
+                    id: parse_memory_id(&id)?,
+                    version,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let found = db.corrections(&shown, agent, None);
+        Python::attach(|py| {
+            let list = pyo3::types::PyList::empty(py);
+            for c in &found {
+                let dict = pyo3::types::PyDict::new(py);
+                dict.set_item("id", c.id.to_string())?;
+                dict.set_item("change", c.change.as_str())?;
+                dict.set_item("version", &c.version)?;
+                let now = match c.change.now() {
+                    None => py.None(),
+                    Some(n) => {
+                        let now = pyo3::types::PyDict::new(py);
+                        now.set_item("id", n.id.to_string())?;
+                        now.set_item("content", &n.content)?;
+                        now.set_item("version", db.version_in_view(n))?;
+                        now.into()
+                    }
+                };
+                dict.set_item("now", now)?;
+                list.append(dict)?;
+            }
+            Ok(list.into())
+        })
+    }
+
     /// Retrieve a memory by its UUID string.
     /// Returns a dict with id, content, memory_type, tags, created_at and
     /// provenance (a dict, or None for a memory written before provenance).
@@ -3798,6 +3922,7 @@ impl MenteDB {
             dict.set_item("created_at", node.created_at)?;
             dict.set_item("event_time", node.event_time)?;
             dict.set_item("situations", &node.situations)?;
+            dict.set_item("intention", intention_to_py(py, &node)?)?;
             dict.set_item(
                 "provenance",
                 provenance_to_py(py, node.provenance.as_ref())?,
