@@ -737,7 +737,7 @@ Key subsystems:
   `/entities`, `/recent`, `/maintenance/*`, `/enrich`, `/documents`, `/backup`
   and `/backups`, plus the admin routes under `/admin`. Global: `/v1/databases`,
   `/v1/spaces`, `/v1/auth/token`, `/v1/health`, `/v1/live` and `/v1/ready`. The
-  full list is in the [server API reference](docs/SERVER_API.md)
+  full list is in the [server API reference](SERVER_API.md)
 - **Hosting** (`hosting.rs`): the routes a shared multi tenant deployment needs:
   a paged, token scoped `GET /memories` narrowed by the tag and agent bitmaps,
   `PATCH /memories/{id}` and `POST /memories/{id}/supersede` (both on engine
@@ -783,7 +783,7 @@ Configurable via CLI flags (`--data-dir`, `--port`, `--grpc-port`, `--jwt-secret
 `--auto-extract`, `--embedding-provider`, `--maintenance-interval-hours`,
 `--tls-cert`, `--tls-key`) and `MENTEDB_*` environment variables, some of which
 have no flag (for example `MENTEDB_JWT_PUBLIC_KEY_FILE`); see
-[Self-hosting](docs/SELF_HOSTING.md). Shuts down gracefully on Ctrl+C or
+[Self-hosting](SELF_HOSTING.md). Shuts down gracefully on Ctrl+C or
 SIGTERM: it stops accepting connections, lets requests in flight finish for up
 to `MENTEDB_SHUTDOWN_DRAIN_SECS`, then flushes and closes every open database
 and exits with status 0.
@@ -831,7 +831,7 @@ maintenance, and the cognitive features):
 | `recall_similar(embedding, k)` | Vector similarity search returning top-k matches |
 | `relate(edge)` | Adds a typed, weighted edge between two memories |
 | `forget(id)` | Removes a memory from storage, indexes, and graph |
-| `erase(id, opts)` | Removes a memory and everything derived from it, overwrites every copy of their bytes, returns a checkable receipt (see [docs/FORGETTING.md](docs/FORGETTING.md)) |
+| `erase(id, opts)` | Removes a memory and everything derived from it, overwrites every copy of their bytes, returns a checkable receipt (see [FORGETTING.md](FORGETTING.md)) |
 | `close()` | Checkpoints and closes the database |
 
 ## Data Flow

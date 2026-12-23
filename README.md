@@ -186,7 +186,7 @@ Started like this, the server is open to anyone who can reach it. Before you exp
 | Start | [Quickstart](https://mentedb.com/docs/quickstart), [Build an agent](https://github.com/nambok/mentedb/blob/main/docs/BUILD_AN_AGENT.md), [Inside process_turn](https://mentedb.com/docs/process-turn) |
 | Libraries | [Python](https://github.com/nambok/mentedb/blob/main/sdks/python/README.md), [TypeScript](https://github.com/nambok/mentedb/blob/main/sdks/typescript/README.md), [Rust](https://mentedb.com/docs/sdk-rust), [Engine guide](https://github.com/nambok/mentedb/blob/main/docs/ENGINE_GUIDE.md) |
 | Server | [Self hosting](https://github.com/nambok/mentedb/blob/main/docs/SELF_HOSTING.md), [REST API](https://github.com/nambok/mentedb/blob/main/docs/SERVER_API.md), [command line](https://mentedb.com/docs/cli), [metrics](https://mentedb.com/docs/observability), [several servers](https://mentedb.com/docs/scaling) |
-| Inside | [Architecture and crates](https://github.com/nambok/mentedb/blob/main/ARCHITECTURE.md), [benchmarks](https://github.com/nambok/mentedb/tree/main/benchmarks) |
+| Inside | [Architecture and crates](https://github.com/nambok/mentedb/blob/main/docs/ARCHITECTURE.md), [benchmarks](https://github.com/nambok/mentedb/tree/main/benchmarks) |
 
 ## Contributing
 

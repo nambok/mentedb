@@ -18,3 +18,5 @@
 | mentedb-index | [crates/mentedb-index/CHANGELOG.md](crates/mentedb-index/CHANGELOG.md) |
 | mentedb-query | [crates/mentedb-query/CHANGELOG.md](crates/mentedb-query/CHANGELOG.md) |
 | mentedb-storage | [crates/mentedb-storage/CHANGELOG.md](crates/mentedb-storage/CHANGELOG.md) |
+| mentedb-server | [crates/mentedb-server/CHANGELOG.md](crates/mentedb-server/CHANGELOG.md) |
+| mentedb-cli | [crates/mentedb-cli/CHANGELOG.md](crates/mentedb-cli/CHANGELOG.md) |

@@ -139,7 +139,7 @@ iteration.
 
 ## Architecture Overview
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) for a detailed explanation of the
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a detailed explanation of the
 system design, crate structure, data flow, and design decisions.
 
 The key architectural principle: each crate owns a single responsibility,
@@ -213,7 +213,7 @@ size), and error conditions.
 ### 6. Document
 
 Add `///` doc comments to every public type and method. Add an entry
-in ARCHITECTURE.md under the Cognitive Features section explaining
+in docs/ARCHITECTURE.md under the Cognitive Features section explaining
 what the feature does and why it matters.
 
 ## Testing Requirements
