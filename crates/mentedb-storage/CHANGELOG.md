@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.50.0](https://github.com/nambok/mentedb/compare/mentedb-storage-v0.49.0...mentedb-storage-v0.50.0) - 2026-12-23
+
+### Fixed
+
+- links stay fast before they are folded in, similar memories merge once a day, and a shorter README ([#581](https://github.com/nambok/mentedb/pull/581))
+
 ## [0.49.0](https://github.com/nambok/mentedb/compare/mentedb-storage-v0.48.1...mentedb-storage-v0.49.0) - 2026-12-23
 
 ### Added
