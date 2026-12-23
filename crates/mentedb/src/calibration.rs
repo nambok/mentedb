@@ -24,6 +24,8 @@ use mentedb_embedding::provider::EmbeddingProvider;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::recall::NoiseLevel;
+
 /// Version of the built-in probe set. Bump when the probe sentences change so
 /// stored calibrations recompute instead of describing an older probe set.
 pub const PROBE_VERSION: u32 = 1;
@@ -173,6 +175,43 @@ pub struct EmbedderCalibration {
     /// Loosest topical gate: text less similar than this is noise. Used as
     /// the value-update similarity floor.
     pub topical_floor: f32,
+    /// Mean cosine between unrelated probe texts. None in a calibration
+    /// stored before it was measured; the next open measures it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_mean: Option<f32>,
+    /// Standard deviation of the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_std_dev: Option<f32>,
+}
+
+impl EmbedderCalibration {
+    /// How similar unrelated texts look to this embedder.
+    pub fn noise(&self) -> Option<NoiseLevel> {
+        Some(NoiseLevel {
+            mean: self.noise_mean?,
+            std_dev: self.noise_std_dev?,
+        })
+    }
+}
+
+/// Mean and standard deviation of the cosine between every paraphrase topic
+/// and every unrelated topic of the probe set: no pair shares a subject, and
+/// there are enough pairs for a stable spread.
+fn noise_level(vectors: &[Vec<f32>]) -> NoiseLevel {
+    let unrelated = PARAPHRASE_PAIRS.len() * 2;
+    let sims: Vec<f32> = (0..PARAPHRASE_PAIRS.len())
+        .flat_map(|i| {
+            (0..UNRELATED_PAIRS.len())
+                .map(move |j| cosine(&vectors[2 * i], &vectors[unrelated + 2 * j + 1]))
+        })
+        .collect();
+    let n = sims.len().max(1) as f32;
+    let mean = sims.iter().sum::<f32>() / n;
+    let variance = sims.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n;
+    NoiseLevel {
+        mean,
+        std_dev: variance.sqrt(),
+    }
 }
 
 /// Nearest-rank percentile of an unsorted sample.
@@ -234,6 +273,7 @@ pub fn calibrate(embedder: &dyn EmbeddingProvider) -> MenteResult<EmbedderCalibr
     }
 
     let dedup_cosine = (paraphrase_p25 - PARAPHRASE_MARGIN).max(unrelated_p95 + NOISE_MARGIN);
+    let noise = noise_level(&vectors);
     Ok(EmbedderCalibration {
         model: embedder.model_name().to_string(),
         dimensions: embedder.dimensions(),
@@ -242,6 +282,8 @@ pub fn calibrate(embedder: &dyn EmbeddingProvider) -> MenteResult<EmbedderCalibr
         unrelated_p95,
         dedup_cosine,
         topical_floor: unrelated_p95,
+        noise_mean: Some(noise.mean),
+        noise_std_dev: Some(noise.std_dev),
     })
 }
 
@@ -265,14 +307,20 @@ pub fn load_or_calibrate(
     embedder: &dyn EmbeddingProvider,
 ) -> MenteResult<EmbedderCalibration> {
     let path = calibration_path(dir, embedder.model_name(), embedder.dimensions());
-    if let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(cal) = serde_json::from_str::<EmbedderCalibration>(&raw)
-        && cal.probe_version == PROBE_VERSION
-        && cal.dimensions == embedder.dimensions()
-    {
-        return Ok(cal);
+    let stored = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<EmbedderCalibration>(&raw).ok())
+        .filter(|c| c.probe_version == PROBE_VERSION && c.dimensions == embedder.dimensions());
+    if let Some(cal) = stored.as_ref().filter(|c| c.noise().is_some()) {
+        return Ok(cal.clone());
     }
-    let cal = calibrate(embedder)?;
+    let cal = match (calibrate(embedder), stored) {
+        (Ok(cal), _) => cal,
+        // The stored thresholds still hold when only the newer noise level
+        // could not be measured.
+        (Err(_), Some(stored)) => return Ok(stored),
+        (Err(e), None) => return Err(e),
+    };
     match serde_json::to_string_pretty(&cal) {
         Ok(json) => {
             if let Err(e) = std::fs::write(&path, json) {

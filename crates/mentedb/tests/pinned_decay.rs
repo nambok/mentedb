@@ -31,7 +31,9 @@ fn old_memory(content: &str, tags: &[&str]) -> MemoryNode {
 #[test]
 fn pinned_memories_never_fade_or_archive() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MenteDb::open(dir.path()).unwrap();
+    let mut config = mentedb::CognitiveConfig::default();
+    config.archival_config.remove_episodic = true;
+    let db = MenteDb::open_with_config(dir.path(), config).unwrap();
     let pinned = old_memory("always answer in metric units", &["scope:always"]);
     let plain = old_memory("asked about the weather once", &[]);
 

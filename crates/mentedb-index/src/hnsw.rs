@@ -37,10 +37,17 @@ fn compute_distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
     if a.len() != b.len() {
         return f32::MAX;
     }
-    match metric {
+    let distance = match metric {
         DistanceMetric::Cosine => cosine_distance(a, b),
         DistanceMetric::Euclidean => euclidean_distance(a, b),
         DistanceMetric::DotProduct => dot_product_distance(a, b),
+    };
+    // Vectors stored before unusable ones were refused may still hold them.
+    // Not a number would sort anywhere, even first.
+    if distance.is_nan() {
+        f32::MAX
+    } else {
+        distance
     }
 }
 
@@ -653,13 +660,15 @@ impl HnswIndex {
 
             let mut candidates = search_layer(
                 &inner.nodes,
-                &inner.deleted,
                 current_ep,
                 query,
                 ef_construction,
                 level,
                 metric,
-            );
+                usize::MAX,
+                |idx| idx == current_ep || !inner.deleted.contains(&idx),
+            )
+            .unwrap_or_default();
             // Only nodes of the same dimension can ever be neighbours.
             candidates.retain(|c| inner.nodes[c.idx].vector.len() == query.len());
 
@@ -723,6 +732,30 @@ impl HnswIndex {
             return results;
         }
 
+        drop(inner);
+        self.search_where(query, k, usize::MAX, |_| true)
+            .unwrap_or_default()
+    }
+
+    /// The nearest `k` among the ids `accept` admits, found by walking the
+    /// graph through all of them. None when that would look at more than
+    /// `budget` vectors, which happens when few are admitted: scanning those
+    /// is cheaper. The query must have the dimension of the graph.
+    pub(crate) fn search_where(
+        &self,
+        query: &[f32],
+        k: usize,
+        budget: usize,
+        accept: impl Fn(MemoryId) -> bool,
+    ) -> Option<Vec<(MemoryId, f32)>> {
+        let inner = self.inner.read();
+        let Some(ep) = inner.entry_point else {
+            return Some(Vec::new());
+        };
+        if query.len() != inner.nodes[ep].vector.len() {
+            return None;
+        }
+        let metric = inner.metric;
         let ef = self.ef_search.max(k);
 
         // Greedy descent to layer 0
@@ -740,22 +773,24 @@ impl HnswIndex {
 
         let candidates = search_layer(
             &inner.nodes,
-            &inner.deleted,
             current_ep,
             query,
             ef,
             0,
             metric,
-        );
-
-        candidates
-            .into_iter()
-            .filter(|c| {
-                !inner.deleted.contains(&c.idx) && inner.nodes[c.idx].vector.len() == query.len()
-            })
-            .take(k)
-            .map(|c| (inner.nodes[c.idx].id, c.dist))
-            .collect()
+            budget,
+            |idx| {
+                let node = &inner.nodes[idx];
+                !inner.deleted.contains(&idx) && node.vector.len() == query.len() && accept(node.id)
+            },
+        )?;
+        Some(
+            candidates
+                .into_iter()
+                .take(k)
+                .map(|c| (inner.nodes[c.idx].id, c.dist))
+                .collect(),
+        )
     }
 
     /// Brute-force search over a specific subset of memory IDs.
@@ -769,7 +804,17 @@ impl HnswIndex {
         candidates: &HashSet<MemoryId>,
         k: usize,
     ) -> Vec<(MemoryId, f32)> {
-        if k == 0 || candidates.is_empty() {
+        self.scan(query, candidates.iter(), k)
+    }
+
+    /// [`Self::search_filtered`] over ids that need no set of their own.
+    pub(crate) fn scan<'a>(
+        &self,
+        query: &[f32],
+        candidates: impl Iterator<Item = &'a MemoryId>,
+        k: usize,
+    ) -> Vec<(MemoryId, f32)> {
+        if k == 0 {
             return Vec::new();
         }
 
@@ -777,7 +822,6 @@ impl HnswIndex {
         let metric = inner.metric;
 
         let mut results: Vec<(MemoryId, f32)> = candidates
-            .iter()
             .filter_map(|id| {
                 let idx = inner.id_to_idx.get(id)?;
                 if inner.deleted.contains(idx) {
@@ -792,9 +836,30 @@ impl HnswIndex {
             })
             .collect();
 
-        results.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         results.truncate(k);
         results
+    }
+
+    /// True cosine similarity between `query` and each live vector in `ids`,
+    /// whatever metric the index searches by. Ids without a live vector of the
+    /// query's dimension are left out.
+    pub fn similarities(
+        &self,
+        query: &[f32],
+        ids: &[MemoryId],
+    ) -> std::collections::HashMap<MemoryId, f32> {
+        let inner = self.inner.read();
+        ids.iter()
+            .filter_map(|id| {
+                let idx = inner.id_to_idx.get(id)?;
+                let vector = &inner.nodes[*idx].vector;
+                if inner.deleted.contains(idx) || query.is_empty() || vector.len() != query.len() {
+                    return None;
+                }
+                Some((*id, 1.0 - cosine_distance(query, vector)))
+            })
+            .collect()
     }
 
     /// True when the id is indexed and not tombstoned.
@@ -874,6 +939,45 @@ impl HnswIndex {
         }
         inner.id_to_idx.remove(&id);
         held.len()
+    }
+
+    /// [`Self::erase_among`] for ids that never had more than one vector,
+    /// found through the lookup table instead of by walking every node.
+    pub(crate) fn erase_single(
+        &self,
+        ids: &HashSet<MemoryId>,
+        erasing: &HashSet<MemoryId>,
+    ) -> usize {
+        let mut inner = self.inner.write();
+        let held: Vec<(MemoryId, usize)> = ids
+            .iter()
+            .filter_map(|id| Some((*id, inner.id_to_idx.remove(id)?)))
+            .collect();
+        // Out of the graph first, so none is blended into another's place.
+        inner.deleted.extend(held.iter().map(|(_, idx)| *idx));
+        for &(id, idx) in &held {
+            let replacement = neighbour_mean(&inner.nodes, &inner.deleted, idx, id, erasing);
+            let node = &mut inner.nodes[idx];
+            node.vector = replacement;
+            node.id = MemoryId::nil();
+        }
+        held.len()
+    }
+
+    /// Ids of removed vectors whose bytes are still stored.
+    pub(crate) fn unscrubbed(&self) -> HashSet<MemoryId> {
+        let inner = self.inner.read();
+        inner
+            .deleted
+            .iter()
+            .map(|idx| inner.nodes[*idx].id)
+            .filter(|id| !id.is_nil())
+            .collect()
+    }
+
+    /// Nodes in the graph, removed ones included.
+    pub(crate) fn nodes(&self) -> usize {
+        self.inner.read().nodes.len()
     }
 
     /// Number of active (non-deleted) vectors in the index.
@@ -1035,16 +1139,20 @@ fn greedy_closest(
     current
 }
 
-/// ef-bounded search at a single layer. Returns candidates sorted by ascending distance.
+/// ef-bounded search at a single layer. Returns the nodes `accept` admits,
+/// sorted by ascending distance; the others only lead on. None when more than
+/// `budget` nodes would be looked at.
+#[allow(clippy::too_many_arguments)]
 fn search_layer(
     nodes: &[HnswNode],
-    deleted: &HashSet<usize>,
     entry: usize,
     query: &[f32],
     ef: usize,
     level: usize,
     metric: DistanceMetric,
-) -> Vec<Candidate> {
+    budget: usize,
+    accept: impl Fn(usize) -> bool,
+) -> Option<Vec<Candidate>> {
     let entry_dist = compute_distance(&nodes[entry].vector, query, metric);
     let entry_cand = Candidate {
         dist: entry_dist,
@@ -1058,13 +1166,18 @@ fn search_layer(
     let mut visited: HashSet<usize> = HashSet::new();
 
     candidates.push(Reverse(entry_cand));
-    results.push(entry_cand);
+    if accept(entry) {
+        results.push(entry_cand);
+    }
     visited.insert(entry);
 
     while let Some(Reverse(current)) = candidates.pop() {
         let worst_result = results.peek().map(|c| c.dist).unwrap_or(f32::MAX);
         if current.dist > worst_result && results.len() >= ef {
             break;
+        }
+        if visited.len() > budget {
+            return None;
         }
 
         if level < nodes[current.idx].layers.len() {
@@ -1085,7 +1198,7 @@ fn search_layer(
                         idx: neighbour,
                     };
                     candidates.push(Reverse(cand));
-                    if !deleted.contains(&neighbour) {
+                    if accept(neighbour) {
                         results.push(cand);
                         if results.len() > ef {
                             results.pop();
@@ -1102,7 +1215,7 @@ fn search_layer(
             .partial_cmp(&b.dist)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    res
+    Some(res)
 }
 
 /// Pick up to `max_count` neighbours for a node from `candidates`, sorted by
@@ -1840,6 +1953,38 @@ mod tests {
         idx.insert(id, &second).unwrap();
         assert_eq!(idx.search(&second, 1)[0].0, id);
         assert_eq!(unreachable_at_layer_zero(&idx), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_walk_that_admits_some_ids_finds_the_nearest_of_those() {
+        let mut rng = StdRng::seed_from_u64(78);
+        let mut vector = || -> Vec<f32> { (0..16).map(|_| rng.random::<f32>() - 0.5).collect() };
+        let index = HnswIndex::new(HnswConfig::default());
+        let ids: Vec<MemoryId> = (0..1_500).map(|_| MemoryId::new()).collect();
+        for id in &ids {
+            index.insert(*id, &vector()).unwrap();
+        }
+        let half: HashSet<MemoryId> = ids.iter().step_by(2).copied().collect();
+        let (mut found, mut wanted) = (0, 0);
+        for _ in 0..40 {
+            let q = vector();
+            let got = index
+                .search_where(&q, 10, usize::MAX, |id| half.contains(&id))
+                .unwrap();
+            assert!(got.iter().all(|(id, _)| half.contains(id)));
+            assert!(got.windows(2).all(|w| w[0].1 <= w[1].1));
+            let truth = index.search_filtered(&q, &half, 10);
+            wanted += truth.len();
+            found += truth
+                .iter()
+                .filter(|(id, _)| got.iter().any(|g| g.0 == *id))
+                .count();
+        }
+        assert!(found * 100 >= wanted * 95, "{found} of {wanted}");
+        // Hardly any admitted: the walk gives up instead of visiting all.
+        let few: HashSet<MemoryId> = ids.iter().take(2).copied().collect();
+        let got = index.search_where(&vector(), 10, 100, |id| few.contains(&id));
+        assert!(got.is_none());
     }
 
     #[test]

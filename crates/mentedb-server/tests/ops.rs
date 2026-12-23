@@ -184,6 +184,10 @@ async fn maintenance_endpoints_return_counts() {
         assert!(b[key].is_u64(), "{key} in {b}");
     }
 
+    let (s, b) = send(&app, "POST", "/v1/maintenance/passages", &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["changed"].is_u64(), "{b}");
+
     let (s, b) = send(&app, "POST", "/v1/maintenance/sweep", &[], None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     for key in ["consolidated", "decayed", "forgotten"] {
@@ -194,6 +198,25 @@ async fn maintenance_endpoints_return_counts() {
     let (s, b) = send(&app, "POST", "/v1/db/team/maintenance/sweep", &[], None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["database"], "team");
+}
+
+#[tokio::test]
+async fn vectors_too_large_to_compare_are_a_bad_request() {
+    let (app, _tmp) = app();
+    // Finite as JSON, infinite as the engine keeps it.
+    let vector = json!([1e39, 0.5, 0.5, 0.5]);
+    let agent = "00000000-0000-0000-0000-000000000000";
+    for (path, body) in [
+        ("/v1/search", json!({ "embedding": vector, "k": 3 })),
+        ("/v1/search/hybrid", json!({ "embedding": vector, "k": 3 })),
+        (
+            "/v1/memories",
+            json!({ "agent_id": agent, "content": "a", "embedding": vector }),
+        ),
+    ] {
+        let (s, b) = send(&app, "POST", path, &[], Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{path}: {b}");
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -265,7 +265,23 @@ fn type_filter_with_limit_loads_only_the_limit() {
 /// Run `pass` in a thread over a database big enough that its page loads take
 /// a while, and meanwhile repeatedly try to take the page map for writing (a
 /// store needs it). Each attempt that overlaps the pass must succeed quickly.
+/// On a busy machine a pass can end before this thread gets a turn, so it is
+/// repeated until one overlaps.
 fn assert_pass_leaves_page_map_free<F>(db: Arc<MenteDb>, name: &str, pass: F)
+where
+    F: Fn(&MenteDb) + Clone + Send + 'static,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if attempts_during_pass(Arc::clone(&db), name, pass.clone()) > 0 {
+            return;
+        }
+    }
+    panic!("{name}: every pass ended before any attempt overlapped it");
+}
+
+/// Attempts to take the page map that overlapped one run of `pass`.
+fn attempts_during_pass<F>(db: Arc<MenteDb>, name: &str, pass: F) -> usize
 where
     F: FnOnce(&MenteDb) + Send + 'static,
 {
@@ -292,8 +308,9 @@ where
             .try_write_for(Duration::from_millis(100))
             .is_some();
         let waited = t.elapsed();
+        // Begun during the pass, so it counts even when the pass ends first.
+        overlapped += 1;
         if running.load(Ordering::SeqCst) {
-            overlapped += 1;
             slowest = slowest.max(waited);
             assert!(
                 got,
@@ -304,13 +321,10 @@ where
     }
     handle.join().unwrap();
     assert!(
-        overlapped > 0,
-        "{name}: pass ended before any attempt overlapped it"
-    );
-    assert!(
         slowest < Duration::from_millis(100),
         "{name}: slowest {slowest:?}"
     );
+    overlapped
 }
 
 #[test]

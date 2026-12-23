@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::{AttributeValue, MemoryType};
-use mentedb_core::provenance::{Provenance, SourceKind};
+use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 use mentedb_core::space::Permission;
 use mentedb_core::{MemoryEdge, MemoryNode};
 use mentedb_extraction::{
@@ -114,28 +114,40 @@ pub async fn store_memory(
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0) as f32;
 
-    let node = MemoryNode {
-        id,
-        agent_id,
-        user_id: parse_optional_uuid(&req, "user_id")?
-            .map(UserId)
-            .unwrap_or_else(UserId::nil),
-        memory_type,
-        embedding,
-        content: content.clone(),
-        created_at: now,
-        accessed_at: now,
-        access_count: 0,
-        salience,
-        confidence,
-        space_id,
-        attributes,
-        tags,
-        valid_from: req.get("valid_from").and_then(|v| v.as_u64()),
-        valid_until: req.get("valid_until").and_then(|v| v.as_u64()),
-        context: None,
-        provenance: Some(parse_provenance(&req, agent_id, SourceKind::Api)?),
-    };
+    let node =
+        MemoryNode {
+            id,
+            agent_id,
+            user_id: parse_optional_uuid(&req, "user_id")?
+                .map(UserId)
+                .unwrap_or_else(UserId::nil),
+            memory_type,
+            embedding,
+            content: content.clone(),
+            created_at: now,
+            accessed_at: now,
+            access_count: 0,
+            salience,
+            confidence,
+            space_id,
+            attributes,
+            tags,
+            valid_from: req.get("valid_from").and_then(|v| v.as_u64()),
+            valid_until: req.get("valid_until").and_then(|v| v.as_u64()),
+            event_time: match req.get("event_time") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    ApiError::BadRequest("'event_time' must be microseconds".into())
+                })?),
+            },
+            context: None,
+            provenance: Some(parse_provenance(&req, agent_id, SourceKind::Api)?),
+            passages: None,
+            situations: crate::handlers_memory::string_array(&req, "situations")?,
+            situation_vectors: None,
+            use_links: None,
+            intention: crate::handlers_intentions::parse_intention(&req)?,
+        };
     let session_id = node.session_id().map(str::to_string);
 
     let handle = db.handle.clone();
@@ -236,7 +248,11 @@ pub async fn forget_memory(
 // ---------------------------------------------------------------------------
 
 /// Recalls memories matching an MQL query string.
+///
+/// Limited to the memories the caller may see: a token bound to an agent reads
+/// that agent's and the shared ones, and `agent_id` / `user_id` narrow it.
 pub async fn recall_memories(
+    agent: Option<Extension<AuthenticatedAgent>>,
     db: Db,
     Json(req): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -245,10 +261,15 @@ pub async fn recall_memories(
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::BadRequest("missing 'query' field".into()))?;
 
-    let window = db.recall(query).map_err(|e| {
-        error!("recall failed: {e}");
-        ApiError::Internal(format!("recall failed: {e}"))
-    })?;
+    let agent_scope =
+        crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
+    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let window = db
+        .recall_scoped(query, agent_scope, user_scope)
+        .map_err(|e| {
+            error!("recall failed: {e}");
+            ApiError::Internal(format!("recall failed: {e}"))
+        })?;
 
     let memory_count: usize = window.blocks.iter().map(|b| b.memories.len()).sum();
     Ok(Json(json!({
@@ -262,8 +283,13 @@ pub async fn recall_memories(
 // POST /v1/search
 // ---------------------------------------------------------------------------
 
-/// Searches for memories similar to a given embedding vector.
-pub async fn search_similar(db: Db, Json(req): Json<Value>) -> Result<impl IntoResponse, ApiError> {
+/// Searches for memories similar to a given embedding vector, among those the
+/// caller may see (see [`recall_memories`]).
+pub async fn search_similar(
+    agent: Option<Extension<AuthenticatedAgent>>,
+    db: Db,
+    Json(req): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
     let k = req.get("k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
     // Either a raw vector, or text the server embeds with its own embedder.
     let embedding = match req.get("query").and_then(|v| v.as_str()) {
@@ -271,14 +297,25 @@ pub async fn search_similar(db: Db, Json(req): Json<Value>) -> Result<impl IntoR
         _ => parse_embedding(&req, true)?,
     };
 
-    let results = db.recall_similar(&embedding, k).map_err(|e| {
-        error!("search failed: {e}");
-        ApiError::Internal(format!("search failed: {e}"))
-    })?;
+    let agent_scope =
+        crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
+    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let results = db
+        .recall_detailed(&mentedb::RecallRequest {
+            agent: agent_scope,
+            user: user_scope,
+            order: mentedb::RecallOrder::Similarity,
+            ..mentedb::RecallRequest::new(&embedding, k)
+        })
+        .map_err(|e| {
+            error!("search failed: {e}");
+            ApiError::Internal(format!("search failed: {e}"))
+        })?
+        .hits;
 
     let items: Vec<Value> = results
         .iter()
-        .map(|(id, score)| json!({ "id": id.to_string(), "score": score }))
+        .map(|h| json!({ "id": h.id.to_string(), "score": h.score, "similarity": h.similarity }))
         .collect();
 
     Ok(Json(json!({ "results": items })))
@@ -470,6 +507,7 @@ pub async fn process_turn(
     };
 
     let db = db.handle.clone();
+    let context_db = db.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let result = if store {
             db.process_turn(&input, &mut tracker).map(TurnOutcome::Full)
@@ -493,7 +531,11 @@ pub async fn process_turn(
     let result = match result {
         TurnOutcome::Full(r) => r,
         TurnOutcome::RecallOnly(r) => {
-            let context: Vec<Value> = r.context.iter().map(turn_context_json).collect();
+            let context: Vec<Value> = r
+                .context
+                .iter()
+                .map(|sm| turn_context_json(&context_db, sm))
+                .collect();
             return Ok((
                 StatusCode::OK,
                 Json(json!({
@@ -501,6 +543,9 @@ pub async fn process_turn(
                     "stored": false,
                     "context": context,
                     "cache_hit": r.cache_hit,
+                    "abstained": r.abstained,
+                    "pinned_ids": r.pinned_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                    "omitted_pins": omitted_pins_json(&r.omitted_pins),
                     "stored_ids": [],
                     "episodic_id": null,
                     "pain_warnings": r.pain_warnings.len(),
@@ -511,7 +556,11 @@ pub async fn process_turn(
         }
     };
 
-    let context: Vec<Value> = result.context.iter().map(turn_context_json).collect();
+    let context: Vec<Value> = result
+        .context
+        .iter()
+        .map(|sm| turn_context_json(&context_db, sm))
+        .collect();
 
     Ok((
         StatusCode::OK,
@@ -540,13 +589,29 @@ enum TurnOutcome {
     RecallOnly(mentedb::process_turn::RecallContextResult),
 }
 
-fn turn_context_json(sm: &mentedb::context::ScoredMemory) -> Value {
+/// Pinned memories a recall left out, each with the reason.
+pub(crate) fn omitted_pins_json(omitted: &[mentedb::injection::OmittedPin]) -> Vec<Value> {
+    omitted
+        .iter()
+        .map(|o| json!({ "id": o.id.to_string(), "reason": o.reason.as_str() }))
+        .collect()
+}
+
+fn turn_context_json(db: &mentedb::MenteDb, sm: &mentedb::context::ScoredMemory) -> Value {
     json!({
         "id": sm.memory.id.to_string(),
         "content": sm.memory.content,
         "memory_type": format!("{:?}", sm.memory.memory_type).to_lowercase(),
         "relevance_score": sm.score,
         "created_at": sm.memory.created_at,
+        "date": sm.memory.date(),
+        "note": sm.memory.origin_note(),
+        "earlier": db.earlier_version(sm.memory.id).map(|e| json!({
+            "id": e.id.to_string(),
+            "content": e.content,
+            "date": e.date(),
+            "until": sm.memory.date(),
+        })),
     })
 }
 
@@ -605,8 +670,17 @@ async fn run_extraction(
             tags: memory.tags.clone(),
             valid_from: None,
             valid_until: None,
+            event_time: None,
             context: None,
-            provenance: Some(provenance.clone()),
+            provenance: Some({
+                let (said_by, status) = memory.origin();
+                provenance.clone().with_origin(said_by, status)
+            }),
+            passages: None,
+            situations: Vec::new(),
+            situation_vectors: None,
+            use_links: None,
+            intention: None,
         };
         match db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored_ids.push(id.to_string()),
@@ -761,6 +835,8 @@ pub(crate) fn parse_embedding(val: &Value, required: bool) -> Result<Vec<f32>, A
                 })?;
                 emb.push(f as f32);
             }
+            mentedb::core::memory::check_vector(&emb)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
             Ok(emb)
         }
         None if required => Err(ApiError::BadRequest("missing 'embedding' array".into())),
@@ -835,9 +911,14 @@ pub(crate) fn memory_node_to_json_with(node: &MemoryNode, include_embedding: boo
         "space_id": node.space_id.to_string(),
         "valid_from": node.valid_from,
         "valid_until": node.valid_until,
+        "event_time": node.event_time,
         "attributes": attrs,
         "tags": node.tags,
+        "situations": node.situations,
+        "intention": crate::handlers_intentions::intention_to_json(node),
         "provenance": provenance_to_json(node.provenance.as_ref()),
+        "date": node.date(),
+        "note": node.origin_note(),
     });
     if include_embedding && let Value::Object(m) = &mut out {
         m.insert("embedding".into(), json!(node.embedding));
@@ -852,11 +933,14 @@ pub(crate) fn provenance_to_json(p: Option<&Provenance>) -> Value {
         None => Value::Null,
         Some(p) => json!({
             "session_id": p.session_id,
+            "position": p.position,
             "source": p.source.as_str(),
             "source_ref": p.source_ref,
             "written_by": p.written_by.to_string(),
             "written_at": p.written_at,
             "derived_from": p.derived_from.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "said_by": p.said_by.as_ref().map(|s| s.as_str()),
+            "status": p.status.as_ref().map(|s| s.as_str()),
         }),
     }
 }
@@ -874,8 +958,8 @@ fn provenance_str(obj: &Value, field: &str, path: &str) -> Result<Option<String>
 
 /// The provenance a write request asks for, written now by `written_by`.
 ///
-/// Read from a `provenance` object (`session_id`, `source`, `source_ref`),
-/// with a top level `session_id` accepted as a shorthand. The writer, the
+/// Read from a `provenance` object (`session_id`, `source`, `source_ref`,
+/// `said_by`, `status`), with a top level `session_id` accepted as a shorthand. The writer, the
 /// write time and derived origins are set by the server, never the caller.
 /// `default_source` applies when the request names none.
 pub(crate) fn parse_provenance(
@@ -908,7 +992,16 @@ pub(crate) fn parse_provenance(
     let mut p = Provenance::new(source, written_by);
     p.session_id = session_id;
     p.source_ref = provenance_str(&obj, "source_ref", "provenance.source_ref")?;
-    Ok(p)
+    let unknown = |field: &str, v: &str| {
+        ApiError::BadRequest(format!("unknown value for 'provenance.{field}': {v}"))
+    };
+    let said_by = provenance_str(&obj, "said_by", "provenance.said_by")?
+        .map(|v| Speaker::parse(&v).ok_or_else(|| unknown("said_by", &v)))
+        .transpose()?;
+    let status = provenance_str(&obj, "status", "provenance.status")?
+        .map(|v| Status::parse(&v).ok_or_else(|| unknown("status", &v)))
+        .transpose()?;
+    Ok(p.with_origin(said_by, status))
 }
 
 /// A provenance filter from optional `session_id` and `source` values.

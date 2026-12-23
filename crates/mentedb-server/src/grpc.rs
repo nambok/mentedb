@@ -10,7 +10,7 @@ use std::sync::Arc;
 use mentedb_cognitive::stream::{CognitionStream, StreamAlert};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::{AttributeValue, MemoryType};
-use mentedb_core::provenance::{Provenance, SourceKind};
+use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status as Origin};
 use mentedb_core::{MemoryEdge, MemoryNode};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
@@ -222,6 +222,7 @@ impl MemoryService for MemoryServiceImpl {
             .as_micros() as u64;
 
         let id = MemoryId::new();
+        checked_vector(&req.embedding)?;
 
         let attributes = req
             .attributes
@@ -236,7 +237,11 @@ impl MemoryService for MemoryServiceImpl {
         };
         let provenance = Provenance::new(source, agent_id)
             .with_session(req.session_id)
-            .with_source_ref(req.source_ref);
+            .with_source_ref(req.source_ref)
+            .with_origin(
+                named(&req.said_by, "said_by", Speaker::parse)?,
+                named(&req.status, "status", Origin::parse)?,
+            );
 
         let node = MemoryNode {
             id,
@@ -255,8 +260,14 @@ impl MemoryService for MemoryServiceImpl {
             tags: req.tags,
             valid_from: req.valid_from,
             valid_until: req.valid_until,
+            event_time: req.event_time,
             context: None,
             provenance: Some(provenance),
+            passages: None,
+            situations: req.situations,
+            situation_vectors: None,
+            use_links: None,
+            intention: mentedb::Intention::for_moment_or_time(Some(req.when), req.due, req.expires),
         };
 
         let db = &*self.state.db;
@@ -279,11 +290,12 @@ impl MemoryService for MemoryServiceImpl {
         &self,
         request: Request<pb::RecallRequest>,
     ) -> Result<Response<pb::RecallResponse>, Status> {
-        authenticate_grpc_request(&self.state, &request, false)?;
+        let caller = authenticate_grpc_request(&self.state, &request, false)?;
         let req = request.into_inner();
 
         let db = &*self.state.db;
-        let window = db.recall(&req.query).map_err(|e| {
+        let agent = grpc_scope(&caller)?;
+        let window = db.recall_scoped(&req.query, agent, None).map_err(|e| {
             error!("gRPC recall failed: {e}");
             Status::internal(format!("recall failed: {e}"))
         })?;
@@ -301,55 +313,43 @@ impl MemoryService for MemoryServiceImpl {
         &self,
         request: Request<pb::SearchRequest>,
     ) -> Result<Response<pb::SearchResponse>, Status> {
-        authenticate_grpc_request(&self.state, &request, false)?;
+        let caller = authenticate_grpc_request(&self.state, &request, false)?;
         let req = request.into_inner();
         let k = if req.k == 0 { 10 } else { req.k as usize };
 
         if req.embedding.is_empty() {
             return Err(Status::invalid_argument("missing embedding vector"));
         }
+        checked_vector(&req.embedding)?;
 
         let db = &*self.state.db;
         let filter = mentedb::ProvenanceFilter {
             session_id: (!req.session_id.is_empty()).then(|| req.session_id.clone()),
             source: (!req.source.is_empty()).then(|| SourceKind::parse(&req.source)),
         };
-        let results = if filter.is_empty() {
-            db.recall_similar(&req.embedding, k)
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
-            db.recall_hybrid_scoped_with(
-                &req.embedding,
-                None,
-                k,
-                now,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                &mentedb::HybridOptions {
-                    provenance: Some(&filter),
+        let results = db
+            .recall_detailed(&mentedb::RecallRequest {
+                agent: grpc_scope(&caller)?,
+                order: mentedb::RecallOrder::Similarity,
+                options: mentedb::HybridOptions {
+                    provenance: (!filter.is_empty()).then_some(&filter),
                     ..Default::default()
                 },
-            )
-        }
-        .map_err(|e| {
-            error!("gRPC search failed: {e}");
-            Status::internal(format!("search failed: {e}"))
-        })?;
+                ..mentedb::RecallRequest::new(&req.embedding, k)
+            })
+            .map_err(|e| {
+                error!("gRPC search failed: {e}");
+                Status::internal(format!("search failed: {e}"))
+            })?
+            .hits;
 
         let items: Vec<pb::SearchResult> = results
             .iter()
-            .map(|(id, score)| pb::SearchResult {
-                id: id.to_string(),
-                score: *score,
+            .map(|hit| pb::SearchResult {
+                id: hit.id.to_string(),
+                score: hit.score,
                 provenance: db
-                    .get_memory(*id)
+                    .get_memory(hit.id)
                     .ok()
                     .and_then(|n| n.provenance.as_ref().map(provenance_to_proto)),
             })
@@ -362,11 +362,18 @@ impl MemoryService for MemoryServiceImpl {
         &self,
         request: Request<pb::ForgetRequest>,
     ) -> Result<Response<pb::ForgetResponse>, Status> {
-        authenticate_grpc_request(&self.state, &request, true)?;
+        let caller = authenticate_grpc_request(&self.state, &request, true)?;
         let req = request.into_inner();
         let id = MemoryId(parse_uuid_field(&req.id, "id")?);
 
         let db = &*self.state.db;
+        if let Some(agent) = grpc_scope(&caller)?
+            && db.get_memory(id).is_ok_and(|m| m.agent_id != agent)
+        {
+            return Err(Status::permission_denied(
+                "memory belongs to a different agent",
+            ));
+        }
         db.forget(id).map_err(|e| {
             error!("gRPC forget failed: {e}");
             Status::internal(format!("forget failed: {e}"))
@@ -591,6 +598,18 @@ fn authenticate_grpc_streaming(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The agent a call is limited to: the one its token is bound to. None for
+/// admins, database tokens, and with auth off.
+#[allow(clippy::result_large_err)]
+fn grpc_scope(caller: &Option<AuthenticatedAgent>) -> Result<Option<AgentId>, Status> {
+    match caller {
+        Some(a) if !a.admin => a
+            .agent()
+            .map_err(|_| Status::unauthenticated("bad token agent_id")),
+        _ => Ok(None),
+    }
+}
+
 fn provenance_to_proto(p: &Provenance) -> pb::Provenance {
     pb::Provenance {
         session_id: p.session_id.clone().unwrap_or_default(),
@@ -599,7 +618,21 @@ fn provenance_to_proto(p: &Provenance) -> pb::Provenance {
         written_by: p.written_by.to_string(),
         written_at: p.written_at,
         derived_from: p.derived_from.iter().map(|id| id.to_string()).collect(),
+        position: p.position,
+        said_by: p.said_by.clone().map(String::from).unwrap_or_default(),
+        status: p.status.clone().map(String::from).unwrap_or_default(),
     }
+}
+
+/// A name from a fixed list; empty means unset, any other name is an error.
+#[allow(clippy::result_large_err)]
+fn named<T>(s: &str, field: &str, parse: fn(&str) -> Option<T>) -> Result<Option<T>, Status> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    parse(s)
+        .map(Some)
+        .ok_or_else(|| Status::invalid_argument(format!("unknown value for '{field}': {s}")))
 }
 
 #[allow(clippy::result_large_err)]
@@ -641,6 +674,12 @@ fn parse_edge_type_str(s: &str) -> Result<EdgeType, Status> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Refuse a vector no similarity can be computed from.
+#[allow(clippy::result_large_err)]
+fn checked_vector(v: &[f32]) -> Result<(), Status> {
+    mentedb::core::memory::check_vector(v).map_err(|e| Status::invalid_argument(e.to_string()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1130,6 +1169,20 @@ mod tests {
         assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 
+    #[tokio::test]
+    async fn test_grpc_vectors_that_are_not_finite_are_refused() {
+        let (state, _tmp) = make_test_state();
+        let svc = MemoryServiceImpl { state };
+        let result = svc
+            .search(Request::new(pb::SearchRequest {
+                embedding: vec![f32::INFINITY, 0.0],
+                k: 10,
+                ..Default::default()
+            }))
+            .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
     fn make_auth_test_state(secret: &str) -> (Arc<AppState>, TempDir) {
         let tmp = TempDir::new().unwrap();
         let databases = Arc::new(
@@ -1223,6 +1276,44 @@ mod tests {
             tonic::Code::PermissionDenied
         );
     }
+    #[tokio::test]
+    async fn a_token_bound_to_an_agent_reads_and_forgets_only_its_own() {
+        let (s, _t) = make_auth_test_state("s");
+        let svc = MemoryServiceImpl { state: s };
+        let (one, two) = (AgentId::new(), AgentId::new());
+        let token = |a: AgentId| crate::auth::create_token("s", &a.to_string(), false, 1);
+        let with = |token: String| format!("Bearer {token}").parse().unwrap();
+        let mut ids = Vec::new();
+        for agent in [one, two] {
+            let mut r = store_request(agent, &token(agent));
+            r.get_mut().content = format!("note of {agent}");
+            r.get_mut().embedding = vec![1.0, 0.0, 0.0, 0.0];
+            ids.push(svc.store(r).await.unwrap().into_inner().id);
+        }
+        let mut r = Request::new(pb::SearchRequest {
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            k: 10,
+            ..Default::default()
+        });
+        r.metadata_mut().insert("authorization", with(token(one)));
+        let found = svc.search(r).await.unwrap().into_inner().results;
+        assert_eq!(
+            found.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            [ids[0].clone()]
+        );
+        let mut r = Request::new(pb::RecallRequest {
+            query: "RECALL memories LIMIT 10".into(),
+        });
+        r.metadata_mut().insert("authorization", with(token(one)));
+        assert_eq!(svc.recall(r).await.unwrap().into_inner().memory_count, 1);
+        let mut r = Request::new(pb::ForgetRequest { id: ids[1].clone() });
+        r.metadata_mut().insert("authorization", with(token(one)));
+        assert_eq!(
+            svc.forget(r).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
     fn store_request(agent: AgentId, token: &str) -> Request<pb::StoreRequest> {
         let mut r = Request::new(pb::StoreRequest {
             agent_id: agent.to_string(),

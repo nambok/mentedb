@@ -7,7 +7,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use mentedb::injection::{InjectionQuery, SelectionReason};
+use mentedb::InjectionOutcome;
+use mentedb::injection::InjectionQuery;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteError;
 use mentedb_core::types::{AgentId, MemoryId, SpaceId, UserId};
@@ -83,7 +84,7 @@ impl Default for MemoryApiLimits {
 }
 
 type Limits = Extension<Arc<MemoryApiLimits>>;
-type Caller = Option<Extension<AuthenticatedAgent>>;
+pub(crate) type Caller = Option<Extension<AuthenticatedAgent>>;
 
 /// Routes on one database, mounted under `/v1` and `/v1/db/{db}`.
 pub fn routes() -> Router<Arc<AppState>> {
@@ -95,6 +96,7 @@ pub fn routes_with_limits(limits: MemoryApiLimits) -> Router<Arc<AppState>> {
     Router::new()
         .route("/search/hybrid", post(search_hybrid))
         .route("/context", post(context))
+        .route("/context/outcome", post(context_outcome))
         .route("/memories/batch", post(store_batch))
         .route("/memories/{id}/history", get(history))
         .route("/memories/{id}/erase", post(erase))
@@ -174,12 +176,24 @@ async fn search_hybrid(
     };
     let rerank = body_bool(&req, "rerank")?;
     let relevance_first = body_bool(&req, "relevance_first")?;
+    let salience_weight = match req.get("salience_weight") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|w| (0.0..=1.0).contains(w))
+                .ok_or_else(|| {
+                    ApiError::BadRequest("'salience_weight' must be between 0 and 1".into())
+                })? as f32,
+        ),
+    };
+    let context_boost = body_context_boost(&req)?;
+    let may_abstain = body_bool(&req, "may_abstain")?;
     // Provenance filter: only memories written in this session, from this
     // kind of source.
     let by_provenance = provenance_filter(body_str(&req, "session_id"), body_str(&req, "source"));
 
     let handle = db.handle.clone();
-    let results = tokio::task::spawn_blocking(move || {
+    let (results, abstained) = tokio::task::spawn_blocking(move || {
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
         let lexical = mentedb::reranker::LexicalReranker::default();
         let opts = mentedb::HybridOptions {
@@ -188,28 +202,40 @@ async fn search_hybrid(
             relevance_first,
             record_access: true,
             provenance: (!by_provenance.is_empty()).then_some(&by_provenance),
+            context_boost,
+            salience_weight,
+            may_abstain,
+            ..Default::default()
         };
-        let hits = handle.recall_hybrid_scoped_with(
-            &embedding,
-            query_text.as_deref(),
-            k,
-            at,
-            (!tag_refs.is_empty()).then_some(tag_refs.as_slice()),
+        let outcome = handle.recall_detailed(&mentedb::RecallRequest {
+            query_text: query_text.as_deref(),
+            at: Some(at),
+            tags: (!tag_refs.is_empty()).then_some(tag_refs.as_slice()),
             tags_or,
             time_range,
-            agent_scope,
-            user_scope,
-            project.as_deref(),
-            &opts,
-        )?;
-        Ok::<_, MenteError>(
-            hits.into_iter()
-                .filter_map(|(id, score)| {
-                    let node = handle.get_memory(id).ok()?;
-                    Some(with_fields(&node, json!({ "score": score })))
-                })
-                .collect::<Vec<Value>>(),
-        )
+            agent: agent_scope,
+            user: user_scope,
+            current_project: project.as_deref(),
+            options: opts,
+            ..mentedb::RecallRequest::new(&embedding, k)
+        })?;
+        let found = outcome
+            .hits
+            .iter()
+            .filter_map(|hit| {
+                let node = handle.get_memory(hit.id).ok()?;
+                Some(with_fields(
+                    &node,
+                    json!({
+                        "score": hit.score,
+                        "similarity": hit.similarity,
+                        "relevance": hit.relevance,
+                        "context_boost": hit.context_boost,
+                    }),
+                ))
+            })
+            .collect::<Vec<Value>>();
+        Ok::<_, MenteError>((found, outcome.abstained))
     })
     .await
     .map_err(task_failed)?
@@ -219,6 +245,7 @@ async fn search_hybrid(
         "database": db.name,
         "as_of": at,
         "results": results,
+        "abstained": abstained,
     })))
 }
 
@@ -246,18 +273,22 @@ async fn context(
         .min(max_items);
     let session_id = body_str(&req, "session_id");
     let project = body_str(&req, "project");
-    let exclude_ids = string_array(&req, "exclude_ids")?
+    let mut exclude_ids = string_array(&req, "exclude_ids")?
         .iter()
         .map(|s| {
             s.parse::<MemoryId>()
                 .map_err(|_| ApiError::BadRequest(format!("invalid id in 'exclude_ids': {s}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let message = body_str(&req, "message");
+    let in_view = in_view(&req)?;
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
     let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    // What is in view is not sent again.
+    exclude_ids.extend(in_view.iter().map(|v| v.id));
 
     let handle = db.handle.clone();
-    let selected = tokio::task::spawn_blocking(move || {
+    let (report, corrections) = tokio::task::spawn_blocking(move || {
         let query = InjectionQuery {
             embedding: &embedding,
             query_text: query_text.as_deref(),
@@ -269,24 +300,115 @@ async fn context(
             user_id: user_scope,
             current_project: project.as_deref(),
         };
-        handle.recall_for_injection(&query)
+        let report = match &message {
+            Some(message) => handle.recall_for_message(message, &query)?,
+            None => handle.recall_for_injection_report(&query)?,
+        };
+        let corrections = handle.corrections(&in_view, agent_scope, user_scope);
+        Ok::<_, MenteError>((report, corrections))
     })
     .await
     .map_err(task_failed)?
     .map_err(|e| engine_error("context recall", e))?;
 
-    let memories: Vec<Value> = selected
+    let handle = &db.handle;
+    let corrections: Vec<Value> = corrections
         .iter()
         .map(|c| {
-            let reason = match c.reason {
-                SelectionReason::Pinned => "pinned",
-                SelectionReason::Relevant => "relevant",
-                SelectionReason::ModeRule => "mode_rule",
-            };
-            with_fields(&c.node, json!({ "score": c.score, "reason": reason }))
+            json!({
+                "id": c.id.to_string(),
+                "change": c.change.as_str(),
+                "version": c.version,
+                "now": c.change.now().map(|n| {
+                    with_fields(n, json!({ "version": handle.version_in_view(n) }))
+                }),
+            })
         })
         .collect();
-    Ok(Json(json!({ "database": db.name, "memories": memories })))
+    let memories: Vec<Value> = report
+        .items
+        .iter()
+        .map(|c| {
+            let version = handle.version_in_view(&c.node);
+            let reason = c.reason.as_str();
+            with_fields(
+                &c.node,
+                json!({ "score": c.score, "reason": reason, "version": version }),
+            )
+        })
+        .collect();
+    Ok(Json(json!({
+        "database": db.name,
+        "memories": memories,
+        "omitted_pins": crate::handlers::omitted_pins_json(&report.omitted_pins),
+        "abstained": report.abstained,
+        "corrections": corrections,
+    })))
+}
+
+/// The `in_view` list of a request: the `id` and `version` of memories the
+/// reader was given before.
+fn in_view(req: &Value) -> Result<Vec<mentedb::InView>, ApiError> {
+    let bad = || ApiError::BadRequest("'in_view' must hold objects with 'id' and 'version'".into());
+    let list = match req.get("in_view") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(v) => v.as_array().ok_or_else(bad)?,
+    };
+    list.iter()
+        .map(|v| {
+            Ok(mentedb::InView {
+                id: v["id"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(bad)?,
+                version: v["version"].as_str().ok_or_else(bad)?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// What became of the memories served for a prompt. Memories one reply drew on
+/// bring each other along later. Body: `shown` and `used` (ids), `reply`.
+async fn context_outcome(
+    agent: Caller,
+    db: Db,
+    Json(req): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ids = |field: &str| {
+        string_array(&req, field)?
+            .iter()
+            .map(|s| {
+                let id = s
+                    .parse::<MemoryId>()
+                    .map_err(|_| ApiError::BadRequest(format!("invalid id in '{field}': {s}")))?;
+                load_owned(&agent, &db, id).map(|node| node.id)
+            })
+            .collect::<Result<Vec<MemoryId>, ApiError>>()
+    };
+    let (shown, used) = (ids("shown")?, ids("used")?);
+    if shown.is_empty() && used.is_empty() {
+        return Err(ApiError::BadRequest("send 'shown' or 'used' ids".into()));
+    }
+    let reply = body_str(&req, "reply");
+    let embedding = match &reply {
+        Some(text) if !shown.is_empty() => Some(embed_query(&db, text).await?),
+        _ => None,
+    };
+    let handle = db.handle.clone();
+    let (counted, drawn_on) = tokio::task::spawn_blocking(move || {
+        handle.record_outcome(&InjectionOutcome {
+            shown: &shown,
+            used: &used,
+            reply: reply.as_deref(),
+            reply_embedding: embedding.as_deref(),
+        })
+    })
+    .await
+    .map_err(task_failed)?
+    .map_err(|e| engine_error("record outcome", e))?;
+    Ok(Json(
+        json!({ "database": db.name, "shown": counted, "used": drawn_on }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -809,30 +931,15 @@ async fn store_batch(
         .collect::<Result<Vec<_>, _>>()?;
 
     let handle = db.handle.clone();
-    let ids = tokio::task::spawn_blocking(move || {
-        let mut nodes = nodes;
-        let missing: Vec<usize> = nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.embedding.is_empty())
-            .map(|(i, _)| i)
-            .collect();
-        if !missing.is_empty() {
-            let texts: Vec<&str> = missing.iter().map(|&i| nodes[i].content.as_str()).collect();
-            if let Some(vectors) = handle.embed_batch(&texts)? {
-                for (i, v) in missing.into_iter().zip(vectors) {
-                    nodes[i].embedding = v;
-                }
+    let ids = tokio::task::spawn_blocking(move || handle.store_batch(nodes))
+        .await
+        .map_err(task_failed)?
+        .map_err(|e| match e {
+            MenteError::EmbeddingDimensionMismatch { .. } | MenteError::InvalidEmbedding => {
+                ApiError::BadRequest(e.to_string())
             }
-        }
-        handle.store_batch(nodes)
-    })
-    .await
-    .map_err(task_failed)?
-    .map_err(|e| match e {
-        MenteError::EmbeddingDimensionMismatch { .. } => ApiError::BadRequest(e.to_string()),
-        e => engine_error("batch store", e),
-    })?;
+            e => engine_error("batch store", e),
+        })?;
 
     Ok((
         StatusCode::CREATED,
@@ -889,8 +996,14 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         tags: string_array(req, "tags")?,
         valid_from: optional_u64("valid_from")?,
         valid_until: optional_u64("valid_until")?,
+        event_time: optional_u64("event_time")?,
         context: None,
         provenance: Some(parse_provenance(req, agent_id, SourceKind::Api)?),
+        passages: None,
+        situations: string_array(req, "situations")?,
+        situation_vectors: None,
+        use_links: None,
+        intention: crate::handlers_intentions::parse_intention(req)?,
     })
 }
 
@@ -933,18 +1046,18 @@ async fn recent(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn now_micros() -> u64 {
+pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
 }
 
-fn task_failed(e: tokio::task::JoinError) -> ApiError {
+pub(crate) fn task_failed(e: tokio::task::JoinError) -> ApiError {
     ApiError::Internal(format!("engine task failed: {e}"))
 }
 
-fn engine_error(what: &str, e: MenteError) -> ApiError {
+pub(crate) fn engine_error(what: &str, e: MenteError) -> ApiError {
     error!("{what} failed: {e}");
     ApiError::Internal(format!("{what} failed: {e}"))
 }
@@ -1004,14 +1117,26 @@ fn body_bool(req: &Value, field: &str) -> Result<bool, ApiError> {
     }
 }
 
-fn body_str(req: &Value, field: &str) -> Option<String> {
+/// `context_boost`: `false` turns it off, `true` or absent keeps the
+/// database's setting, an object sets it for this request.
+fn body_context_boost(req: &Value) -> Result<Option<mentedb::ContextBoostConfig>, ApiError> {
+    match req.get("context_boost") {
+        None | Some(Value::Null | Value::Bool(true)) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(mentedb::ContextBoostConfig::OFF)),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| ApiError::BadRequest(format!("invalid 'context_boost': {e}"))),
+    }
+}
+
+pub(crate) fn body_str(req: &Value, field: &str) -> Option<String> {
     req.get(field)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(String::from)
 }
 
-fn string_array(req: &Value, field: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) fn string_array(req: &Value, field: &str) -> Result<Vec<String>, ApiError> {
     match req.get(field) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items
@@ -1068,7 +1193,7 @@ fn visible(owner: Option<AgentId>, node: &MemoryNode) -> bool {
 }
 
 /// Load a memory and check the caller may use it.
-fn load_owned(agent: &Caller, db: &Db, id: MemoryId) -> Result<MemoryNode, ApiError> {
+pub(crate) fn load_owned(agent: &Caller, db: &Db, id: MemoryId) -> Result<MemoryNode, ApiError> {
     let node = db
         .get_memory(id)
         .map_err(|_| ApiError::NotFound(format!("memory {id} not found")))?;

@@ -139,6 +139,8 @@ async fn test_deduplication() {
         entities: vec![],
         tags: vec![],
         context: vec![],
+        said_by: None,
+        status: None,
         reasoning: "test".to_string(),
     };
     let is_exact_dup = pipeline.check_duplicates(&exact_dup, &existing, &emb);
@@ -173,6 +175,8 @@ async fn test_contradiction_detection() {
         entities: vec!["PostgreSQL".to_string()],
         tags: vec![],
         context: vec![],
+        said_by: None,
+        status: None,
         reasoning: "test contradiction".to_string(),
     };
 
@@ -274,4 +278,26 @@ async fn test_extraction_stats() {
             "rejected memories should be below threshold"
         );
     }
+}
+
+#[test]
+fn an_extracted_memory_keeps_who_said_it_and_never_guesses() {
+    use mentedb_core::provenance::{Speaker, Status};
+    let read = |raw: &str| {
+        serde_json::from_str::<ExtractedMemory>(raw)
+            .unwrap()
+            .origin()
+    };
+    assert_eq!(
+        read(r#"{"content":"x","memory_type":"fact","said_by":"assistant","status":"Suggested"}"#),
+        (Some(Speaker::Assistant), Some(Status::Suggested))
+    );
+    assert_eq!(
+        read(r#"{"content":"x","memory_type":"fact"}"#),
+        (None, None)
+    );
+    assert_eq!(
+        read(r#"{"content":"x","memory_type":"fact","said_by":"the team","status":"maybe"}"#),
+        (None, None)
+    );
 }

@@ -749,3 +749,238 @@ async fn health_reports_the_crate_version() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 }
+
+/// A token bound to an agent reads that agent's memories and the shared ones,
+/// whichever read endpoint it uses.
+#[tokio::test]
+async fn an_agent_token_never_reads_another_agents_memories() {
+    let (app, _tmp) = build_app(true);
+    let token = |agent: &str| auth::create_token(JWT_SECRET, agent, false, 1);
+    let mut stored = Vec::new();
+    for (agent, text) in [(AGENT, "mine: kestrels"), (OTHER_AGENT, "theirs: kestrels")] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/memories",
+            Some(json!({ "agent_id": agent, "memory_type": "semantic", "content": text })),
+            Some(&token(agent)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        stored.push(body["id"].as_str().unwrap().to_string());
+    }
+    let mine = token(AGENT);
+    for query in [
+        "RECALL memories LIMIT 10",
+        "RECALL memories WHERE content ~> \"kestrels\" LIMIT 10",
+    ] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/recall",
+            Some(json!({ "query": query })),
+            Some(&mine),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["memory_count"], 1, "{query}: {body}");
+        assert!(!body["context"].as_str().unwrap().contains("theirs"));
+    }
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/search",
+        Some(json!({ "query": "kestrels", "k": 10 })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ids_in(&body["results"]), [stored[0].clone()]);
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/recall",
+        Some(json!({ "query": "RECALL memories", "agent_id": OTHER_AGENT })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn situations_and_outcomes_go_through_the_api() {
+    let (app, _tmp) = build_app(true);
+    let mine = auth::create_token(JWT_SECRET, AGENT, false, 1);
+    let theirs = auth::create_token(JWT_SECRET, OTHER_AGENT, false, 1);
+    let read_only = auth::create_scoped_token(JWT_SECRET, AGENT, false, 1, None, true);
+    let when = "someone changes a large table";
+
+    let mut rule = memory("Add new columns as nullable first.", "procedural", &[]);
+    rule["situations"] = json!([when, when]);
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/memories",
+        Some(rule.clone()),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    rule["content"] = json!("Doctor Osei checks every sum by hand.");
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/memories/batch",
+        Some(json!({ "memories": [rule] })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let other = body["ids"][0].as_str().unwrap().to_string();
+
+    let uri = format!("/v1/memories/{id}");
+    let (_, body) = send(&app, "GET", &uri, None, Some(&mine)).await;
+    assert_eq!(body["situations"], json!([when]));
+    let change = json!({ "situations": ["guests arrive early"] });
+    let (status, body) = send(&app, "PATCH", &uri, Some(change), Some(&mine)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["situations"], json!(["guests arrive early"]));
+    let (status, _) = send(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({ "situations": "one" })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A replacement is for the same situations unless it says otherwise.
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("{uri}/supersede"),
+        Some(json!({ "content": "Add new columns with a default." })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let (_, body) = send(
+        &app,
+        "GET",
+        &format!("/v1/memories/{id}"),
+        None,
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(body["situations"], json!(["guests arrive early"]));
+
+    let outcome = json!({
+        "shown": [id, other],
+        "reply": "Add new columns with a default. Doctor Osei checks every sum by hand."
+    });
+    let post = |token| {
+        send(
+            &app,
+            "POST",
+            "/v1/context/outcome",
+            Some(outcome.clone()),
+            Some(token),
+        )
+    };
+    let (status, body) = post(&mine).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["shown"], &body["used"]), (&json!(2), &json!(2)));
+    assert_eq!(post(&theirs).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(&read_only).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn something_to_do_later_is_listed_shown_and_closed() {
+    let (app, _tmp) = build_app(true);
+    let mine = auth::create_token(JWT_SECRET, AGENT, false, 1);
+    let theirs = auth::create_token(JWT_SECRET, OTHER_AGENT, false, 1);
+    let read_only = auth::create_scoped_token(JWT_SECRET, AGENT, false, 1, None, true);
+
+    let mut bad = memory("Renew the domain", "semantic", &[]);
+    bad["intention"] = json!({ "due": "soon" });
+    let (status, _) = send(&app, "POST", "/v1/memories", Some(bad), Some(&mine)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut todo = memory("Renew the domain", "semantic", &[]);
+    todo["intention"] = json!({ "due": "2020-01-31T09:30:00Z", "expires": "2090-01-01" });
+    let (status, body) = send(&app, "POST", "/v1/memories", Some(todo), Some(&mine)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    let (_, body) = send(&app, "GET", "/v1/intentions", None, Some(&read_only)).await;
+    assert_eq!(body["intentions"][0]["id"], id.as_str(), "{body}");
+    assert_eq!(body["intentions"][0]["intention"]["state"], "waiting");
+    let (_, body) = send(&app, "GET", "/v1/intentions", None, Some(&theirs)).await;
+    assert_eq!(body["intentions"], json!([]));
+
+    let ask = json!({ "query": "what is for lunch" });
+    let (_, body) = send(&app, "POST", "/v1/context", Some(ask), Some(&mine)).await;
+    assert_eq!(body["memories"][0]["reason"], "due", "{body}");
+    let version = body["memories"][0]["version"].clone();
+    let ask = json!({
+        "query": "what is for lunch",
+        "in_view": [{ "id": id, "version": version }],
+    });
+    let (_, body) = send(&app, "POST", "/v1/context", Some(ask.clone()), Some(&mine)).await;
+    assert_eq!(body["memories"], json!([]), "{body}");
+    assert_eq!(body["corrections"], json!([]));
+
+    let uri = format!("/v1/memories/{id}/intention");
+    let done = json!({ "state": "done" });
+    for (token, want) in [
+        (&theirs, StatusCode::FORBIDDEN),
+        (&read_only, StatusCode::FORBIDDEN),
+        (&mine, StatusCode::OK),
+    ] {
+        let (status, body) = send(&app, "POST", &uri, Some(done.clone()), Some(token)).await;
+        assert_eq!(status, want, "{body}");
+    }
+    let bad = json!({ "state": "moved" });
+    let (status, _) = send(&app, "POST", &uri, Some(bad), Some(&mine)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, body) = send(&app, "POST", "/v1/context", Some(ask), Some(&mine)).await;
+    assert_eq!(body["corrections"][0]["now"]["intention"]["state"], "done");
+    let (_, body) = send(&app, "GET", "/v1/intentions", None, Some(&mine)).await;
+    assert_eq!(body["intentions"], json!([]));
+    let closed = "/v1/intentions?closed=true";
+    let (_, body) = send(&app, "GET", closed, None, Some(&mine)).await;
+    assert_eq!(body["intentions"][0]["intention"]["state"], "done");
+}
+
+#[tokio::test]
+async fn a_memory_in_view_that_was_replaced_is_corrected_once() {
+    let (app, _tmp) = build_app(false);
+    let old = memory("Deploys go out on Friday", "semantic", &["scope:always"]);
+    let (_, body) = send(&app, "POST", "/v1/memories", Some(old), None).await;
+    let old = body["id"].as_str().unwrap().to_string();
+    let ask = |in_view: Value| json!({ "query": "when do deploys go out", "in_view": in_view });
+    let (_, body) = send(&app, "POST", "/v1/context", Some(ask(json!([]))), None).await;
+    let shown = body["memories"][0]["version"].clone();
+    assert!(shown.is_string(), "{body}");
+
+    let new = json!({ "content": "Deploys go out on Monday" });
+    let uri = format!("/v1/memories/{old}/supersede");
+    let (status, body) = send(&app, "POST", &uri, Some(new), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let view = json!([{ "id": old, "version": shown }]);
+    let (_, body) = send(&app, "POST", "/v1/context", Some(ask(view)), None).await;
+    let c = &body["corrections"][0];
+    assert_eq!(c["change"], "replaced", "{body}");
+    assert_eq!(c["now"]["content"], "Deploys go out on Monday");
+    let view = json!([
+        { "id": old, "version": c["version"] },
+        { "id": c["now"]["id"], "version": c["now"]["version"] },
+    ]);
+    let (_, body) = send(&app, "POST", "/v1/context", Some(ask(view)), None).await;
+    assert_eq!(body["corrections"], json!([]));
+    let bad = json!({ "query": "x", "in_view": ["x"] });
+    let (status, _) = send(&app, "POST", "/v1/context", Some(bad), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

@@ -16,8 +16,14 @@ pub mod bm25;
 pub mod hnsw;
 /// Composite index manager for hybrid search across all index types.
 pub mod manager;
+/// Owners of memories and totals per owner.
+pub mod owners;
+/// Extra vectors for the parts of long memories.
+pub mod passages;
 /// Salience index for top k retrieval by importance score.
 pub mod salience;
+/// Small statistical helpers for ranking.
+pub mod stats;
 /// Temporal index for timestamp range queries.
 pub mod temporal;
 
@@ -25,8 +31,12 @@ mod atomic;
 pub(crate) use atomic::write_atomic;
 
 pub use bitmap::BitmapIndex;
-pub use bm25::Bm25Index;
+pub use bm25::{Bm25Index, KeywordEvidence};
 pub use hnsw::{DistanceMetric, HnswIndex};
-pub use manager::{FusionConfig, IndexManager, IndexManagerConfig};
+pub use manager::{
+    FusionConfig, IndexManager, IndexManagerConfig, RankScale, RankedHit, RankedSearch,
+    SimilaritySpread,
+};
+pub use passages::PassageIndex;
 pub use salience::SalienceIndex;
 pub use temporal::TemporalIndex;

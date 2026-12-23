@@ -2,9 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::provenance::Provenance;
+use crate::error::{MenteError, MenteResult};
+use crate::intention::Intention;
+use crate::passages::Passages;
+use crate::provenance::{Provenance, SourceKind};
 use crate::types::*;
 use crate::types::{AgentId, MemoryId, SpaceId, UserId};
+use crate::use_links::UseLinks;
 
 /// Default `user_id` for memories deserialized from data written before the
 /// `user_id` axis existed: the nil (shared/global) user. This must be an
@@ -94,6 +98,35 @@ pub struct MemoryNode {
     /// an origin for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// When what this memory describes happened or took effect, if that
+    /// differs from when it was stored. Orders versions of a fact, so a late
+    /// import of an old value never replaces a newer one. It does not hide
+    /// the memory: only `valid_from` and `valid_until` do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<Timestamp>,
+    /// Vectors of the parts of a long text. The engine makes and maintains
+    /// them; leave None when building a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passages: Option<Passages>,
+    /// When this memory would matter, in a few short texts written by whoever
+    /// stores it: best three to five messages someone might send at such a
+    /// moment, like "we need a currency field on invoices this sprint". Each is embedded on its own, so a rule comes up in the situations
+    /// it is for even when they share no words with it. They are never part of
+    /// the content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub situations: Vec<String>,
+    /// Vectors of `situations`. The engine makes and maintains them; leave
+    /// None when building a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub situation_vectors: Option<Passages>,
+    /// Which memories this one is used with. The engine learns it from replies
+    /// (see [`UseLinks`]); leave None when building a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_links: Option<UseLinks>,
+    /// Set when this memory is something to do later: when, and what has
+    /// become of it (see [`Intention`]). The content says what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intention: Option<Intention>,
 }
 
 impl MemoryNode {
@@ -128,7 +161,117 @@ impl MemoryNode {
             valid_until: None,
             context: None,
             provenance: None,
+            event_time: None,
+            passages: None,
+            situations: Vec::new(),
+            situation_vectors: None,
+            use_links: None,
+            intention: None,
         }
+    }
+
+    /// Say when this memory would matter (builder style). See
+    /// [`MemoryNode::situations`].
+    pub fn with_situations<S: Into<String>>(
+        mut self,
+        situations: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.situations = situations.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Make this something to do later (builder style). See
+    /// [`MemoryNode::intention`].
+    pub fn with_intention(mut self, intention: Intention) -> Self {
+        self.intention = Some(intention);
+        self
+    }
+
+    /// Whether this memory is a record of its own that the engine never merges
+    /// with, replaces by or takes for another on its own: a conversation turn,
+    /// or something to do later, which ends when someone says so.
+    pub fn stands_alone(&self) -> bool {
+        self.is_raw_turn() || self.intention.is_some()
+    }
+
+    /// Fingerprint of what a reader is told by this memory: its text, whose
+    /// word it is, and for something to do later its state and time. It
+    /// changes when any of these do, and stays the same across releases.
+    pub fn version(&self, now: Timestamp) -> String {
+        let mut text = format!(
+            "{}\0{}",
+            self.content,
+            self.origin_note().unwrap_or_default()
+        );
+        if let Some(i) = &self.intention {
+            let state = i.state_at(now);
+            let state = if state.is_open() {
+                "open"
+            } else {
+                state.as_str()
+            };
+            text += &format!(
+                "\0{state}\0{}\0{}",
+                i.when.as_deref().unwrap_or_default(),
+                i.due.unwrap_or(0)
+            );
+        }
+        format!("{:016x}", crate::passages::fingerprint(&text))
+    }
+
+    /// The situations as one text, which their vectors are kept for.
+    pub fn situation_text(&self) -> String {
+        self.situations.join("\n")
+    }
+
+    /// Set when what this memory describes happened (builder style). See
+    /// [`MemoryNode::event_time`].
+    pub fn with_event_time(mut self, event_time: Timestamp) -> Self {
+        self.event_time = Some(event_time);
+        self
+    }
+
+    /// The time that orders this memory among versions of the same fact: its
+    /// event time, else the start of its validity, else its creation.
+    pub fn effective_time(&self) -> Timestamp {
+        self.event_time
+            .or(self.valid_from)
+            .unwrap_or(self.created_at)
+    }
+
+    /// The earliest time this memory says anything about: the start of its
+    /// validity, else the earlier of its creation and its event time.
+    pub fn start_time(&self) -> Timestamp {
+        self.valid_from.unwrap_or_else(|| {
+            self.event_time
+                .map_or(self.created_at, |t| t.min(self.created_at))
+        })
+    }
+
+    /// When this memory stopped being current because `newer` replaced it:
+    /// `now`, unless either names an event time, in which case the time
+    /// `newer` took effect, never before this memory's own start.
+    pub fn replaced_at(&self, newer: &MemoryNode, now: Timestamp) -> Timestamp {
+        if self.event_time.is_none() && newer.event_time.is_none() {
+            return now;
+        }
+        newer.effective_time().max(self.start_time())
+    }
+
+    /// True for a conversation turn kept as it was said: an episodic memory
+    /// from a chat, or one tagged as a turn before provenance existed. Turns
+    /// are the source other memories are made from, so the engine never
+    /// merges, supersedes or archives them on its own.
+    pub fn is_raw_turn(&self) -> bool {
+        self.memory_type == MemoryType::Episodic
+            && (self
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.source == SourceKind::Chat)
+                || self
+                    .tags
+                    .iter()
+                    .any(|t| t == "turn" || t == "conversation-turn"))
     }
 
     /// Set the owning end user, returning the node (builder style).
@@ -147,6 +290,49 @@ impl MemoryNode {
         self
     }
 
+    /// Whose word this memory is, when it is not the user's (see
+    /// [`Provenance::origin_note`]). None for a kept conversation turn, whose
+    /// text already names the speaker.
+    pub fn origin_note(&self) -> Option<&'static str> {
+        if self.is_raw_turn() {
+            return None;
+        }
+        self.provenance.as_ref()?.origin_note()
+    }
+
+    /// Whether this memory counts as so (see [`Provenance::is_settled`]).
+    pub fn is_settled(&self) -> bool {
+        self.provenance.as_ref().is_none_or(Provenance::is_settled)
+    }
+
+    /// Whether the two are the same kind of word: both settled, or said by the
+    /// same speaker and meant the same way. Only then may one text stand for
+    /// both.
+    pub fn same_origin(&self, other: &MemoryNode) -> bool {
+        self.has_origin_of(other.provenance.as_ref())
+    }
+
+    /// [`Self::same_origin`] for a memory that is not built yet.
+    pub fn has_origin_of(&self, other: Option<&Provenance>) -> bool {
+        let origin = |p: Option<&Provenance>| p.map(|p| (p.said_by.clone(), p.status.clone()));
+        self.is_settled() && other.is_none_or(Provenance::is_settled)
+            || origin(self.provenance.as_ref()) == origin(other)
+    }
+
+    /// Whether this memory may retire or absorb `older`. A suggestion or
+    /// someone else's view never replaces what the user said or plans, and a
+    /// plan never replaces what is so today.
+    pub fn may_replace(&self, older: &MemoryNode) -> bool {
+        let firmness = |n: &MemoryNode| n.provenance.as_ref().map_or(2, Provenance::firmness);
+        firmness(self) >= firmness(older)
+    }
+
+    /// The date this memory speaks of, as 2026-01-31 (UTC). See
+    /// [`MemoryNode::effective_time`].
+    pub fn date(&self) -> String {
+        date_text(self.effective_time())
+    }
+
     /// The session this memory was written in, if its provenance names one.
     pub fn session_id(&self) -> Option<&str> {
         self.provenance.as_ref()?.session_id.as_deref()
@@ -160,14 +346,17 @@ impl MemoryNode {
     }
 
     /// The text to index and embed: the context (when present) prefixed to the
-    /// content, so retrieval matches on both while the stored `content` stays
+    /// content, and the moment something is to be done after it, so retrieval matches on all while the stored `content` stays
     /// exactly what the caller wrote.
     pub fn indexed_text(&self) -> std::borrow::Cow<'_, str> {
-        match &self.context {
-            Some(ctx) if !ctx.is_empty() => {
-                std::borrow::Cow::Owned(format!("{ctx}\n{}", self.content))
+        let context = self.context.as_deref().filter(|c| !c.is_empty());
+        let when = self.intention.as_ref().and_then(|i| i.when.as_deref());
+        match (context, when) {
+            (None, None) => std::borrow::Cow::Borrowed(&self.content),
+            (context, when) => {
+                let parts = [context, Some(self.content.as_str()), when];
+                std::borrow::Cow::Owned(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
             }
-            _ => std::borrow::Cow::Borrowed(&self.content),
         }
     }
 }
@@ -190,6 +379,31 @@ impl MemoryNode {
     /// Returns true if this memory has been invalidated.
     pub fn is_invalidated(&self) -> bool {
         self.valid_until.is_some()
+    }
+}
+
+/// The UTC day of a timestamp, as 2026-01-31.
+pub fn date_text(at: Timestamp) -> String {
+    // Days since the epoch to a calendar date (Howard Hinnant's algorithm).
+    let z = (at / 86_400_000_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Refuse a vector that would poison every comparison made with it: one with
+/// NaN or infinite values, or so large that its length is infinite.
+pub fn check_vector(v: &[f32]) -> MenteResult<()> {
+    if v.iter().map(|x| x * x).sum::<f32>().is_finite() {
+        Ok(())
+    } else {
+        Err(MenteError::InvalidEmbedding)
     }
 }
 
@@ -225,6 +439,74 @@ mod tests {
         assert_eq!(plain.indexed_text(), "x");
         assert_eq!(plain.context, None);
         assert_eq!(plain.with_context("").context, None);
+    }
+
+    fn said(by: &str, status: &str) -> MemoryNode {
+        use crate::provenance::{Speaker, Status};
+        let p = Provenance::new(SourceKind::Derived, AgentId::nil())
+            .with_origin(Speaker::parse(by), Status::parse(status));
+        MemoryNode::new(AgentId::nil(), MemoryType::Semantic, "x".into(), vec![1.0])
+            .with_provenance(p)
+    }
+
+    #[test]
+    fn a_note_names_the_speaker_only_when_it_is_not_the_user() {
+        for (by, status, note, settled) in [
+            ("user", "stated", None, true),
+            ("user", "", None, true),
+            ("", "stated", None, true),
+            ("", "", None, true),
+            ("user", "planned", None, false),
+            ("user", "rejected", None, false),
+            (
+                "assistant",
+                "suggested",
+                Some("said by the assistant"),
+                false,
+            ),
+            ("assistant", "", Some("said by the assistant"), false),
+            ("other", "quoted", Some("said by someone else"), false),
+            ("", "quoted", Some("said by someone else"), false),
+        ] {
+            let n = said(by, status);
+            assert_eq!(n.origin_note(), note, "{by} {status}");
+            assert_eq!(n.is_settled(), settled, "{by} {status}");
+        }
+        let old = MemoryNode::new(AgentId::nil(), MemoryType::Semantic, "x".into(), vec![1.0]);
+        assert_eq!(old.origin_note(), None, "unknown is never guessed");
+        assert!(old.same_origin(&said("user", "stated")));
+        assert!(!old.same_origin(&said("user", "planned")));
+        assert!(said("user", "planned").same_origin(&said("user", "planned")));
+        assert!(!said("other", "quoted").same_origin(&said("assistant", "suggested")));
+    }
+
+    #[test]
+    fn a_suggestion_never_replaces_what_was_said() {
+        let (user, plan) = (said("user", "stated"), said("user", "planned"));
+        let (idea, quote) = (said("assistant", "suggested"), said("other", "quoted"));
+        let unknown = said("", "");
+        for weak in [&idea, &quote] {
+            for firm in [&user, &plan, &unknown] {
+                assert!(!weak.may_replace(firm));
+                assert!(firm.may_replace(weak));
+            }
+        }
+        assert!(!plan.may_replace(&user));
+        assert!(user.may_replace(&plan) && plan.may_replace(&plan));
+        assert!(unknown.may_replace(&user) && user.may_replace(&unknown));
+        assert!(said("user", "rejected").may_replace(&user));
+    }
+
+    #[test]
+    fn dates_are_calendar_days() {
+        for (secs, day) in [
+            (0u64, "1970-01-01"),
+            (951_782_400, "2000-02-29"),
+            (1_770_000_000, "2026-02-02"),
+            (1_798_675_200, "2026-12-31"),
+        ] {
+            assert_eq!(date_text(secs * 1_000_000), day);
+        }
     }
 
     #[test]

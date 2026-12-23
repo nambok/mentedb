@@ -103,6 +103,13 @@ message Provenance {
     uint64 written_at = 5;
     // For a derived memory, the memories it was made from.
     repeated string derived_from = 6;
+    // Position of a conversation turn within its session, from 0.
+    optional uint64 position = 7;
+    // Whose word it is: user, assistant or other. Empty when not known.
+    string said_by = 8;
+    // How it was meant: stated, planned, suggested, quoted or rejected.
+    // Empty when not known.
+    string status = 9;
 }
 
 // Store
@@ -124,6 +131,22 @@ message StoreRequest {
     string session_id = 12;
     string source = 13;
     string source_ref = 14;
+    // When what the memory says happened or became true, in microseconds.
+    // Unset: valid_from, else the write time.
+    optional uint64 event_time = 15;
+    // When the memory would matter, a few short texts. A memory of how to act
+    // comes up in the situations it is for.
+    repeated string situations = 16;
+    // Whose word it is (user, assistant, other) and how it was meant (stated,
+    // planned, suggested, quoted, rejected). Empty when not known.
+    string said_by = 17;
+    string status = 18;
+    // Something to do later: the moment it is for in words, and the time from
+    // which it comes up. Either makes the memory one. After expires it stays
+    // quiet; unset, 30 days after due. Times are microseconds.
+    string when = 19;
+    optional uint64 due = 20;
+    optional uint64 expires = 21;
 }
 
 message StoreResponse {
@@ -156,6 +179,7 @@ message SearchRequest {
 
 message SearchResult {
     string id = 1;
+    // Cosine similarity to the query.
     float score = 2;
     // Unset for a memory written before provenance existed.
     optional Provenance provenance = 3;

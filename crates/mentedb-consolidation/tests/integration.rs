@@ -1,6 +1,6 @@
 use mentedb_consolidation::{
-    ArchivalDecision, ArchivalPipeline, ConsolidationEngine, DecayConfig, DecayEngine,
-    FactExtractor, ForgetEngine, ForgetRequest, MemoryCompressor,
+    ArchivalConfig, ArchivalDecision, ArchivalPipeline, ConsolidationEngine, DecayConfig,
+    DecayEngine, FactExtractor, ForgetEngine, ForgetRequest, MemoryCompressor,
 };
 use mentedb_core::MemoryNode;
 use mentedb_core::memory::MemoryType;
@@ -17,6 +17,7 @@ fn make_memory(content: &str, embedding: Vec<f32>) -> MemoryNode {
         memory_type: MemoryType::Episodic,
         context: None,
         provenance: None,
+        event_time: None,
         embedding,
         content: content.to_string(),
         created_at: 0,
@@ -29,6 +30,11 @@ fn make_memory(content: &str, embedding: Vec<f32>) -> MemoryNode {
         tags: Vec::new(),
         valid_from: None,
         valid_until: None,
+        passages: None,
+        situations: Vec::new(),
+        situation_vectors: None,
+        use_links: None,
+        intention: None,
     }
 }
 
@@ -122,7 +128,10 @@ fn test_full_pipeline() {
     }
 
     // 6. Evaluate archival
-    let pipeline = ArchivalPipeline::default();
+    let pipeline = ArchivalPipeline::new(ArchivalConfig {
+        remove_episodic: true,
+        ..Default::default()
+    });
     let decisions = pipeline.evaluate_batch(&memories, now);
     assert_eq!(decisions.len(), memories.len());
     // The third memory (very low salience, old, no access) should be archived or deleted

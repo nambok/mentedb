@@ -4,6 +4,7 @@
 //!
 //! - `POST /maintenance/decay`, `/maintenance/archive`, `/maintenance/consolidate`,
 //!   `/maintenance/sweep`: the rule based upkeep jobs, on demand.
+//! - `POST /maintenance/passages`: add the passages that memories are missing.
 //! - `POST /enrich`: the LLM enrichment pipeline (extraction, entity linking,
 //!   communities, user model).
 //! - `POST /documents`, `DELETE /documents/{document_id}`: load a long text as
@@ -167,6 +168,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/maintenance/decay", post(maintenance_decay))
         .route("/maintenance/archive", post(maintenance_archive))
         .route("/maintenance/consolidate", post(maintenance_consolidate))
+        .route("/maintenance/passages", post(maintenance_passages))
         .route("/maintenance/sweep", post(maintenance_sweep))
         .route("/enrich", post(enrich))
         .route("/documents", post(store_document))
@@ -287,6 +289,21 @@ async fn maintenance_archive(db: Db) -> Result<Json<Value>, ApiError> {
     })
     .await?;
     Ok(Json(with_database(&db.name, report)))
+}
+
+/// Give long memories that lack them the vectors of their passages. Costs
+/// embedding calls, so nothing runs it on its own.
+async fn maintenance_passages(db: Db) -> Result<Json<Value>, ApiError> {
+    let handle = db.handle.clone();
+    let changed = blocking("passages", move || {
+        let changed = handle
+            .add_missing_passages(&handle.memory_ids())
+            .map_err(internal("passages"))?;
+        handle.flush().map_err(internal("flush"))?;
+        Ok(changed)
+    })
+    .await?;
+    Ok(Json(json!({ "database": db.name, "changed": changed })))
 }
 
 /// Merge duplicates: first the paraphrase dedup pass (the newer restatement
@@ -577,8 +594,14 @@ async fn store_document(
                     tags: tags.clone(),
                     valid_from: None,
                     valid_until: None,
+                    event_time: None,
                     context: None,
                     provenance: Some(provenance.clone()),
+                    passages: None,
+                    situations: Vec::new(),
+                    situation_vectors: None,
+                    use_links: None,
+                    intention: None,
                 }
             })
             .collect();

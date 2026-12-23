@@ -176,16 +176,18 @@ impl Ord for Visit {
 
 /// The best k matches seen so far, ordered by decayed salience descending,
 /// ties by page ascending: the order the full path's stable sort over a
-/// page ordered scan produces.
+/// page ordered scan produces. With `newest_ties` the newer of a tie is first.
 struct TopK {
     k: usize,
-    items: Vec<(f32, PageId, ScoredMemory)>,
+    newest_ties: bool,
+    items: Vec<(f32, u64, ScoredMemory)>,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, newest_ties: bool) -> Self {
         Self {
             k,
+            newest_ties,
             items: Vec::new(),
         }
     }
@@ -200,14 +202,20 @@ impl TopK {
     }
 
     fn offer(&mut self, eff: f32, page: PageId, memory: MemoryNode) {
+        let tie = if self.newest_ties {
+            u64::MAX - memory.created_at
+        } else {
+            page.0
+        };
         let pos = self
             .items
-            .partition_point(|(e, p, _)| *e > eff || (*e == eff && p.0 < page.0));
+            .partition_point(|(e, t, _)| *e > eff || (*e == eff && *t < tie));
         if pos >= self.k {
             return;
         }
+        let score = if self.newest_ties { eff } else { 1.0 };
         self.items
-            .insert(pos, (eff, page, ScoredMemory { memory, score: 1.0 }));
+            .insert(pos, (eff, tie, ScoredMemory { memory, score }));
         self.items.truncate(self.k);
     }
 
@@ -265,6 +273,9 @@ impl MenteDb {
     /// in descending key order until the next key falls below the k-th
     /// result. Returns None (run the full path) when a matching memory's
     /// decayed salience is NaN, which the full path's sort leaves unordered.
+    ///
+    /// `newest_ties` is for queries that ask for no order: the newer of two
+    /// equally salient memories comes first, and the salience is the score.
     pub(crate) fn salience_top_k(
         &self,
         candidates: Option<&HashSet<MemoryId>>,
@@ -272,6 +283,7 @@ impl MenteDb {
         condition: Option<&Condition>,
         k: usize,
         now: u64,
+        newest_ties: bool,
     ) -> Option<Vec<ScoredMemory>> {
         if k == 0 {
             return Some(Vec::new());
@@ -300,7 +312,7 @@ impl MenteDb {
             }
         }
 
-        let mut top = TopK::new(k);
+        let mut top = TopK::new(k, newest_ties);
         unknown.sort_unstable_by_key(|(_, p)| p.0);
         for (id, page) in unknown {
             let Some(memory) = self.load_caching_bound(id, page) else {

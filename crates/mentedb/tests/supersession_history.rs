@@ -23,6 +23,12 @@ fn fact(agent: AgentId, content: &str, at: u64) -> MemoryNode {
     n
 }
 
+/// Said to replace what was known before.
+fn correction(mut n: MemoryNode) -> MemoryNode {
+    n.memory_type = MemoryType::Correction;
+    n
+}
+
 #[test]
 fn history_walks_the_supersession_chain() {
     let dir = tempfile::tempdir().unwrap();
@@ -30,15 +36,15 @@ fn history_walks_the_supersession_chain() {
     let agent = AgentId::new();
     let t = now_us();
 
-    // Three generations of the same fact; the value-update rule chains the
-    // supersessions at store time.
+    // Three generations of the same fact; each correction supersedes
+    // the one before it at store time.
     let v1 = fact(agent, "My phone number is 1111", t);
     let v1_id = v1.id;
     db.store(v1).unwrap();
-    let v2 = fact(agent, "My phone number is 2222", t + 1);
+    let v2 = correction(fact(agent, "My phone number is 2222", t + 1));
     let v2_id = v2.id;
     db.store(v2).unwrap();
-    let v3 = fact(agent, "My phone number is 3333", t + 2);
+    let v3 = correction(fact(agent, "My phone number is 3333", t + 2));
     let v3_id = v3.id;
     db.store(v3).unwrap();
 

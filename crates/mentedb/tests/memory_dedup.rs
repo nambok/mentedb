@@ -80,81 +80,52 @@ fn value_update_is_not_swallowed() {
     );
 }
 
+/// "I use next.js for the front end", then "now I use react for the front end":
+/// the question must be answered with the current value, whichever fact was
+/// stored first (enrichment can store the older turn's fact last). The older
+/// one stays until something that read both retires it.
 #[test]
-fn value_update_invalidates_the_stale_fact() {
-    // The reported production bug: "i use next.js for the front end" then
-    // "now i use react for the front end" left BOTH facts live, and recall
-    // kept answering with the stale one. The value sits mid sentence
-    // (wrapped by the shared "for the front end" tail), which the old
-    // prefix-only frame test could not see; and even when the rule fired it
-    // only created an edge, never invalidating the loser out of recall.
-    let dir = tempfile::tempdir().unwrap();
-    let db = MenteDb::open(dir.path()).unwrap();
-    let agent = AgentId::new();
-    let t = now_us();
-
-    let a = node(
-        agent,
-        "The user uses Next.js for the front end",
-        vec![1.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        t,
-    );
-    let a_id = a.id;
-    let b = node(
-        agent,
-        "The user uses React for the front end",
-        vec![1.0, 0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        t + 1,
-    );
-    let b_id = b.id;
-    db.store(a).unwrap();
-    db.store(b).unwrap();
-
-    let stale = db.get_memory(a_id).unwrap();
-    assert!(
-        stale.valid_until.is_some(),
-        "the older value must be invalidated so recall stops returning it"
-    );
-    let fresh = db.get_memory(b_id).unwrap();
-    assert!(fresh.valid_until.is_none(), "the newer value stays live");
-}
-
-#[test]
-fn value_update_resolves_against_store_order() {
-    // Async enrichment can store the OLDER turn's fact after the newer one.
-    // Resolution follows created_at (the turn's time), not arrival order, so
-    // the stale value loses whichever lands last.
-    let dir = tempfile::tempdir().unwrap();
-    let db = MenteDb::open(dir.path()).unwrap();
-    let agent = AgentId::new();
-    let t = now_us();
-
-    // The react fact carries the LATER timestamp but stores FIRST.
-    let b = node(
-        agent,
-        "The user uses React for the front end",
-        vec![1.0, 0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        t + 1,
-    );
-    let b_id = b.id;
-    let a = node(
-        agent,
-        "The user uses Next.js for the front end",
-        vec![1.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        t,
-    );
-    let a_id = a.id;
-    db.store(b).unwrap();
-    db.store(a).unwrap();
-
-    assert!(
-        db.get_memory(a_id).unwrap().valid_until.is_some(),
-        "the older turn's fact loses even when it stores last"
-    );
-    assert!(
-        db.get_memory(b_id).unwrap().valid_until.is_none(),
-        "the newer turn's fact survives arrival order inversion"
-    );
+fn the_newer_value_answers_first_in_either_store_order() {
+    for newer_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MenteDb::open(dir.path()).unwrap();
+        let agent = AgentId::new();
+        let t = now_us();
+        // The older fact is the closer match, so only its age puts it second.
+        let old = node(
+            agent,
+            "The user uses Next.js for the front end",
+            vec![1.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            t,
+        );
+        let new = node(
+            agent,
+            "The user uses React for the front end",
+            vec![1.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            t + 1,
+        );
+        let (old_id, new_id) = (old.id, new.id);
+        let mut both = [old, new];
+        if newer_first {
+            both.reverse();
+        }
+        for n in both {
+            db.store(n).unwrap();
+        }
+        let hits = db
+            .recall_hybrid_at(
+                &[1.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                Some("what does the user use for the front end"),
+                5,
+                t + 10,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let ids: Vec<MemoryId> = hits.iter().map(|h| h.0).collect();
+        assert_eq!(ids, [new_id, old_id], "newer stored first: {newer_first}");
+    }
 }
 
 #[test]

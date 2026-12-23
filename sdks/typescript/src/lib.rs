@@ -78,6 +78,39 @@ pub struct RecallResult {
 pub struct SearchResult {
     pub id: String,
     pub score: f64,
+    /// Cosine similarity to the query, the value to compare with a threshold.
+    pub similarity: Option<f64>,
+}
+
+fn search_results(hits: &[mentedb::RecallHit]) -> Vec<SearchResult> {
+    hits.iter()
+        .map(|h| SearchResult {
+            id: h.id.to_string(),
+            score: f64::from(h.score),
+            similarity: h.similarity.map(f64::from),
+        })
+        .collect()
+}
+
+/// Options of `searchHybrid`. Anything unset keeps the engine's default.
+#[napi(object)]
+#[derive(Default)]
+pub struct HybridSearchOptions {
+    /// Query text for the keyword side of the search.
+    pub query: Option<String>,
+    pub agent_id: Option<String>,
+    pub user_id: Option<String>,
+    pub tags: Option<Vec<String>>,
+    /// Weigh down memories of other projects.
+    pub project: Option<String>,
+    /// Recall what was known then, in microseconds since the Unix epoch.
+    pub as_of: Option<i64>,
+    /// False turns off the weak lift for turns beside a match.
+    pub context_boost: Option<bool>,
+    /// How much freshness and use count, 0 to 1.
+    pub salience_weight: Option<f64>,
+    /// Allow an empty result when nothing stands out.
+    pub may_abstain: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -88,12 +121,18 @@ pub struct SearchResult {
 #[napi(object)]
 pub struct JsProvenance {
     pub session_id: Option<String>,
+    /// Position of a conversation turn within its session, from 0.
+    pub position: Option<f64>,
     pub source: String,
     pub source_ref: Option<String>,
     pub written_by: String,
     /// Microseconds since the Unix epoch.
     pub written_at: f64,
     pub derived_from: Vec<String>,
+    /// Whose word it is: user, assistant or other.
+    pub said_by: Option<String>,
+    /// How it was meant: stated, planned, suggested, quoted or rejected.
+    pub status: Option<String>,
 }
 
 /// One stored memory.
@@ -106,18 +145,63 @@ pub struct JsMemory {
     pub tags: Vec<String>,
     /// Microseconds since the Unix epoch.
     pub created_at: f64,
+    /// When what it says happened or became true, if given.
+    pub event_time: Option<f64>,
+    /// When it would matter, as its writer put it.
+    pub situations: Vec<String>,
+    /// Set for something to do later.
+    pub intention: Option<JsIntention>,
     /// None for a memory written before provenance existed.
     pub provenance: Option<JsProvenance>,
+}
+
+/// When something is to be done and what became of it. Times are microseconds.
+#[napi(object)]
+pub struct JsIntention {
+    /// waiting, shown, moved, done, cancelled or expired.
+    pub state: String,
+    pub when: Option<String>,
+    pub due: Option<f64>,
+    pub expires: Option<f64>,
+    pub shown_count: u32,
+}
+
+fn memory_to_js(node: &MemoryNode) -> JsMemory {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    JsMemory {
+        id: node.id.to_string(),
+        content: node.content.clone(),
+        memory_type: format!("{:?}", node.memory_type).to_lowercase(),
+        agent_id: node.agent_id.to_string(),
+        tags: node.tags.clone(),
+        created_at: node.created_at as f64,
+        event_time: node.event_time.map(|v| v as f64),
+        situations: node.situations.clone(),
+        intention: node.intention.as_ref().map(|i| JsIntention {
+            state: i.state_at(now).as_str().to_string(),
+            when: i.when.clone(),
+            due: i.due.map(|v| v as f64),
+            expires: i.ends().map(|v| v as f64),
+            shown_count: i.shown_count,
+        }),
+        provenance: node.provenance.as_ref().map(provenance_to_js),
+    }
 }
 
 fn provenance_to_js(p: &mentedb::Provenance) -> JsProvenance {
     JsProvenance {
         session_id: p.session_id.clone(),
+        position: p.position.map(|v| v as f64),
         source: p.source.as_str().to_string(),
         source_ref: p.source_ref.clone(),
         written_by: p.written_by.to_string(),
         written_at: p.written_at as f64,
         derived_from: p.derived_from.iter().map(|id| id.to_string()).collect(),
+        said_by: p.said_by.clone().map(String::from),
+        status: p.status.clone().map(String::from),
     }
 }
 
@@ -233,6 +317,13 @@ impl MenteDB {
     /// Store a memory and return its UUID. `session_id`, `source` (chat,
     /// file, api, mcp, import, or another name; default api) and
     /// `source_ref` are recorded as its provenance on the first write.
+    /// `event_time` (microseconds) is when what it says happened or became
+    /// true; of two values of a fact the later one is current. `situations`
+    /// says when the memory would matter, in a few short texts. `said_by`
+    /// (user, assistant, other) is whose word it is and `status` (stated,
+    /// planned, suggested, quoted, rejected) how it was meant. `when` (a
+    /// moment, in words) or `due` (microseconds) make it something to do
+    /// later, until `expires`.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -245,8 +336,22 @@ impl MenteDB {
         session_id: Option<String>,
         source: Option<String>,
         source_ref: Option<String>,
+        event_time: Option<i64>,
+        situations: Option<Vec<String>>,
+        said_by: Option<String>,
+        status: Option<String>,
+        when: Option<String>,
+        due: Option<i64>,
+        expires: Option<i64>,
     ) -> Result<String> {
         let mt = parse_memory_type(&memory_type)?;
+        let unknown = |field: &str, v: &str| Error::from_reason(format!("unknown {field}: {v}"));
+        let said_by = said_by
+            .map(|v| mentedb::Speaker::parse(&v).ok_or_else(|| unknown("saidBy", &v)))
+            .transpose()?;
+        let status = status
+            .map(|v| mentedb::Status::parse(&v).ok_or_else(|| unknown("status", &v)))
+            .transpose()?;
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
 
         let aid = match agent_id {
@@ -258,6 +363,10 @@ impl MenteDB {
         if let Some(t) = tags {
             node.tags = t;
         }
+        node.situations = situations.unwrap_or_default();
+        let time = |t: Option<i64>| t.and_then(|v| u64::try_from(v).ok());
+        node.intention = mentedb::Intention::for_moment_or_time(when, time(due), time(expires));
+        node.event_time = event_time.and_then(|v| u64::try_from(v).ok());
         let kind = source
             .filter(|s| !s.is_empty())
             .map(|s| mentedb::SourceKind::parse(&s))
@@ -265,7 +374,8 @@ impl MenteDB {
         node.provenance = Some(
             mentedb::Provenance::new(kind, aid)
                 .with_session(session_id.unwrap_or_default())
-                .with_source_ref(source_ref.unwrap_or_default()),
+                .with_source_ref(source_ref.unwrap_or_default())
+                .with_origin(said_by, status),
         );
         let id = node.id;
 
@@ -273,20 +383,80 @@ impl MenteDB {
         Ok(id.to_string())
     }
 
+    /// Report what became of the memories shown for a prompt: the ids shown,
+    /// the reply, those known to have been used, and an embedding of the
+    /// reply. Memories one reply drew on bring each other along later. Returns
+    /// how many were counted as shown and as used.
+    #[napi]
+    pub fn record_outcome(
+        &self,
+        shown: Vec<String>,
+        reply: Option<String>,
+        used: Option<Vec<String>>,
+        reply_embedding: Option<Vec<f64>>,
+    ) -> Result<Vec<u32>> {
+        let ids = |of: Vec<String>| {
+            of.iter()
+                .map(|s| parse_uuid(s).map(MemoryId))
+                .collect::<Result<Vec<_>>>()
+        };
+        let (shown, used) = (ids(shown)?, ids(used.unwrap_or_default())?);
+        let embedding: Option<Vec<f32>> =
+            reply_embedding.map(|v| v.iter().map(|x| *x as f32).collect());
+        let (shown, used) = self
+            .inner
+            .record_outcome(&mentedb::InjectionOutcome {
+                shown: &shown,
+                used: &used,
+                reply: reply.as_deref(),
+                reply_embedding: embedding.as_deref(),
+            })
+            .map_err(mente_err)?;
+        Ok(vec![shown as u32, used as u32])
+    }
+
     /// One stored memory, with its provenance.
     #[napi]
     pub fn get_memory(&self, memory_id: String) -> Result<JsMemory> {
         let id = MemoryId(parse_uuid(&memory_id)?);
         let node = self.inner.get_memory(id).map_err(mente_err)?;
-        Ok(JsMemory {
-            id: node.id.to_string(),
-            content: node.content.clone(),
-            memory_type: format!("{:?}", node.memory_type).to_lowercase(),
-            agent_id: node.agent_id.to_string(),
-            tags: node.tags.clone(),
-            created_at: node.created_at as f64,
-            provenance: node.provenance.as_ref().map(provenance_to_js),
-        })
+        Ok(memory_to_js(&node))
+    }
+
+    /// The things to do later, open ones by their time and then the newest
+    /// first. With `closed`, those done, cancelled and expired follow.
+    #[napi]
+    pub fn intentions(
+        &self,
+        closed: Option<bool>,
+        agent_id: Option<String>,
+    ) -> Result<Vec<JsMemory>> {
+        let agent = agent_id.map(|s| parse_uuid(&s).map(AgentId)).transpose()?;
+        let found = self.inner.intentions(agent, None, closed.unwrap_or(false));
+        Ok(found.iter().map(memory_to_js).collect())
+    }
+
+    /// Say what became of something to do later: `state` is done, cancelled,
+    /// waiting (open again) or moved, which needs the new `when` or `due`.
+    #[napi]
+    pub fn change_intention(
+        &self,
+        memory_id: String,
+        state: String,
+        when: Option<String>,
+        due: Option<i64>,
+        situations: Option<Vec<String>>,
+    ) -> Result<JsMemory> {
+        let id = MemoryId(parse_uuid(&memory_id)?);
+        let due = due.and_then(|v| u64::try_from(v).ok());
+        let change =
+            mentedb::IntentionChange::from_words(&state, when, due, situations.unwrap_or_default())
+                .map_err(Error::from_reason)?;
+        let node = self
+            .inner
+            .change_intention(id, &change)
+            .map_err(mente_err)?;
+        Ok(memory_to_js(&node))
     }
 
     /// Ids of every memory written in `session_id`, from the index.
@@ -353,38 +523,55 @@ impl MenteDB {
     ) -> Result<Vec<SearchResult>> {
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
         let filter = provenance_filter(session_id, source);
-        let hits = if filter.is_empty() {
-            self.inner.recall_similar(&emb, k as usize)
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
-            self.inner.recall_hybrid_scoped_with(
-                &emb,
-                None,
-                k as usize,
-                now,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-                &mentedb::HybridOptions {
-                    provenance: Some(&filter),
+        let out = self
+            .inner
+            .recall_detailed(&mentedb::RecallRequest {
+                order: mentedb::RecallOrder::Similarity,
+                options: mentedb::HybridOptions {
+                    provenance: (!filter.is_empty()).then_some(&filter),
                     ..Default::default()
                 },
-            )
-        }
-        .map_err(mente_err)?;
-        Ok(hits
-            .into_iter()
-            .map(|(id, score)| SearchResult {
-                id: id.to_string(),
-                score: score as f64,
+                ..mentedb::RecallRequest::new(&emb, k as usize)
             })
-            .collect())
+            .map_err(mente_err)?;
+        Ok(search_results(&out.hits))
+    }
+
+    /// Vector and keyword search ranked by relevance. Each result has its
+    /// `score`, which orders this list, and its cosine `similarity`.
+    #[napi]
+    pub fn search_hybrid(
+        &self,
+        embedding: Vec<f64>,
+        k: u32,
+        options: Option<HybridSearchOptions>,
+    ) -> Result<Vec<SearchResult>> {
+        let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
+        let o = options.unwrap_or_default();
+        let agent = o.agent_id.as_deref().map(parse_uuid).transpose()?;
+        let user = o.user_id.as_deref().map(parse_uuid).transpose()?;
+        let tags: Vec<&str> = o.tags.iter().flatten().map(String::as_str).collect();
+        let out = self
+            .inner
+            .recall_detailed(&mentedb::RecallRequest {
+                query_text: o.query.as_deref(),
+                at: o.as_of.and_then(|v| u64::try_from(v).ok()),
+                tags: (!tags.is_empty()).then_some(tags.as_slice()),
+                agent: agent.map(AgentId),
+                user: user.map(mentedb_core::types::UserId),
+                current_project: o.project.as_deref(),
+                options: mentedb::HybridOptions {
+                    record_access: true,
+                    context_boost: (o.context_boost == Some(false))
+                        .then_some(mentedb::ContextBoostConfig::OFF),
+                    salience_weight: o.salience_weight.map(|w| w as f32),
+                    may_abstain: o.may_abstain.unwrap_or(false),
+                    ..Default::default()
+                },
+                ..mentedb::RecallRequest::new(&emb, k as usize)
+            })
+            .map_err(mente_err)?;
+        Ok(search_results(&out.hits))
     }
 
     /// Create a typed, weighted edge between two memories.
@@ -608,6 +795,17 @@ impl MenteDB {
     #[napi]
     pub fn close(&self) -> Result<()> {
         self.inner.close().map_err(mente_err)
+    }
+
+    /// Give long memories that lack them the vectors of their passages, so a
+    /// fact late in a long text is found by its meaning. Costs embedding
+    /// calls. Returns how many memories were changed.
+    #[napi]
+    pub fn add_missing_passages(&self) -> Result<u32> {
+        self.inner
+            .add_missing_passages(&self.inner.memory_ids())
+            .map(|n| n as u32)
+            .map_err(mente_err)
     }
 
     /// Check if enrichment is pending.

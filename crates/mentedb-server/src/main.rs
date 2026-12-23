@@ -891,6 +891,13 @@ fn comma_list(v: &str) -> Vec<String> {
 ///   (default `episodic`).
 /// - `MENTEDB_REFRESH_ACCESS_ON_SEARCH`: hybrid search hits refresh access
 ///   statistics (written at the next flush).
+/// - `MENTEDB_RECALL_SALIENCE_WEIGHT`: share of the ranking score taken by
+///   freshness and use, 0 to 1.
+/// - `MENTEDB_CONTEXT_BOOST`: multiplies the lift turns beside a match get;
+///   0 turns it off.
+/// - `MENTEDB_ABSTAIN`: whether context recall may return nothing relevant.
+/// - `MENTEDB_FORGET_OLD_TURNS`: whether the sweep forgets faded
+///   conversation memories.
 fn cognitive_config_from(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<mentedb::CognitiveConfig, String> {
@@ -927,6 +934,33 @@ fn cognitive_config_from(
     }
     if let Some(v) = get("MENTEDB_REFRESH_ACCESS_ON_SEARCH") {
         cfg.refresh_access_on_search = env_flag(&v);
+    }
+    let number = |name: &str| -> Result<Option<f32>, String> {
+        match get(name).filter(|v| !v.trim().is_empty()) {
+            None => Ok(None),
+            Some(v) => match v.trim().parse::<f32>() {
+                Ok(n) if n.is_finite() && n >= 0.0 => Ok(Some(n)),
+                _ => Err(format!("{name}: '{v}' is not a number of 0 or more")),
+            },
+        }
+    };
+    if let Some(w) = number("MENTEDB_RECALL_SALIENCE_WEIGHT")? {
+        if w > 1.0 {
+            return Err("MENTEDB_RECALL_SALIENCE_WEIGHT: must be between 0 and 1".into());
+        }
+        cfg.recall_salience_weight = w;
+    }
+    if let Some(strength) = number("MENTEDB_CONTEXT_BOOST")? {
+        let boost = &mut cfg.context_boost;
+        boost.neighbor_weight *= strength;
+        boost.session_weight *= strength;
+        boost.max_boost = (boost.max_boost * strength).min(1.0);
+    }
+    if let Some(v) = get("MENTEDB_ABSTAIN").filter(|v| !v.trim().is_empty()) {
+        cfg.abstention.enabled = env_flag(&v);
+    }
+    if let Some(v) = get("MENTEDB_FORGET_OLD_TURNS") {
+        cfg.archival_config.remove_episodic = env_flag(&v);
     }
     Ok(cfg)
 }
@@ -1077,6 +1111,22 @@ mod tests {
         assert_eq!(d.decay_exempt_tags, vec!["scope:always".to_string()]);
         assert_eq!(d.decay_exempt_attribute.as_deref(), Some("decay_exempt"));
         assert!(!d.refresh_access_on_search);
+        assert!(!d.archival_config.remove_episodic);
+        assert!(d.abstention.enabled);
+
+        let c = cfg_with(&[
+            ("MENTEDB_RECALL_SALIENCE_WEIGHT", "0.2"),
+            ("MENTEDB_CONTEXT_BOOST", "0"),
+            ("MENTEDB_ABSTAIN", "off"),
+            ("MENTEDB_FORGET_OLD_TURNS", "1"),
+        ])
+        .unwrap();
+        assert_eq!(c.recall_salience_weight, 0.2);
+        assert_eq!(c.context_boost.neighbor_weight, 0.0);
+        assert!(!c.abstention.enabled);
+        assert!(c.archival_config.remove_episodic);
+        assert!(cfg_with(&[("MENTEDB_RECALL_SALIENCE_WEIGHT", "2")]).is_err());
+        assert!(cfg_with(&[("MENTEDB_CONTEXT_BOOST", "-1")]).is_err());
 
         let c = cfg_with(&[
             ("MENTEDB_DECAY_EXEMPT_TAGS", "pinned, scope:always ,"),

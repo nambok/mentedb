@@ -500,7 +500,7 @@ Every time a memory is stored, the engine finds the 20 most similar existing mem
 | **0.6 – 0.85** | Related | Creates `Related` edge with similarity as weight |
 | **< 0.6** | No action | Memories are independent |
 
-When a memory is superseded (a value update, an LLM invalidation verdict, or a `Correction`), the engine also halves its confidence and propagates that drop to the memories that depend on it over `Caused` and `Supports` edges, damped per hop (0.9 and 0.5 of the change). `Contradicts` and `Supersedes` edges are not followed by default, so the winning memory is never lowered.
+When a memory is superseded (by an LLM verdict or a `Correction`), the engine also halves its confidence and propagates that drop to the memories that depend on it over `Caused` and `Supports` edges, damped per hop (0.9 and 0.5 of the change). `Contradicts` and `Supersedes` edges are not followed by default, so the winning memory is never lowered.
 
 ### Salience Decay (automatic on retrieval)
 
@@ -514,10 +514,31 @@ decayed = salience × 2^(-Δt / half_life) + boost × ln(1 + access_count)
 - **Access boost:** Frequently accessed memories resist decay
 - **Reinforcement:** Recalling a memory refreshes its decay clock (it counts as an access), so memories you keep using stay healthy
 - **Derive-on-read:** The decayed score is computed from the last-access time on every read, never re-persisted, so a memory decays with real elapsed time regardless of how often the sweep runs
-- **Retrieval blending:** Final score = 70% similarity + 30% decayed salience
+- **A tie breaker at recall:** Relevance ranks results and decayed salience only settles near ties: score = 95% relevance + 5% decayed salience (`recall_salience_weight`). A clearly better match stays above a clearly weaker one, however old it is
 - **Queries see the decayed value:** MQL `salience` filters and `ORDER BY salience` compare the current decayed salience, the same number shown as health, never the stored base
 - **Floor:** Memories never decay below 0.01
-- **Never destructive by decay:** Decay only reorders results. Curated (non-episodic) memories are demoted but never deleted; only stale, low-salience episodic memories are archived
+- **Never destructive by decay:** Decay only reorders results. Nothing is deleted by default. Set `archival_config.remove_episodic` (server: `MENTEDB_FORGET_OLD_TURNS=1`) to let the sweep forget old, faded conversation memories
+
+### How recall ranks
+
+1. Vector similarity and keyword match are fused into a relevance from 0 to 1, by how strong each match is rather than by its rank.
+2. A turn beside a strong match, or in the same session, gets a small lift (`context_boost`, at most 0.15, three turns per session). Memories without a session are unaffected.
+3. Decayed salience settles near ties.
+4. When two memories state different values of one fact, the newer comes first. Newer means the later `event_time`: when it was true or happened, if you give one, else when it was stored.
+
+`recall_detailed` returns each hit's ranking `score` and its true cosine `similarity`. Use the similarity, never the score, for a threshold.
+
+Long memories are found by any part of them. A text over 768 bytes gets a vector for each passage of about 512 bytes as well as one for the whole, and comes back once, as similar as its closest passage. Set `CognitiveConfig::passages` to change the sizes, or `max` to 0 to turn it off. `add_missing_passages` does the same for memories stored by earlier versions.
+
+A rule can say when it matters. Give it three to five messages someone might send at such a moment: `MemoryNode::with_situations(["we need a currency field on invoices this sprint", "marketing wants a gift flag on every purchase", "can you put the tax number on customer records?"])` lets "add new columns as nullable first" come up for prompts that share no words with it. With three or more it also stays out of most prompts that only sound similar. The writer supplies the texts; the engine makes no model call. Set `CognitiveConfig::situations` to change how easily a rule wakes, or `max_per_memory` to 0 to turn it off.
+
+A memory can be something to do later: `MemoryNode::with_intention(Intention::when("the 2.4 release is out"))` or `Intention::due(time)`, with situations that show the moment has come. It comes up in context at its time or moment, is then marked shown, and comes up again next time until `change_intention` says it is done, cancelled or moved. `MenteDb::intentions` lists what is open.
+
+A model that keeps its context need not be sent a memory twice. Pass the ids it has seen as `InjectionQuery::exclude_ids`, keep `version_in_view` of each, and `MenteDb::corrections` names those that were edited, replaced or removed since, with what holds now.
+
+Memories used together bring each other along. Pass the reply, or the ids it used, to `record_outcome`: after two replies that drew on the same two memories, finding one brings the other. Being found by the same search teaches nothing, and a memory used with everything is linked to nothing. Set `CognitiveConfig::use_links` to change it, or `enabled` to false to turn it off.
+
+Context recall (`recall_for_injection`, `process_turn`) may find nothing relevant. The bar follows the size of the store: with n memories, a match must be more similar than the best of n unrelated ones would be by chance, or share the query's words. Direct searches always return their best matches unless `may_abstain` is set.
 
 ### Memory Consolidation (on-demand)
 
@@ -529,7 +550,8 @@ let candidates = db.find_consolidation_candidates(2, 0.8)?;
 
 // Merge a cluster into a single Semantic memory
 let consolidated_id = db.consolidate_cluster(&memory_ids)?;
-// Source memories are invalidated (not deleted) with Derived edges
+// Conversation memories stay recallable next to the summary, linked by
+// Derived edges. Other sources are invalidated, never deleted.
 ```
 
 Eligibility: Episodic type, > 24 hours old, accessed > 2 times.
@@ -781,7 +803,9 @@ Every memory records where it came from when it is first written: the
 session, the kind of source (`chat`, `file`, `api`, `mcp`, `import`,
 `derived`), a reference into it (a file path, a URL, a message id), the
 writing agent, the write time, and for a derived memory the memories it was
-made from. No later write or update can change it. Session and source are
+made from. It can also say whose word the memory is and whether it was stated,
+planned, suggested, quoted or turned down, so a suggestion can be told from
+something the user said. No later write or update can change it. Session and source are
 indexed, so filtering by them costs O(matches).
 
 ```rust

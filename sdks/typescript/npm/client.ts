@@ -1,13 +1,16 @@
 import {
   MemoryType,
   EdgeType,
+  type OutcomeOptions,
   type StoreOptions,
   type RecallResult,
   type SearchResult,
+  type HybridSearchOptions,
   type ProcessTurnResult,
   type IngestResult,
   type ErasureReceipt,
   type SessionErasureReceipt,
+  type IntentionChange,
   type Memory,
   type ProvenanceFilter,
 } from './types';
@@ -116,6 +119,13 @@ export class MenteDB {
       sessionId,
       source,
       sourceRef,
+      eventTime,
+      situations,
+      saidBy,
+      status,
+      when,
+      due,
+      expires,
     } = options;
     return this.native.store(
       content,
@@ -126,7 +136,51 @@ export class MenteDB {
       sessionId ?? null,
       source ?? null,
       sourceRef ?? null,
+      eventTime ?? null,
+      situations ?? null,
+      saidBy ?? null,
+      status ?? null,
+      when ?? null,
+      due ?? null,
+      expires ?? null,
     );
+  }
+
+  /**
+   * The things to do later: open ones by their time, then the newest first.
+   * With `closed`, those done, cancelled and expired follow.
+   */
+  intentions(closed = false, agentId?: string): Memory[] {
+    return this.native.intentions(closed, agentId ?? null);
+  }
+
+  /**
+   * Say what became of something to do later. `moved` needs the new `when` or
+   * `due`. Being shown is not being done: until then it comes up again.
+   */
+  changeIntention(memoryId: string, change: IntentionChange): Memory {
+    return this.native.changeIntention(
+      memoryId,
+      change.state,
+      change.when ?? null,
+      change.due ?? null,
+      change.situations ?? null,
+    );
+  }
+
+  /**
+   * Report what became of the memories shown for a prompt. Memories one reply
+   * drew on, more than once, bring each other along in later searches. Returns
+   * how many were counted as shown and as used.
+   */
+  recordOutcome(options: OutcomeOptions): { shown: number; used: number } {
+    const [shown, used] = this.native.recordOutcome(
+      options.shown,
+      options.reply ?? null,
+      options.used ?? null,
+      options.replyEmbedding ?? null,
+    );
+    return { shown, used };
   }
 
   /** One stored memory with its provenance. Throws when the id is unknown. */
@@ -150,6 +204,19 @@ export class MenteDB {
    */
   search(embedding: number[], k: number = 10, filter: ProvenanceFilter = {}): SearchResult[] {
     return this.native.search(embedding, k, filter.sessionId ?? null, filter.source ?? null);
+  }
+
+  /**
+   * Vector and keyword search ranked by relevance. `score` orders the
+   * results; `similarity` is the cosine, the value to compare with a
+   * threshold.
+   */
+  searchHybrid(
+    embedding: number[],
+    k: number = 10,
+    options: HybridSearchOptions = {},
+  ): SearchResult[] {
+    return this.native.searchHybrid(embedding, k, options);
   }
 
   /** Create a typed, weighted edge between two memories. */

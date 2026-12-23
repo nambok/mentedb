@@ -126,15 +126,16 @@ mentedb-server --data-dir ./data --embedding-provider candle
 
 ### Contradictions: supersede or flag
 
-When a new memory contradicts an older one (the same sentence with a changed
-value, like "my favorite coffee is a cortado" then "... a flat white", or an
-LLM verdict that one fact replaces the other), the engine resolves it at write
-time. `MENTEDB_CONTRADICTION_POLICY` picks how:
+A memory contradicts an older one when it is stored with the `correction` type,
+or when an LLM has read both and says that one replaces the other. Two facts
+that only share their wording ("my friend Ana works at the hospital", then the
+same about Ben) can both be true, so both stay, and recall puts the newer one
+first. `MENTEDB_CONTRADICTION_POLICY` picks what a contradiction does:
 
 - `supersede` (default): the older memory is closed. Its `valid_until` is set,
   a `supersedes` edge links the two, and recall serves only the newer one.
 - `flag`: both memories stay valid and recallable, and a `contradicts` edge
-  links them. Use this when your application wants to show the conflict to a
+  links them, also when only their wording matches. Use this when your application wants to show the conflict to a
   person or an agent and let it decide.
 
 Memories stored with the explicit `correction` type always supersede, under
@@ -188,9 +189,9 @@ order:
 
 | Job | What it does |
 |-----|--------------|
-| Consolidation | Merges near-duplicate memories into one richer memory (sources kept, linked). |
-| Decay | Ages salience so old, unused memories rank lower over time. |
-| Archival | Forgets cold memories flagged for deletion (capped per sweep). |
+| Consolidation | Merges near-duplicate memories into one richer memory (sources kept, linked; conversation memories stay recallable). |
+| Decay | Ages salience, which settles near ties in recall. |
+| Archival | Nothing by default. With `MENTEDB_FORGET_OLD_TURNS=1`, forgets conversation memories that are old, faded and unused (capped per sweep). |
 | Cache eviction | Clears stale speculative pre-assembly cache entries. |
 | Topic labels | With an LLM configured, gives recent conversation topics a stable label. |
 
@@ -218,9 +219,8 @@ per database endpoint instead:
 0 2 * * *  mentedb-server maintenance --data-dir /var/lib/mentedb
 ```
 
-**If you never run it:** duplicates pile up, stale facts keep getting recalled,
-and old low-value memories never decay, recall quality degrades over time. Don't
-skip it.
+**If you never run it:** duplicates pile up and recall quality degrades over
+time. Don't skip it.
 
 **It does not stall live traffic.** Consolidation and archival read every
 memory of a database, which on a large database on network storage takes
@@ -497,7 +497,8 @@ server at startup. To pass the key inline (for example from a secret store),
 set `MENTEDB_JWT_PUBLIC_KEY` to the PEM text, or to the base64 of the DER
 encoded public key (`openssl pkey -in signing.pem -pubout -outform DER | base64`),
 instead of `MENTEDB_JWT_PUBLIC_KEY_FILE`; setting both is a startup error. `MENTEDB_JWT_ISSUER` and `MENTEDB_JWT_AUDIENCE` apply to
-shared secret tokens too; when unset, `iss` and `aud` are not checked.
+shared secret tokens too, and a token without the claim is refused. Tokens from
+`/v1/auth/token` carry both. When unset, `iss` and `aud` are not checked.
 
 Minting a scoped token, here in Python with PyJWT (`pip install pyjwt cryptography`):
 
@@ -775,6 +776,10 @@ Command line flags, where they exist, win over the variable, except for
 | `MENTEDB_DECAY_EXEMPT_TAGS` | | `scope:always` | Comma separated tags whose memories never fade or archive (replaces the default) |
 | `MENTEDB_DECAY_EXEMPT_ATTRIBUTE` | | `decay_exempt` | Attribute that exempts a memory when boolean `true`; empty turns it off |
 | `MENTEDB_REFRESH_ACCESS_ON_SEARCH` | | off | Search hits refresh `accessed_at` and `access_count`, written at the next flush |
+| `MENTEDB_RECALL_SALIENCE_WEIGHT` | | `0.05` | Share of the recall score taken by freshness and use, `0` to `1`; the rest is relevance |
+| `MENTEDB_CONTEXT_BOOST` | | `1` | Multiplies the small lift turns beside a match get; `0` turns it off |
+| `MENTEDB_ABSTAIN` | | on | Whether context recall may return nothing relevant; `off` always returns the best matches |
+| `MENTEDB_FORGET_OLD_TURNS` | | off | Let the sweep forget old, faded, unused conversation memories |
 | `MENTEDB_ENRICH_COPY_ATTRIBUTES` | | unset | Comma separated attributes derived memories copy from their sources |
 | `MENTEDB_ENRICH_CANDIDATE_TYPES` | | `episodic` | Comma separated memory types enrichment reads |
 | `MENTEDB_ENRICH_WORKERS` | | `1` | Threads in the enrichment pool, and runs at once |

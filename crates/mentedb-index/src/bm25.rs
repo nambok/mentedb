@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use mentedb_core::error::{MenteError, MenteResult};
 use mentedb_core::types::MemoryId;
 
+use crate::owners::{OwnerIndex, OwnerView, Scope};
+
 /// BM25 tuning parameters.
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
@@ -37,6 +39,68 @@ const STOP_WORDS: &[&str] = &[
 struct PostingList {
     /// (memory_id, term_frequency) pairs
     entries: Vec<(MemoryId, u32)>,
+}
+
+/// How well one document matches a query by its words, see
+/// [`Bm25Index::evidence`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeywordEvidence {
+    /// Share of the query's total term weight (rare terms weigh more) the
+    /// document holds, in `[0, 1]`.
+    pub coverage: f32,
+    /// Distinct query terms the document holds.
+    pub matched_terms: usize,
+    /// How many documents would be expected to match this well by chance.
+    /// Grows with the number of documents, so it accounts for store size.
+    pub expected_by_chance: f32,
+}
+
+/// The words of one query, weighed by the documents its caller sees (see
+/// [`Bm25Index::weigh`]).
+#[derive(Debug, Clone, Default)]
+pub struct QueryTerms {
+    terms: Vec<Term>,
+    docs: usize,
+    average_words: f32,
+}
+
+#[derive(Debug, Clone)]
+struct Term {
+    word: String,
+    /// How often the query repeats it.
+    times: u32,
+    /// Documents seen that hold it.
+    held_by: usize,
+    idf: f32,
+}
+
+impl QueryTerms {
+    /// The score of a document of average length holding every query term
+    /// once. Terms no document contains count too, so a query that matches
+    /// only on its least telling word scores well below this.
+    pub fn ideal_score(&self) -> f32 {
+        self.terms.iter().map(|t| t.idf * t.times as f32).sum()
+    }
+
+    /// The share of the weight of these words that `text` holds, in `[0, 1]`,
+    /// and how many of them it holds.
+    pub fn held_by(&self, text: &str) -> (f32, usize) {
+        let words: std::collections::HashSet<String> =
+            Bm25Index::tokenize(text).into_iter().collect();
+        let held: Vec<f32> = self
+            .terms
+            .iter()
+            .filter(|t| words.contains(&t.word))
+            .map(|t| t.idf)
+            .collect();
+        let all: f32 = self.terms.iter().map(|t| t.idf).sum();
+        (held.iter().sum::<f32>() / all.max(f32::EPSILON), held.len())
+    }
+
+    /// The distinct words of the query that count, in order.
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        self.terms.iter().map(|t| t.word.as_str())
+    }
 }
 
 /// BM25 full-text search index.
@@ -158,9 +222,64 @@ impl Bm25Index {
         self.inner.write().remove_doc(id);
     }
 
+    /// Length in words of an indexed document.
+    pub fn words(&self, id: MemoryId) -> Option<u32> {
+        self.inner.read().doc_lengths.get(&id).copied()
+    }
+
+    /// Weigh the words of `query` by the documents `view` sees, so that what
+    /// others stored changes neither how rare a word counts as nor how long an
+    /// average document is.
+    pub fn weigh(&self, query: &str, view: &OwnerView<'_>) -> QueryTerms {
+        let mut terms: Vec<Term> = Vec::new();
+        for word in Self::tokenize(query) {
+            match terms.iter_mut().find(|t| t.word == word) {
+                Some(t) => t.times += 1,
+                None => terms.push(Term {
+                    word,
+                    times: 1,
+                    held_by: 0,
+                    idf: 0.0,
+                }),
+            }
+        }
+        let inner = self.inner.read();
+        let (docs, words) = if view.is_open() {
+            (inner.doc_count as usize, inner.total_length)
+        } else {
+            let totals = view.totals();
+            (totals.texts, totals.words)
+        };
+        for t in &mut terms {
+            let held = inner
+                .inverted
+                .get(&t.word)
+                .map_or(&[][..], |p| &p.entries[..]);
+            t.held_by = if view.is_open() {
+                held.len()
+            } else {
+                held.iter().filter(|(id, _)| view.sees(*id)).count()
+            };
+            // log((N - df + 0.5) / (df + 0.5) + 1), highest for a word no
+            // document holds.
+            let (n, df) = (docs.max(t.held_by) as f32, t.held_by as f32);
+            t.idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+        }
+        QueryTerms {
+            terms,
+            docs,
+            average_words: words as f32 / docs.max(1) as f32,
+        }
+    }
+
     /// Search for documents matching the query, returning top-k by BM25 score.
     pub fn search(&self, query: &str, k: usize) -> Vec<(MemoryId, f32)> {
-        self.search_impl(query, k, None)
+        let owners = OwnerIndex::default();
+        self.matches(
+            &self.weigh(query, &owners.view(Scope::default())),
+            k,
+            |_| true,
+        )
     }
 
     /// BM25 search restricted to a pre-filtered candidate set.
@@ -170,67 +289,87 @@ impl Bm25Index {
         k: usize,
         candidates: &std::collections::HashSet<MemoryId>,
     ) -> Vec<(MemoryId, f32)> {
-        self.search_impl(query, k, Some(candidates))
+        let owners = OwnerIndex::default();
+        self.matches(
+            &self.weigh(query, &owners.view(Scope::default())),
+            k,
+            |id| candidates.contains(&id),
+        )
     }
 
-    fn search_impl(
+    /// The `k` best matches of a weighed query among the documents `accept`
+    /// admits.
+    pub fn matches(
         &self,
-        query: &str,
+        query: &QueryTerms,
         k: usize,
-        candidates: Option<&std::collections::HashSet<MemoryId>>,
+        accept: impl Fn(MemoryId) -> bool,
     ) -> Vec<(MemoryId, f32)> {
         if k == 0 {
             return Vec::new();
         }
-
-        let query_tokens = Self::tokenize(query);
-        if query_tokens.is_empty() {
-            return Vec::new();
-        }
-
         let inner = self.inner.read();
-
-        if inner.doc_count == 0 {
-            return Vec::new();
-        }
-
-        let avgdl = inner.total_length as f32 / inner.doc_count as f32;
-        let n = inner.doc_count as f32;
-
-        // Accumulate BM25 scores per document
+        let average = query.average_words.max(f32::EPSILON);
         let mut scores: HashMap<MemoryId, f32> = HashMap::new();
-
-        for token in &query_tokens {
-            if let Some(posting) = inner.inverted.get(token.as_str()) {
-                // IDF: log((N - df + 0.5) / (df + 0.5) + 1)
-                let df = posting.entries.len() as f32;
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-
-                for &(doc_id, tf) in &posting.entries {
-                    // Skip if not in candidate set
-                    if let Some(cands) = candidates
-                        && !cands.contains(&doc_id)
-                    {
-                        continue;
-                    }
-                    let dl = inner.doc_lengths.get(&doc_id).copied().unwrap_or(1) as f32;
-                    let tf_f = tf as f32;
-
-                    // BM25 score for this term in this document
-                    let numerator = tf_f * (BM25_K1 + 1.0);
-                    let denominator = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl);
-                    let term_score = idf * numerator / denominator;
-
-                    *scores.entry(doc_id).or_insert(0.0) += term_score;
+        for term in &query.terms {
+            let Some(posting) = inner.inverted.get(&term.word) else {
+                continue;
+            };
+            for &(doc_id, tf) in &posting.entries {
+                if !accept(doc_id) {
+                    continue;
                 }
+                let dl = inner.doc_lengths.get(&doc_id).copied().unwrap_or(1) as f32;
+                let tf = tf as f32;
+                let score = term.idf * tf * (BM25_K1 + 1.0)
+                    / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / average));
+                *scores.entry(doc_id).or_insert(0.0) += score * term.times as f32;
             }
         }
-
-        // Sort by score descending, take top k
         let mut results: Vec<(MemoryId, f32)> = scores.into_iter().collect();
-        results.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         results.truncate(k);
         results
+    }
+
+    /// How strongly each of `ids` matches a weighed query by its words alone.
+    pub fn evidence(
+        &self,
+        query: &QueryTerms,
+        ids: &[MemoryId],
+    ) -> Vec<(MemoryId, KeywordEvidence)> {
+        let terms = &query.terms;
+        let total: f32 = terms.iter().map(|t| t.idf).sum();
+        if total <= 0.0 {
+            return Vec::new();
+        }
+        let docs = query.docs.max(1) as f64;
+        let inner = self.inner.read();
+        ids.iter()
+            .filter_map(|id| {
+                let held = inner.doc_terms.get(id)?;
+                let matched: Vec<&Term> = terms.iter().filter(|t| held.contains(&t.word)).collect();
+                if matched.is_empty() {
+                    return None;
+                }
+                let covered: f32 = matched.iter().map(|t| t.idf).sum();
+                // Documents expected to hold this many of the query's terms
+                // if terms were spread independently.
+                let mut expected = docs;
+                for (i, t) in matched.iter().enumerate() {
+                    expected *=
+                        (t.held_by as f64 / docs) * (terms.len() - i) as f64 / (i + 1) as f64;
+                }
+                Some((
+                    *id,
+                    KeywordEvidence {
+                        coverage: covered / total,
+                        matched_terms: matched.len(),
+                        expected_by_chance: expected as f32,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Returns the number of indexed documents.

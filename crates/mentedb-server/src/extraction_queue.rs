@@ -118,8 +118,17 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             tags: memory.tags.clone(),
             valid_from: None,
             valid_until: None,
+            event_time: None,
             context: None,
-            provenance: Some(provenance.clone()),
+            provenance: Some({
+                let (said_by, status) = memory.origin();
+                provenance.clone().with_origin(said_by, status)
+            }),
+            passages: None,
+            situations: Vec::new(),
+            situation_vectors: None,
+            use_links: None,
+            intention: None,
         };
         match req.db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored += 1,

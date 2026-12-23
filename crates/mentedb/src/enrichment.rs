@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use mentedb_cognitive::llm::{CognitiveLlmService, LlmJudge};
 use mentedb_core::MemoryNode;
 use mentedb_core::memory::MemoryType;
+use mentedb_core::provenance::{Provenance, SourceKind};
 use mentedb_core::types::{AgentId, UserId};
 use mentedb_embedding::provider::EmbeddingProvider;
 use mentedb_extraction::{ExtractionConfig, ExtractionPipeline, HttpExtractionProvider};
@@ -102,128 +103,124 @@ pub async fn run_enrichment<J: LlmJudge>(
                 };
                 let pipeline = ExtractionPipeline::new(http_provider, pipeline_cfg);
 
-                let batches = batch_conversations(&candidates, 10);
+                let batches = batch_conversations(&candidates, BATCH_MEMORIES);
 
                 for (batch_idx, batch) in batches.iter().enumerate() {
-                    let conversation = batch
-                        .iter()
-                        .map(|m| m.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n---\n");
-
                     let source_ids: Vec<mentedb_core::types::MemoryId> =
                         batch.iter().map(|m| m.id).collect();
 
                     // Get existing memories for dedup, scoped to this (user,
                     // agent) pair (plus global) so dedup never compares against
-                    // another owner's data on either axis.
-                    let existing: Vec<MemoryNode> = if let Ok(Some(emb)) = db.embed_text(
-                        mentedb_core::text::truncate_on_char_boundary(&conversation, 500),
-                    ) {
-                        let now_us = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
+                    // another owner's data on either axis. Looked up per turn,
+                    // so facts from every part of the batch find their match.
+                    let mut existing: Vec<MemoryNode> = Vec::new();
+                    let per_turn = (BATCH_NEIGHBORS / batch.len().max(1)).max(3);
+                    for turn in batch {
+                        for (id, _) in db
+                            .nearest(&turn.embedding, per_turn, Some(agent), Some(user))
                             .unwrap_or_default()
-                            .as_micros() as u64;
-                        db.recall_hybrid_scoped_at_mode(
-                            &emb,
-                            None,
-                            30,
-                            now_us,
-                            None,
-                            false,
-                            None,
-                            Some(agent),
-                            Some(user),
-                            None,
-                        )
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|(id, _)| db.get_memory(id).ok())
-                        .collect()
-                    } else {
-                        Vec::new()
-                    };
-
-                    match pipeline.process(&conversation, &existing, embedder).await {
-                        Ok(extraction_result) => {
-                            result.duplicates_skipped += extraction_result.stats.rejected_duplicate;
-                            result.contradictions_found +=
-                                extraction_result.stats.contradictions_found;
-
-                            let mut nodes = Vec::new();
-                            for mem in extraction_result
-                                .to_store
-                                .iter()
-                                .chain(extraction_result.contradictions.iter().map(|(m, _)| m))
+                        {
+                            if !existing.iter().any(|m| m.id == id)
+                                && let Ok(node) = db.get_memory(id)
                             {
-                                let mem_type =
-                                    mentedb_extraction::map_extraction_type_to_memory_type(
-                                        &mem.memory_type,
-                                    );
-                                let embedding = match embedder.embed(&mem.content) {
-                                    Ok(e) => e,
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "enrichment: embedding failed");
-                                        continue;
-                                    }
-                                };
-                                let mut node = MemoryNode::new(
-                                    agent,
-                                    mem_type,
-                                    mem.content.clone(),
-                                    embedding,
-                                )
-                                .with_user_id(user);
-                                node.tags = mem.tags.clone();
-                                node.confidence = mem.confidence;
-                                nodes.push(node);
-                            }
-
-                            // Build entity nodes
-                            for entity in &extraction_result.entities {
-                                let content = entity.to_content();
-                                let embedding_text = entity.embedding_key();
-                                let embedding = match embedder.embed(&embedding_text) {
-                                    Ok(e) => e,
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "enrichment: entity embedding failed");
-                                        continue;
-                                    }
-                                };
-                                let mut node = MemoryNode::new(
-                                    agent,
-                                    MemoryType::Semantic,
-                                    content,
-                                    embedding,
-                                )
-                                .with_user_id(user);
-                                let name_lower = entity.name.to_lowercase();
-                                node.tags.push(format!("entity:{}", name_lower));
-                                node.tags
-                                    .push(format!("entity_type:{}", entity.entity_type));
-                                if let Some(cat) = entity.attributes.get("category") {
-                                    for c in
-                                        cat.split(',').map(|s| s.trim()).filter(|s| !s.is_empty())
-                                    {
-                                        node.tags.push(format!("category:{}", c.to_lowercase()));
-                                    }
-                                }
-                                nodes.push(node);
-                                result.entities_extracted += 1;
-                            }
-
-                            match db.store_enrichment_memories(nodes, &source_ids) {
-                                Ok((stored, edges)) => {
-                                    result.memories_stored += stored;
-                                    result.edges_created += edges;
-                                }
-                                Err(e) => {
-                                    tracing::error!(batch = batch_idx, error = %e, "enrichment: failed to store batch");
-                                }
+                                existing.push(node);
                             }
                         }
-                        Err(e) => {
-                            tracing::error!(batch = batch_idx, error = %e, "enrichment: extraction failed");
+                    }
+
+                    let turns: Vec<&str> = batch.iter().map(|m| m.content.as_str()).collect();
+                    for window in extraction_windows(&turns, enrichment_config.max_extraction_bytes)
+                    {
+                        match pipeline.process(&window, &existing, embedder).await {
+                            Ok(extraction_result) => {
+                                result.duplicates_skipped +=
+                                    extraction_result.stats.rejected_duplicate;
+                                result.contradictions_found +=
+                                    extraction_result.stats.contradictions_found;
+
+                                let mut nodes = Vec::new();
+                                for mem in extraction_result
+                                    .to_store
+                                    .iter()
+                                    .chain(extraction_result.contradictions.iter().map(|(m, _)| m))
+                                {
+                                    let mem_type =
+                                        mentedb_extraction::map_extraction_type_to_memory_type(
+                                            &mem.memory_type,
+                                        );
+                                    let embedding = match embedder.embed(&mem.content) {
+                                        Ok(e) => e,
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "enrichment: embedding failed");
+                                            continue;
+                                        }
+                                    };
+                                    let mut node = MemoryNode::new(
+                                        agent,
+                                        mem_type,
+                                        mem.content.clone(),
+                                        embedding,
+                                    )
+                                    .with_user_id(user);
+                                    node.tags = mem.tags.clone();
+                                    node.confidence = mem.confidence;
+                                    let (said_by, status) = mem.origin();
+                                    node.provenance = Some(
+                                        Provenance::new(SourceKind::Derived, agent)
+                                            .with_origin(said_by, status),
+                                    );
+                                    nodes.push(node);
+                                }
+
+                                // Build entity nodes
+                                for entity in &extraction_result.entities {
+                                    let content = entity.to_content();
+                                    let embedding_text = entity.embedding_key();
+                                    let embedding = match embedder.embed(&embedding_text) {
+                                        Ok(e) => e,
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "enrichment: entity embedding failed");
+                                            continue;
+                                        }
+                                    };
+                                    let mut node = MemoryNode::new(
+                                        agent,
+                                        MemoryType::Semantic,
+                                        content,
+                                        embedding,
+                                    )
+                                    .with_user_id(user);
+                                    let name_lower = entity.name.to_lowercase();
+                                    node.tags.push(format!("entity:{}", name_lower));
+                                    node.tags
+                                        .push(format!("entity_type:{}", entity.entity_type));
+                                    if let Some(cat) = entity.attributes.get("category") {
+                                        for c in cat
+                                            .split(',')
+                                            .map(|s| s.trim())
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            node.tags
+                                                .push(format!("category:{}", c.to_lowercase()));
+                                        }
+                                    }
+                                    nodes.push(node);
+                                    result.entities_extracted += 1;
+                                }
+
+                                match db.store_enrichment_memories(nodes, &source_ids) {
+                                    Ok((stored, edges)) => {
+                                        result.memories_stored += stored;
+                                        result.edges_created += edges;
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(batch = batch_idx, error = %e, "enrichment: failed to store batch");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!(batch = batch_idx, error = %e, "enrichment: extraction failed");
+                            }
                         }
                     }
                 }
@@ -449,6 +446,42 @@ async fn run_user_model<J: LlmJudge>(
     }
 }
 
+/// Memories read together. A turn is two memories, so this is ten exchanges.
+const BATCH_MEMORIES: usize = 20;
+/// Stored memories compared with one batch for duplicates.
+const BATCH_NEIGHBORS: usize = 30;
+
+/// Join turns into texts of at most `max_bytes` for the extraction model,
+/// losing nothing. Turns stay whole where they fit. One that does not is cut,
+/// and every piece says again who was speaking, so the middle of a reply is
+/// never read as something the user said.
+fn extraction_windows(turns: &[&str], max_bytes: usize) -> Vec<String> {
+    const BETWEEN: &str = "\n---\n";
+    let mut windows: Vec<String> = Vec::new();
+    let mut add = |piece: String| match windows.last_mut() {
+        Some(w) if w.len() + BETWEEN.len() + piece.len() <= max_bytes => {
+            w.push_str(BETWEEN);
+            w.push_str(&piece);
+        }
+        _ => windows.push(piece),
+    };
+    for turn in turns {
+        if turn.len() <= max_bytes {
+            add((*turn).to_string());
+            continue;
+        }
+        let speaker = ["User: ", "Assistant: "]
+            .into_iter()
+            .find(|s| turn.starts_with(s))
+            .unwrap_or_default();
+        let room = max_bytes.saturating_sub(speaker.len()).max(1);
+        for piece in mentedb_core::text::split_windows(&turn[speaker.len()..], room) {
+            add(format!("{speaker}{piece}"));
+        }
+    }
+    windows
+}
+
 /// Split memories into batches.
 fn batch_conversations(memories: &[MemoryNode], batch_size: usize) -> Vec<Vec<MemoryNode>> {
     memories
@@ -527,4 +560,35 @@ fn consolidate_merge_groups(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::extraction_windows;
+
+    #[test]
+    fn a_cut_reply_still_says_who_was_speaking_and_loses_nothing() {
+        let reply = format!("Assistant: {}", "you could move to Oslo and. ".repeat(40));
+        let turns = [
+            "User: where should I live?",
+            reply.as_str(),
+            "User: no idea",
+        ];
+        let windows = extraction_windows(&turns, 200);
+        assert!(windows.len() > 3);
+        assert!(windows.iter().all(|w| w.len() <= 200));
+        assert!(
+            windows
+                .iter()
+                .flat_map(|w| w.split("\n---\n"))
+                .all(|p| p.starts_with("User: ") || p.starts_with("Assistant: "))
+        );
+        let said: String = windows
+            .iter()
+            .flat_map(|w| w.split("\n---\n"))
+            .filter_map(|p| p.strip_prefix("Assistant: "))
+            .collect();
+        assert_eq!(said, reply["Assistant: ".len()..]);
+        assert_eq!(extraction_windows(&["User: a", "User: b"], 200).len(), 1);
+    }
 }

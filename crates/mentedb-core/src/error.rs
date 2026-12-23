@@ -40,6 +40,10 @@ pub enum MenteError {
         expected: usize,
     },
 
+    /// A vector holds values no similarity can be computed from.
+    #[error("invalid embedding: its values or its length are not finite numbers")]
+    InvalidEmbedding,
+
     /// The agent does not have permission to access the memory space.
     #[error("permission denied: agent {agent_id} cannot access space {space_id}")]
     PermissionDenied {

@@ -4,6 +4,7 @@
 //!
 //! - [`MemoryNode`]: The atomic unit of knowledge with embeddings, metadata, and tags
 //! - [`Provenance`]: Where a memory came from, recorded once at write time
+//! - [`Intention`]: Something to do later, and what has become of it
 //! - [`MemoryEdge`]: Typed, weighted relationships between memories
 //! - [`MemoryTier`]: Cognitive inspired storage hierarchy
 //! - [`MenteError`]: Unified error type for the workspace
@@ -18,15 +19,18 @@ pub mod conflict;
 pub mod edge;
 pub mod error;
 pub mod event;
+pub mod intention;
 pub mod limits;
 pub mod memory;
 pub mod metrics;
 pub mod mvcc;
+pub mod passages;
 pub mod provenance;
 pub mod space;
 pub mod text;
 pub mod tier;
 pub mod types;
+pub mod use_links;
 
 pub use agent::{Agent, AgentRegistry};
 pub use config::MenteConfig;
@@ -34,10 +38,13 @@ pub use conflict::{Conflict, ConflictResolver, ConflictVersion, Resolution};
 pub use edge::MemoryEdge;
 pub use error::MenteError;
 pub use event::{EventBus, MenteEvent};
+pub use intention::{Intention, IntentionChange, IntentionState};
 pub use limits::{ResourceLimits, ResourceTracker};
 pub use memory::MemoryNode;
 pub use metrics::Metrics;
 pub use mvcc::{Version, VersionStore};
-pub use provenance::{Provenance, SourceKind};
+pub use passages::Passages;
+pub use provenance::{Provenance, SourceKind, Speaker, Status};
 pub use space::{MemorySpace, Permission, SpaceManager};
 pub use tier::MemoryTier;
+pub use use_links::{UseLinks, UsePartner};

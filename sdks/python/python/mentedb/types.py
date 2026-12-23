@@ -40,9 +40,10 @@ class RecallResult:
 class SearchResult:
     """A single vector similarity search hit."""
 
-    def __init__(self, id: str, score: float):
+    def __init__(self, id: str, score: float, similarity: float | None = None):
         self.id = id
         self.score = score
+        self.similarity = similarity
 
     def __repr__(self) -> str:
         return f"SearchResult(id='{self.id}', score={self.score:.4f})"

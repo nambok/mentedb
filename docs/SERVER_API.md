@@ -30,7 +30,7 @@ on every `POST`.
 ## Conventions
 
 - **Times** are Unix timestamps in **microseconds** (`created_at`, `as_of`,
-  `valid_from`, `valid_until`, `time_range`).
+  `valid_from`, `valid_until`, `event_time`, `time_range`).
 - **IDs** (memory, agent, user, space, document) are UUID strings.
 - **Memory types**: `episodic`, `semantic`, `procedural`, `antipattern` (also
   accepted as `anti_pattern`), `reasoning`, `correction`. Case does not matter.
@@ -64,8 +64,13 @@ Endpoints that return a memory use this shape. Some add fields such as
   "space_id": "00000000-0000-0000-0000-000000000000",
   "valid_from": null,
   "valid_until": null,
+  "event_time": null,
   "attributes": {},
-  "tags": ["preferences"]
+  "tags": ["preferences"],
+  "situations": [],
+  "intention": null,
+  "date": "2025-10-18",
+  "note": null
 }
 ```
 
@@ -73,7 +78,44 @@ The embedding vector is left out: it is large and rarely useful to a caller.
 `GET /memories/{id}` and `GET /memories` include it as `embedding` when asked
 with `?fields=embedding`. `valid_until` is set once a memory has been closed
 (superseded, consolidated, or patched), and such a memory is left out of
-current results.
+current results. `event_time` is when what the memory says happened or became
+true, when the writer gave one. Of two values of the same fact, the one with
+the later event time (else `valid_from`, else `created_at`) is the current one.
+
+`situations` says when the memory would matter, in up to eight short texts
+written by whoever stores it. Write three to five messages someone might send
+at such a moment: `"we need a currency field on invoices this sprint"` for a
+rule about adding columns. Several examples work much better than one
+description of the moment. They do two things. A memory comes up in context for
+a prompt that is close to one of them, even if it shares no words with the
+memory. And a `procedural` or `antipattern` memory with at least three stays out
+of that context otherwise, unless the prompt says nearly what the memory says.
+Direct searches always look at both the memory and its situations. Do not
+reword the memory itself: that makes it harder to find in context.
+
+`intention` is set for something to do later, such as "Rotate the signing key"
+once the release is out:
+
+```json
+{
+  "state": "waiting",
+  "when": "the 2.4 release is out",
+  "due": null,
+  "expires": null,
+  "shown_count": 0,
+  "last_shown": null,
+  "changed_at": null
+}
+```
+
+`when` is the moment it is for, in words, and `due` a time. With a `when`,
+`situations` hold messages someone might send once that moment has come; the
+words of `when` are used if there are none. It comes up in
+[context](#post-context) at that moment, or with the first prompt after `due`,
+and then its `state` is `shown`. It stays open until somebody
+[says](#post-memoriesidintention) that it is `done` or `cancelled`, or until
+`expires`, 30 days after `due` unless given. Direct searches still find a closed
+one, and `state` says so.
 
 ## Databases and URL layout
 
@@ -438,6 +480,8 @@ Store one memory. Write.
 | `salience` | number | no | `0.5` | |
 | `confidence` | number | no | `1.0` | |
 | `valid_from`, `valid_until` | number | no | none | Microseconds. |
+| `situations` | array of strings | no | `[]` | When the memory would matter. See [the memory object](#the-memory-object). At most eight are kept. |
+| `intention` | object | no | none | Makes it something to do later: `when`, `due`, `expires`. Times are microseconds or text such as `2026-01-31T09:30:00Z`. Needs a `when`, a `due` or `situations`. |
 
 `201`:
 
@@ -524,6 +568,7 @@ at least one must be present.
 |-------|------|---------|
 | `attributes` | object | Merged into the memory's attributes: listed keys are set, others kept. |
 | `tags` | array of strings | Replaces the tags. The tag index follows. |
+| `situations` | array of strings | Replaces when the memory would matter. `[]` removes it. |
 | `valid_until` | number or `null` | Closes the validity window at this time (microseconds), or reopens it with `null`. |
 
 ```bash
@@ -551,6 +596,7 @@ the old one.
 | `attributes` | object | `{}` | |
 | `tags` | array of strings | `[]` | |
 | `embedding` | array of numbers | embedded by the server | |
+| `situations` | array of strings | the old memory's | When it would matter. |
 
 The new memory keeps the old one's agent, user and space.
 
@@ -566,9 +612,31 @@ The new memory keeps the old one's agent, user and space.
 belongs to another agent, `409` when the replacement duplicates an existing
 memory (nothing is stored or closed).
 
+### `POST /memories/{id}/intention`
+
+Say what became of something to do later. Write. Returns the memory.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `state` | string | `done`, `cancelled`, `moved`, or `waiting` to open it again. |
+| `when`, `due` | string, time | For `moved`: the new moment or time. They replace both old ones. |
+| `situations` | array of strings | For `moved`: messages someone might send at the new moment. |
+
+`400` when the memory is not something to do later.
+
+### `GET /intentions`
+
+The things to do later that are open: by their time, then the newest first.
+Read. `?closed=true` adds those done, cancelled and expired. Optional `agent_id`
+and `user_id`.
+
+```json
+{ "database": "default", "intentions": [ { "id": "...", "content": "Rotate the signing key", "intention": { "state": "waiting", ... }, ... } ] }
+```
+
 ### `DELETE /memories/{id}`
 
-Forget one memory. Write.
+Forget one memory. Write. Either half of a conversation turn removes the turn.
 
 ```json
 { "status": "deleted" }
@@ -635,11 +703,17 @@ erased), `409` when the cascade would pass `max_cascade`. See
 
 `POST /memories` and each item of `POST /memories/batch` accept a
 `provenance` object, `{"session_id": "...", "source": "chat", "source_ref":
-"msg-42"}`, all optional; a top level `session_id` is a shorthand. `source`
-defaults to `api`. It is recorded on the first write and never changed. Every
+"msg-42", "said_by": "assistant", "status": "suggested"}`, all optional; a top
+level `session_id` is a shorthand. `source` defaults to `api`. `said_by` is
+`user`, `assistant` or `other`, `status` is `stated`, `planned`, `suggested`,
+`quoted` or `rejected`; any other value is a `400`. It is recorded on the first write and never changed. Every
 memory read returns `"provenance": {"session_id", "source", "source_ref",
-"written_by", "written_at", "derived_from"}`, or null for a memory written
-before provenance existed. `GET /memories` takes `session_id` and `source`
+"written_by", "written_at", "derived_from", "said_by", "status"}`, or null for a memory written
+before provenance existed. Next to it, `date` is the day the memory speaks of
+(`2026-01-31`) and `note` says who said it when that was not the user
+("said by the assistant", "said by someone else"), else null. In the context of a
+turn, `earlier` is the version of the fact the memory replaced: its `id`,
+`content`, `date` and `until`, the day the newer one took over, else null. `GET /memories` takes `session_id` and `source`
 query parameters, and `POST /search/hybrid` takes `session_id` and `source`
 body fields, both resolved through the index. See [PROVENANCE.md](PROVENANCE.md).
 
@@ -681,13 +755,17 @@ Nearest neighbors by vector. Read (allowed for read only tokens).
 | `embedding` | array of numbers | | Query vector. |
 | `query` | string | | Text the server embeds, used when `embedding` is absent. |
 | `k` | number | `10` | Results. |
+| `agent_id` | UUID | the token's agent | Limit to this agent's memories plus shared ones. Must match a token bound to an agent. |
+| `user_id` | UUID | none | Limit to this user's memories plus shared ones. |
 
 One of `embedding` or `query` is required. A text query on a server without an
 embedder is `400`.
 
 ```json
-{ "results": [ { "id": "...", "score": 0.83 } ] }
+{ "results": [ { "id": "...", "score": 0.83, "similarity": 0.83 } ] }
 ```
+
+`score` is the cosine similarity.
 
 ### `POST /search/hybrid`
 
@@ -708,7 +786,10 @@ optionally scoped. Read.
 | `project` | string | none | Current project. Memories tagged `scope:project:<other>` rank lower; they are not hidden. |
 | `mmr_lambda` | number | server setting | Diversity weight for this request, `0` to `1`. `1` turns the pass off; lower values trade relevance for variety so near duplicates do not fill the results. |
 | `rerank` | bool | `false` | Reorder the candidates with the built in lexical reranker (query term overlap blended with the first pass score). Needs `query` text. |
-| `relevance_first` | bool | `false` | Choose the top `k` on relevance alone, then let decayed salience order just those. By default decayed salience is blended in before the cut, so a faded but relevant memory can lose its place to a fresher, weaker one. |
+| `relevance_first` | bool | `false` | Choose the top `k` on relevance alone, then let decayed salience order just those. By default decayed salience is blended in before the cut, with a weight small enough to settle only near ties. |
+| `salience_weight` | number | server setting (`0.05`) | Share of the score taken by decayed salience, `0` to `1`. |
+| `context_boost` | bool or object | server setting | `false` turns off the small lift for turns beside a match. An object sets it: `neighbor_weight` (`0.10`), `session_weight` (`0.05`), `max_boost` (`0.15`), `expand_top` (`3`), `max_per_session` (`3`). |
+| `may_abstain` | bool | `false` | Return nothing when no memory stands out from what unrelated ones would score. |
 
 One of `query` or `embedding` is required. When the server runs with
 `MENTEDB_REFRESH_ACCESS_ON_SEARCH` on, the returned memories count as accessed
@@ -718,11 +799,15 @@ One of `query` or `embedding` is required. When the server runs with
 {
   "database": "alice",
   "as_of": 1760745600000000,
-  "results": [ { "id": "...", "content": "...", "score": 0.031, ... } ]
+  "results": [ { "id": "...", "content": "...", "score": 0.93, "similarity": 0.71, "relevance": 0.96, "context_boost": 0.0, ... } ],
+  "abstained": false
 }
 ```
 
-Each result is a [memory object](#the-memory-object) plus `score`.
+Each result is a [memory object](#the-memory-object) plus `score`, which orders
+this result list, `similarity`, the cosine to the query and the only value to
+compare with a threshold, `relevance` and `context_boost`. `abstained` is true
+when `may_abstain` left the list empty.
 
 ### `POST /context`
 
@@ -738,6 +823,8 @@ each with its score and the reason it was picked. Read.
 | `session_id` | string | none | |
 | `project` | string | none | Current project. |
 | `exclude_ids` | array of UUIDs | `[]` | Memories to leave out, for example ones already in the prompt. |
+| `in_view` | array of objects | `[]` | Memories the model has in front of it, each with its `id` and the `version` it was returned with. They are left out too, and those that changed since are named under `corrections`. |
+| `message` | string | none | What the user just said, when the query holds more than that, such as the turn before. Things to do later come up by it alone. |
 | `agent_id` | UUID | the token's agent | |
 | `user_id` | UUID | none | |
 
@@ -745,13 +832,53 @@ each with its score and the reason it was picked. Read.
 {
   "database": "alice",
   "memories": [
-    { "id": "...", "content": "Always answer in Portuguese", "score": 1.0, "reason": "pinned", ... },
+    { "id": "...", "content": "Always answer in Portuguese", "score": 1.0, "reason": "pinned", "version": "8d1c0e6fa2b94377", ... },
     { "id": "...", "content": "...", "score": 0.42, "reason": "relevant", ... }
+  ],
+  "omitted_pins": [ { "id": "...", "reason": "too_many" } ],
+  "abstained": false,
+  "corrections": [
+    { "id": "...", "change": "replaced", "version": "...", "now": { "id": "...", "content": "...", "version": "...", ... } }
   ]
 }
 ```
 
-`reason` is `pinned`, `relevant` or `mode_rule`.
+`reason` is `pinned`, `relevant`, `mode_rule`, or `situation` for a memory
+whose [`situations`](#the-memory-object) the prompt matches. Something to do
+later has `due` when its time has come and `moment` when the prompt is close to
+the moment it is for. A prompt about the same thing at another moment can be
+that close too, so tell the model to leave it out if the moment has not come. Pins are limited to 30 and
+8000 characters, the ones a person pinned first. `omitted_pins` names every pin
+left out and why: `too_many`, `too_large`, or `not_current` (expired or
+replaced). `abstained` is true when nothing relevant was found and only pins
+and rules, if any, are returned.
+
+`corrections` tell what a model was shown that no longer holds. `change` is
+`edited`, `replaced`, `ended` (nothing took its place) or `removed`, and `now` is
+the memory that holds, or null. Keep the `version` given there for the old id,
+and add the id and version of `now`, so that each change is told once. When the
+model loses its context, start with an empty list again.
+
+### `POST /context/outcome`
+
+Tell the engine what became of the memories it gave for a prompt. Write.
+Memories that one reply drew on belong together a little more; after two such
+replies, a search that finds one of them can bring the other.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `shown` | array of UUIDs | The memories the model was given. |
+| `reply` | string | What it answered. A shown memory counts as used when the reply holds most of its telling words. |
+| `used` | array of UUIDs | The memories known to have been used, when the caller knows. |
+
+Send `shown` or `used`, or both. Being shown together teaches nothing by
+itself.
+
+```json
+{ "database": "default", "shown": 4, "used": 2 }
+```
+
+`404` when a memory does not exist, `403` when it belongs to another agent.
 
 ### `POST /recall`
 
@@ -764,6 +891,9 @@ Run an MQL query and get an assembled context window. Read.
 ```json
 { "context": "...", "total_tokens": 212, "memory_count": 4 }
 ```
+
+Optional `agent_id` and `user_id` limit the query to that owner's memories plus
+shared ones. With a token bound to an agent it always runs for that agent.
 
 `context` is the formatted context text. An MQL parse error is `500`.
 
@@ -810,7 +940,9 @@ curl -X POST http://localhost:6677/v1/recall_for_action \
 The full per turn pipeline in one call: embed the message, recall context,
 store the turn, extract and reconcile facts. Write. Delta serving (only what
 changed since the agent's last turn) is tracked per database and agent across
-requests.
+requests. The user's message and the assistant's reply are stored as two
+memories, tagged `role:user` and `role:assistant`: `stored_ids` holds both, and
+`episodic_id` is the user's.
 
 | Field | Type | Required | Meaning |
 |-------|------|----------|---------|
@@ -821,7 +953,7 @@ requests.
 | `session_id` | string | no | |
 | `agent_id` | UUID | no | Must match a token bound to an agent. |
 | `user_id` | UUID | no | |
-| `store` | bool | no (`true`) | `false` runs only the read half: recall, pain warnings and the delta. Nothing is written to the database. The response then has `"stored": false`, empty `stored_ids`, `null` `episodic_id`, and no extraction counts. |
+| `store` | bool | no (`true`) | `false` runs only the read half: recall, pain warnings and the delta. Nothing is written to the database. The response then has `"stored": false`, empty `stored_ids`, `null` `episodic_id`, and no extraction counts, and it adds `pinned_ids`, `omitted_pins` and `abstained` as in [`POST /context`](#post-context). |
 
 ```bash
 curl -X POST http://localhost:6677/v1/process_turn \
@@ -834,7 +966,7 @@ curl -X POST http://localhost:6677/v1/process_turn \
   "ok": true,
   "stored": true,
   "context": [
-    { "id": "...", "content": "...", "memory_type": "semantic", "relevance_score": 0.71, "created_at": 1760745600000000 }
+    { "id": "...", "content": "...", "memory_type": "semantic", "relevance_score": 0.71, "created_at": 1760745600000000, "date": "2025-10-18", "note": null, "earlier": null }
   ],
   "cache_hit": false,
   "stored_ids": ["..."],
@@ -1116,7 +1248,8 @@ what the engine reports.
 ### `POST /maintenance/archive`
 
 Evaluates every memory and forgets the ones flagged for deletion, capped per
-run. Memories flagged for archiving or consolidation are only counted.
+run. Nothing is flagged unless the server runs with
+`MENTEDB_FORGET_OLD_TURNS=1`. Memories flagged for archiving or consolidation are only counted.
 
 ```json
 {
@@ -1134,7 +1267,8 @@ run. Memories flagged for archiving or consolidation are only counted.
 ### `POST /maintenance/consolidate`
 
 Folds paraphrased restatements into the older memory, then merges clusters of
-near duplicates into one memory with the sources invalidated and linked.
+near duplicates into one memory linked to its sources. Conversation memories
+stay recallable; other sources are invalidated.
 
 ```json
 {
@@ -1143,6 +1277,17 @@ near duplicates into one memory with the sources invalidated and linked.
   "clusters_found": 2,
   "clusters_consolidated": 2
 }
+```
+
+### `POST /maintenance/passages`
+
+Gives long memories that lack them the vectors of their passages, so a fact
+late in a long text is found by its meaning. Memories stored by an earlier
+version lack them, and so do those stored while the embedder failed halfway.
+Costs embedding calls. Safe to repeat.
+
+```json
+{ "database": "alice", "changed": 17 }
 ```
 
 ### `POST /maintenance/sweep`
@@ -1389,6 +1534,8 @@ auth is on. Send text frames as JSON:
 ```json
 { "type": "query", "data": "RECALL memories WHERE tag = \"preferences\" LIMIT 5" }
 ```
+
+A token bound to an agent queries that agent's memories plus shared ones.
 
 The reply is `{"type": "result", "data": {"context": "...", "total_tokens": 120, "memory_count": 3}}`,
 or `{"type": "error", "data": "..."}`. A `{"type": "token", "data": ...}`

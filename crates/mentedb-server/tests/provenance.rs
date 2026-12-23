@@ -112,7 +112,8 @@ async fn store_returns_and_filters_provenance() {
             "agent_id": AGENT,
             "memory_type": "semantic",
             "content": "the user is planning a trip to Kyoto in April",
-            "provenance": { "session_id": "s1", "source": "chat", "source_ref": "msg-42" },
+            "provenance": { "session_id": "s1", "source": "chat", "source_ref": "msg-42",
+                "said_by": "assistant", "status": "suggested" },
         }),
         &token,
     )
@@ -147,6 +148,10 @@ async fn store_returns_and_filters_provenance() {
     assert_eq!(m["provenance"]["source_ref"], "msg-42");
     assert_eq!(m["provenance"]["written_by"], AGENT);
     assert!(m["provenance"]["written_at"].as_u64().unwrap() > 0);
+    assert_eq!(m["provenance"]["said_by"], "assistant");
+    assert_eq!(m["provenance"]["status"], "suggested");
+    assert_eq!(m["note"], "said by the assistant");
+    assert_eq!(m["date"].as_str().unwrap().len(), 10);
     assert_eq!(m["provenance"]["derived_from"], json!([]));
     let m = get(&app, &api_id, &token).await;
     assert_eq!(m["provenance"]["source"], "api");
@@ -195,6 +200,18 @@ async fn store_returns_and_filters_provenance() {
         Some(json!({
             "agent_id": AGENT, "memory_type": "semantic", "content": "x",
             "provenance": { "session_id": 7 },
+        })),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/memories",
+        Some(json!({
+            "agent_id": AGENT, "memory_type": "semantic", "content": "x",
+            "provenance": { "said_by": "nobody" },
         })),
         &token,
     )

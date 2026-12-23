@@ -99,8 +99,18 @@ class MenteDB:
         session_id: str | None = None,
         source: str | None = None,
         source_ref: str | None = None,
+        event_time: int | None = None,
+        situations: list[str] | None = None,
+        said_by: str | None = None,
+        status: str | None = None,
+        when: str | None = None,
+        due: int | None = None,
+        expires: int | None = None,
     ) -> str:
         """Store a memory and return its UUID.
+
+        Without ``agent_id`` the memory belongs to no agent and every agent
+        sees it. Pass one to keep it private to that agent.
 
         Optionally set created_at (microsecond timestamp) to place the memory
         at a specific point in time for temporal filtering.
@@ -110,13 +120,85 @@ class MenteDB:
         file path, URL or message id) are recorded as the memory's provenance
         when it is first written, and never change afterwards. See
         docs/PROVENANCE.md.
+
+        ``event_time`` (microsecond timestamp) is when what the memory says
+        happened or became true, when that differs from when it is stored. Of
+        two values of the same fact, the one with the later event time is the
+        current one.
+
+        ``situations`` says when the memory would matter, best as
+        three to five messages someone might send at such a moment, like "we
+        need a currency field on invoices this sprint". A rule then comes up in ``recall_for_injection`` in the
+        situations it is for, even when they share no words with it, and stays
+        out of the way otherwise.
+
+        ``said_by`` (``user``, ``assistant`` or ``other``) is whose word it is
+        and ``status`` (``stated``, ``planned``, ``suggested``, ``quoted`` or
+        ``rejected``) how it was meant. Leave out what is not known.
+
+        ``when`` or ``due`` make it something to do later, see
+        :meth:`intentions`. ``when`` is the moment it is for in words, like
+        "the release is out"; ``situations`` then are messages someone might
+        send once it has come. ``due`` is a time in microseconds. It comes up
+        in ``recall_for_injection`` at that moment or from that time on, until
+        it is marked done or cancelled, or until ``expires`` (30 days after
+        ``due`` when left out).
         """
         if isinstance(memory_type, MemoryType):
             memory_type = memory_type.value
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
-            session_id, source, source_ref,
+            session_id, source, source_ref, event_time, situations,
+            said_by, status, when, due, expires,
         )
+
+    def intentions(self, closed: bool = False, agent_id: str | None = None) -> list[dict]:
+        """The things to do later: open ones by their time, then the newest
+        first. With ``closed``, those done, cancelled and expired follow."""
+        return self._db.intentions(closed, agent_id)
+
+    def change_intention(
+        self,
+        memory_id: str,
+        state: str,
+        when: str | None = None,
+        due: int | None = None,
+        situations: list[str] | None = None,
+    ) -> dict:
+        """Say what became of something to do later.
+
+        ``state`` is ``done``, ``cancelled``, ``waiting`` (open again) or
+        ``moved``, which needs the new ``when`` or ``due``. Being shown is not
+        being done: until one of these is said it comes up again.
+        """
+        return self._db.change_intention(memory_id, state, when, due, situations)
+
+    def corrections(self, in_view: dict[str, str], agent_id: str | None = None) -> list[dict]:
+        """Which memories in front of a model say something else now.
+
+        ``in_view`` maps the id of each memory shown to the ``version`` that
+        ``recall_for_injection`` returned with it. Each result has ``id``,
+        ``change`` (``edited``, ``replaced``, ``ended`` or ``removed``),
+        ``version`` (keep it instead, and the change is told once) and ``now``,
+        the memory that holds, or None.
+        """
+        return self._db.corrections(in_view, agent_id)
+
+    def record_outcome(
+        self,
+        shown: list[str],
+        reply: str | None = None,
+        used: list[str] | None = None,
+    ) -> tuple[int, int]:
+        """Report what became of the memories shown for a prompt.
+
+        ``shown`` are the ids the model was given, ``reply`` is what it
+        answered and ``used`` the ids known to have been used, if any.
+        Memories that one reply drew on, more than once, bring each other
+        along in later searches. Returns how many were counted as shown and
+        as used.
+        """
+        return self._db.record_outcome(shown, reply, used)
 
     def recall(self, query: str):
         """Recall memories using an MQL query string."""
@@ -145,13 +227,25 @@ class MenteDB:
 
     def recall_for_injection(self, query: str, k: int = 8,
                              agent_id: str | None = None,
-                             query_embedding: list[float] | None = None) -> list[dict]:
+                             query_embedding: list[float] | None = None,
+                             report: bool = False,
+                             exclude_ids: list[str] | None = None) -> list[dict] | dict:
         """Injection ready context for a turn: relevance, pins, mode rules.
 
         The same selection get_injection_context serves in production, with
-        content, reason (relevant, pinned, mode_rule), score, and tags.
+        content, reason (relevant, pinned, mode_rule, situation, or due and
+        moment for something to do later), score, tags, and the version to
+        keep for :meth:`corrections`. ``exclude_ids`` are left out: what the
+        model has in front of it already.
+
+        With ``report=True`` returns a dict: ``items`` (that list),
+        ``omitted_pins`` (pinned memories left out because they expired or
+        went over the limits, with the reason) and ``abstained`` (True when no
+        memory stood out from unrelated ones).
         """
-        return self._db.recall_for_injection(query, k, agent_id, query_embedding)
+        return self._db.recall_for_injection(
+            query, k, agent_id, query_embedding, report, exclude_ids,
+        )
 
     def recall_for_action(self, trigger: str, agent_id: str | None = None,
                           k: int = 6) -> list[dict]:
@@ -198,6 +292,26 @@ class MenteDB:
         """
         return self._db.search_text(query, k, tags, after, before, session_id, source)
 
+    def search_hybrid(self, query: str, k: int = 10,
+                      query_embedding: list[float] | None = None,
+                      agent_id: str | None = None, user_id: str | None = None,
+                      tags: list[str] | None = None, project: str | None = None,
+                      as_of: int | None = None, context_boost: bool | None = None,
+                      salience_weight: float | None = None, may_abstain: bool = False):
+        """Vector and keyword search ranked by relevance.
+
+        Each result has ``score`` (orders this result list) and ``similarity``
+        (the cosine, the value to compare with a threshold). ``as_of`` recalls
+        what was known at that microsecond timestamp. ``context_boost=False``
+        turns off the weak lift for turns beside a match, ``salience_weight``
+        (0 to 1) sets how much freshness and use count, and ``may_abstain``
+        allows an empty result when nothing stands out.
+        """
+        return self._db.search_hybrid(
+            query, k, query_embedding, agent_id, user_id, tags, project, as_of,
+            context_boost, salience_weight, may_abstain,
+        )
+
     def search_multi(self, queries: list[str], k: int = 10, tags: list[str] | None = None,
                      before: int | None = None):
         """Multi-query search with Reciprocal Rank Fusion.
@@ -224,8 +338,8 @@ class MenteDB:
         """Retrieve a single memory by its UUID.
 
         The dict includes ``provenance``: ``session_id``, ``source``,
-        ``source_ref``, ``written_by``, ``written_at`` and ``derived_from``, or
-        None for a memory written before provenance existed.
+        ``source_ref``, ``written_by``, ``written_at``, ``derived_from``,
+        ``said_by`` and ``status``, or None for a memory written before provenance existed.
         """
         return self._db.get_memory(memory_id)
 

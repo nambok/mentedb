@@ -57,6 +57,14 @@ CRITICAL RULES FOR COMPLETENESS:
 
 4. DISTINGUISH SIMILAR FACTS: When the conversation mentions similar but different things (e.g., two different locations, two different activities), make sure each gets its own memory with enough detail to tell them apart.
 
+5. KEEP WHO SAID IT: What the assistant wrote is not something the user said, decided or likes. Write it as the assistant's, and as the user's only when the user confirmed it:
+   ✗ "User plans to visit Lisbon in May" (the assistant suggested it and the user never agreed)
+   ✓ "Assistant suggested visiting Lisbon in May"
+   Moving on or asking about something else is not agreement. Name whoever else said something, write a plan as a plan, and write what was turned down as turned down. Give every memory two fields as well:
+   - "said_by": "user" when the user said it or clearly agreed to it, "assistant" when only the assistant said it, "other" when it is what someone else said, thinks or wants
+   - "status": "stated" (said as true, or decided or agreed to), "planned" (meant for later and not done yet, or still being considered), "suggested" (proposed, and the user has not agreed), "quoted" (someone else's words or view, passed on), or "rejected" (proposed or considered, and turned down)
+   Leave either out when the conversation does not show it. Never guess.
+
 5. PRESERVE SPECIFICS: NEVER summarize away specific numbers, names, titles, brands, amounts, or measurements. These are the details people ask about. Instead of:
    ✗ "User upgraded their laptop RAM" (missing the amount)
    ✓ "User upgraded their laptop RAM to 16GB"
@@ -167,6 +175,8 @@ OUTPUT FORMAT (strict JSON, no markdown fences):
       "entities": ["PostgreSQL"],
       "tags": ["database", "infrastructure"],
       "context": ["tech_stack", "backend_infrastructure"],
+      "said_by": "user",
+      "status": "stated",
       "reasoning": "Explicitly confirmed tech stack choice"
     }
   ],
@@ -218,6 +228,8 @@ Use the SAME output format as the first pass:
       "entities": [],
       "tags": [],
       "context": [],
+      "said_by": "user|assistant|other",
+      "status": "stated|planned|suggested|quoted|rejected",
       "reasoning": "Missed by first pass because..."
     }}
   ],

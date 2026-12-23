@@ -17,9 +17,51 @@ pub fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Split `s` into consecutive windows of at most `max_bytes`, losing nothing:
+/// the windows joined give `s` back. Cuts fall on a line break, else on a
+/// space, in the second half of the window when there is one, and never inside
+/// a character. A character wider than `max_bytes` gets its own window.
+pub fn split_windows(s: &str, max_bytes: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.len() > max_bytes.max(1) {
+        let fits = truncate_on_char_boundary(rest, max_bytes.max(1));
+        let end = [fits.rfind('\n'), fits.rfind(' ')]
+            .into_iter()
+            .flatten()
+            .map(|i| i + 1)
+            .find(|end| *end * 2 >= fits.len() && *end > 0)
+            .unwrap_or(fits.len());
+        let end = if end == 0 {
+            rest.chars().next().map_or(rest.len(), char::len_utf8)
+        } else {
+            end
+        };
+        let (window, tail) = rest.split_at(end);
+        out.push(window);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_lose_nothing_and_respect_the_limit() {
+        let text = "one two three\nfour five six\nПривет мир, 你好\n".repeat(20);
+        for max in [3, 7, 40, 200, 10_000] {
+            let parts = split_windows(&text, max);
+            assert_eq!(parts.concat(), text, "max {max}");
+            assert!(parts.iter().all(|p| p.len() <= max), "max {max}");
+        }
+        assert!(split_windows("", 5).is_empty());
+        assert_eq!(split_windows("你好", 1), vec!["你", "好"]);
+    }
 
     #[test]
     fn ascii_truncates_exactly() {

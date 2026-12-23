@@ -48,16 +48,25 @@ impl Default for ConsolidationParams {
 /// Tunables for LLM conflict detection (contradictions and supersessions).
 #[derive(Debug, Clone)]
 pub struct ConflictDetectionParams {
-    /// Minimum cosine similarity for two memories to be worth an LLM check.
+    /// Minimum true cosine similarity for two memories to be worth an LLM check.
     /// Below this they are unlikely to concern the same subject, so judging
-    /// them would only burn tokens.
+    /// them would only burn tokens. When the embedder is calibrated and puts
+    /// texts on one subject lower than this, its measured value is used: a
+    /// change told in other words is less similar than one in the same words.
     pub check_floor: f32,
-    /// At or above this similarity the pair is a near-identical duplicate and is
-    /// left to `consolidate_memories` (merge/dedup) rather than flagged as a
-    /// conflict. Genuine contradictions live in the band between the two.
+    /// At or above this similarity a pair that also says the same thing, word
+    /// for word apart from case and punctuation, is a duplicate and is left to
+    /// `consolidate_memories`. A pair this close with any differing word is
+    /// still judged: "the password is falcon" and "the password is heron" can
+    /// be nearly identical as vectors and contradict each other.
     pub near_identical: f32,
     /// Nearest neighbors fetched per candidate memory.
     pub top_k: usize,
+    /// Most of them judged per candidate memory, closest first. A true
+    /// conflict is nearly always among the closest few, and every one more
+    /// costs a call. A memory that already replaced another when it was
+    /// written gets one: most likely its change was found then.
+    pub max_pairs: usize,
 }
 
 impl Default for ConflictDetectionParams {
@@ -66,6 +75,7 @@ impl Default for ConflictDetectionParams {
             check_floor: 0.72,
             near_identical: 0.995,
             top_k: 6,
+            max_pairs: 2,
         }
     }
 }
@@ -173,7 +183,9 @@ impl MenteDb {
             let Ok(new_node) = self.get_memory(new_id) else {
                 continue;
             };
-            if new_node.is_invalidated() || new_node.embedding.is_empty() {
+            // Turns are sources: they are never merged into something else.
+            if new_node.is_invalidated() || new_node.embedding.is_empty() || new_node.stands_alone()
+            {
                 continue;
             }
             let new_scope = scope_key(&new_node.tags).map(|s| s.to_string());
@@ -181,7 +193,12 @@ impl MenteDb {
             // Gather same-agent, same-scope neighbors above the floor, plus the
             // new memory itself, into one cluster for the judge.
             let hits = self
-                .recall_similar(&new_node.embedding, params.top_k)
+                .nearest(
+                    &new_node.embedding,
+                    params.top_k + 1,
+                    Some(new_node.agent_id),
+                    Some(new_node.user_id),
+                )
                 .unwrap_or_default();
             let mut cluster: Vec<MemoryNode> = vec![new_node.clone()];
             let mut seen: std::collections::HashSet<MemoryId> = std::iter::once(new_id).collect();
@@ -195,7 +212,11 @@ impl MenteDb {
                 if cand.agent_id != new_node.agent_id
                     || cand.user_id != new_node.user_id
                     || cand.is_invalidated()
+                    || cand.stands_alone()
                     || scope_key(&cand.tags).map(|s| s.to_string()) != new_scope
+                    // A merged text would lose that one of them was only
+                    // suggested, planned or someone else's view.
+                    || !cand.same_origin(&new_node)
                 {
                     continue;
                 }
@@ -342,10 +363,12 @@ impl MenteDb {
     }
 
     /// Invalidate `source` (recall-hidden, retained on disk) and record that
-    /// `survivor` was derived from it. Best effort: edge/invalidation failures
+    /// `survivor` was derived from it. A conversation turn stays recallable. Best effort: edge/invalidation failures
     /// do not abort the consolidation.
     fn hide_into(&self, survivor: MemoryId, source: MemoryId, now: u64) {
-        let _ = self.invalidate_memory(source, now);
+        if self.get_memory(source).is_ok_and(|n| !n.stands_alone()) {
+            let _ = self.invalidate_memory(source, now);
+        }
         let _ = self.relate(MemoryEdge {
             source: survivor,
             target: source,
@@ -365,17 +388,18 @@ impl MenteDb {
     /// tell a reworded duplicate from a real contradiction (both land in the
     /// high-similarity band), so the write-time heuristic no longer guesses; it
     /// produced ~0% precision. Here, for each candidate the engine gathers
-    /// same-agent, same-scope neighbors in the "similar but not identical" band
+    /// same-agent, same-scope neighbors above the similarity floor
     /// and asks the judge to read both texts:
     ///   - `Contradicts` becomes a `Contradicts` edge (both kept, flagged).
     ///   - `Supersedes` invalidates the loser and records a `Supersedes` edge.
     ///   - `Compatible` (or any judge/parse error) does nothing.
     ///
-    /// Near-identical duplicates are skipped and left to `consolidate_memories`.
+    /// Pairs that say the same thing in the same words are skipped and left to
+    /// `consolidate_memories`. Conversation turns are not judged.
     ///
-    /// Bounds work to `max_checks` LLM calls, fails soft per pair, and never
-    /// re-judges a pair that already carries a conflict edge. Returns the number
-    /// of conflict edges recorded.
+    /// Bounds work to `max_checks` LLM calls, most similar pairs first, fails
+    /// soft per pair, and never re-judges a pair that already carries a
+    /// conflict edge. Returns the number of conflict edges recorded.
     pub async fn detect_conflicts_with_llm<J: LlmJudge>(
         &self,
         candidate_ids: &[MemoryId],
@@ -388,24 +412,42 @@ impl MenteDb {
         }
 
         // Phase 1: gather unordered candidate pairs. Read-only; no lock is held
-        // across the later awaits because get_memory/recall_similar/graph each
+        // across the later awaits because get_memory/nearest/graph each
         // take and release their own lock.
-        let mut pairs: Vec<(MemoryNode, MemoryNode)> = Vec::new();
+        let floor = if self.calibration.is_some() {
+            params.check_floor.min(self.same_subject_floor())
+        } else {
+            params.check_floor
+        };
+        let mut found: Vec<(f32, MemoryNode, MemoryNode)> = Vec::new();
         let mut seen: std::collections::HashSet<(MemoryId, MemoryId)> =
             std::collections::HashSet::new();
-        'outer: for &cid in candidate_ids {
+        for &cid in candidate_ids {
             let Ok(node) = self.get_memory(cid) else {
                 continue;
             };
-            if node.is_invalidated() || node.embedding.is_empty() {
+            if node.is_invalidated() || node.embedding.is_empty() || node.stands_alone() {
                 continue;
             }
             let scope = scope_key(&node.tags).map(|s| s.to_string());
             let hits = self
-                .recall_similar(&node.embedding, params.top_k)
+                .nearest(
+                    &node.embedding,
+                    params.top_k + 1,
+                    Some(node.agent_id),
+                    Some(node.user_id),
+                )
                 .unwrap_or_default();
+            let mut left = if self.replaced_another(cid) {
+                params.max_pairs.min(1)
+            } else {
+                params.max_pairs
+            };
             for (nid, sim) in hits {
-                if nid == cid || sim < params.check_floor || sim >= params.near_identical {
+                if left == 0 {
+                    break;
+                }
+                if nid == cid || sim < floor {
                     continue;
                 }
                 let key = if cid < nid { (cid, nid) } else { (nid, cid) };
@@ -420,18 +462,23 @@ impl MenteDb {
                 if other.is_invalidated()
                     || other.agent_id != node.agent_id
                     || other.user_id != node.user_id
+                    || other.stands_alone()
                     || other.content == node.content
+                    || (sim >= params.near_identical && same_words(&other.content, &node.content))
                     || scope_key(&other.tags).map(|s| s.to_string()) != scope
                     || self.has_conflict_edge(cid, nid)
                 {
                     continue;
                 }
-                pairs.push((node.clone(), other));
-                if pairs.len() >= max_checks {
-                    break 'outer;
-                }
+                found.push((sim, node.clone(), other));
+                left -= 1;
             }
         }
+        // The budget goes to the closest pairs, whichever memory they came from.
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.truncate(max_checks);
+        let pairs: Vec<(MemoryNode, MemoryNode)> =
+            found.into_iter().map(|(_, a, b)| (a, b)).collect();
         if pairs.is_empty() {
             return Ok(0);
         }
@@ -462,14 +509,18 @@ impl MenteDb {
                 }),
                 Ok(ContradictionVerdict::Supersedes { winner, .. }) => {
                     let (w, l) = if winner == a.id.to_string() {
-                        (a.id, b.id)
+                        (a, b)
                     } else {
-                        (b.id, a.id)
+                        (b, a)
                     };
-                    acts.push(Act::Supersede {
-                        winner: w,
-                        loser: l,
-                    });
+                    // Both stay when the later one is only a suggestion, a plan
+                    // or someone else's view.
+                    if w.may_replace(l) {
+                        acts.push(Act::Supersede {
+                            winner: w.id,
+                            loser: l.id,
+                        });
+                    }
                 }
                 _ => {} // Compatible, or judge/parse error: nothing.
             }
@@ -493,14 +544,18 @@ impl MenteDb {
                     })
                     .is_ok(),
                 Act::Supersede { winner, loser } => {
-                    let _ = self.invalidate_memory(loser, now);
+                    let at = match (self.get_memory(loser), self.get_memory(winner)) {
+                        (Ok(l), Ok(w)) => l.replaced_at(&w, now),
+                        _ => now,
+                    };
+                    let _ = self.invalidate_memory(loser, at);
                     self.relate(MemoryEdge {
                         source: winner,
                         target: loser,
                         edge_type: EdgeType::Supersedes,
                         weight: 1.0,
                         created_at: now,
-                        valid_from: None,
+                        valid_from: Some(at),
                         valid_until: None,
                         label: None,
                     })
@@ -531,6 +586,127 @@ impl MenteDb {
         Ok((contradicts, supersedes))
     }
 
+    /// Whether this memory took the place of an older one.
+    fn replaced_another(&self, id: MemoryId) -> bool {
+        self.graph()
+            .graph()
+            .outgoing(id)
+            .iter()
+            .any(|(_, e)| e.edge_type == EdgeType::Supersedes)
+    }
+
+    /// Pairs `(newer, older)` where the older memory counts as replaced and the
+    /// two differ in only a few words of one sentence.
+    ///
+    /// Earlier releases retired a fact as soon as a newer one shared its
+    /// wording, which also hid facts that are both true ("my friend Ana works
+    /// at the hospital", then the same about Ben). These are the pairs that may
+    /// have been hidden that way, for [`Self::recheck_replaced_with_llm`].
+    /// Replacements stored as a `Correction` were asked for and are left out.
+    pub fn replaced_on_wording(&self) -> Vec<(MemoryId, MemoryId)> {
+        let edges: Vec<(MemoryId, MemoryId)> = self
+            .graph()
+            .graph()
+            .conflict_edges()
+            .into_iter()
+            .filter(|(_, _, kind, _)| *kind == EdgeType::Supersedes)
+            .map(|(newer, older, _, _)| (newer, older))
+            .collect();
+        edges
+            .into_iter()
+            .filter(|(newer, older)| {
+                let (Ok(n), Ok(o)) = (self.get_memory(*newer), self.get_memory(*older)) else {
+                    return false;
+                };
+                n.memory_type != MemoryType::Correction
+                    && n.agent_id == o.agent_id
+                    && n.user_id == o.user_id
+                    && self
+                        .write_inference
+                        .looks_like_value_update(&n.content, &o.content)
+            })
+            .collect()
+    }
+
+    /// Have the judge read `pairs` from [`Self::replaced_on_wording`] and bring
+    /// back every older memory that is still true beside the newer one.
+    /// Conversation turns record what was said and come back without a call.
+    /// Returns `(restored, failed)`; a pair whose call failed stays as it was.
+    pub async fn recheck_replaced_with_llm<J: LlmJudge>(
+        &self,
+        pairs: &[(MemoryId, MemoryId)],
+        judge: J,
+    ) -> MenteResult<(usize, usize)> {
+        let svc = CognitiveLlmService::new(judge);
+        let (mut restored, mut failed) = (0usize, 0usize);
+        for &(newer, older) in pairs {
+            let (Ok(n), Ok(o)) = (self.get_memory(newer), self.get_memory(older)) else {
+                continue;
+            };
+            if !n.stands_alone() && !o.stands_alone() {
+                match svc
+                    .detect_contradiction(&conflict_summary(&o), &conflict_summary(&n))
+                    .await
+                {
+                    Ok(ContradictionVerdict::Compatible { .. }) => {}
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rechecking a replaced memory failed");
+                        failed += 1;
+                        continue;
+                    }
+                }
+            }
+            self.undo_replacement(newer, older)?;
+            restored += 1;
+        }
+        if restored > 0 {
+            // Edge removals are not logged, so they need a fresh snapshot.
+            self.graph().compact();
+            self.flush_full()?;
+        }
+        Ok((restored, failed))
+    }
+
+    /// Make `older` current again after `newer` wrongly replaced it.
+    fn undo_replacement(&self, newer: MemoryId, older: MemoryId) -> MenteResult<()> {
+        let closed_at: Vec<Option<u64>> = self
+            .graph()
+            .graph()
+            .incoming(older)
+            .into_iter()
+            .filter(|(from, e)| *from == newer && e.edge_type == EdgeType::Supersedes)
+            .map(|(_, e)| e.valid_from)
+            .collect();
+        // Read again: the judge took seconds, and the memory may have changed.
+        let node = self.get_memory(older)?;
+        // An end date the replacement did not set is someone else's.
+        let ended_by_this = node.valid_until.is_some()
+            && closed_at
+                .iter()
+                .any(|at| at.is_none() || *at == node.valid_until);
+        if ended_by_this {
+            self.update_memory_fields(
+                older,
+                &crate::hosting::MemoryPatch {
+                    valid_until: Some(None),
+                    ..Default::default()
+                },
+            )?;
+        }
+        // The rule also cut its confidence by this factor.
+        let factor = self
+            .cognitive_config
+            .inference_config
+            .confidence_decay_factor;
+        if factor > 0.0 && node.confidence <= factor {
+            self.set_memory_confidence(older, (node.confidence / factor).min(1.0))?;
+        }
+        self.graph()
+            .remove_edge_of_type(newer, older, EdgeType::Supersedes);
+        Ok(())
+    }
+
     /// True if a Contradicts or Supersedes edge already links `a` and `b` in
     /// either direction, so the conflict sweep never re-judges the same pair.
     fn has_conflict_edge(&self, a: MemoryId, b: MemoryId) -> bool {
@@ -555,13 +731,25 @@ impl MenteDb {
     }
 }
 
+/// Whether two texts are the same words in the same order, ignoring case and
+/// punctuation.
+fn same_words(a: &str, b: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    words(a) == words(b)
+}
+
 fn conflict_summary(n: &MemoryNode) -> MemorySummary {
     MemorySummary {
         id: n.id,
         content: n.content.clone(),
         memory_type: n.memory_type,
         confidence: n.confidence,
-        created_at: n.created_at,
+        created_at: n.effective_time(),
     }
 }
 
@@ -807,6 +995,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_suggestion_never_retires_or_merges_with_what_the_user_said() {
+        use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
+        let user = (Speaker::User, Status::Stated);
+        let idea = (Speaker::Assistant, Status::Suggested);
+        for (by, expected) in [(idea, false), (user, true)] {
+            let (db, path) = open_db("origin");
+            let agent = AgentId(uuid::Uuid::new_v4());
+            let put = |content: &str, (said_by, status): (Speaker, Status)| {
+                let emb = db.embed_text(content).unwrap().unwrap();
+                let node = MemoryNode::new(agent, MemoryType::Semantic, content.into(), emb)
+                    .with_provenance(
+                        Provenance::new(SourceKind::Derived, agent)
+                            .with_origin(Some(said_by), Some(status)),
+                    );
+                let id = node.id;
+                db.store(node).unwrap();
+                id
+            };
+            let old = put(
+                "User prefers tabs for indentation",
+                (Speaker::User, Status::Stated),
+            );
+            let new = put("User prefers spaces for indentation", by);
+            let merge = format!(
+                r#"{{"action":"merge","merged_content":"User prefers tabs and spaces for indentation","merged_type":"Semantic","keep_ids":[],"remove_ids":["{old}","{new}"],"reason":"same"}}"#
+            );
+            // The conflict judge runs first: it says the newer one replaced the
+            // older. Then the pair is offered for merging.
+            let verdict = format!(
+                r#"{{"verdict":"supersedes","superseding_id":"{new}","reason":"changed"}}"#
+            );
+            let params = ConflictDetectionParams {
+                check_floor: -1.0,
+                near_identical: 1.0,
+                ..Default::default()
+            };
+            db.detect_conflicts_with_llm(&[new], MockLlmJudge::new(verdict), &params, 8)
+                .await
+                .unwrap();
+            assert_eq!(db.get_memory(old).unwrap().is_invalidated(), expected);
+            if !expected {
+                let merged = db
+                    .consolidate_memories(&[new], MockLlmJudge::new(merge), &loose_floor())
+                    .await
+                    .unwrap();
+                assert_eq!(merged, 0, "kept apart");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    #[tokio::test]
     async fn detect_conflicts_flags_contradiction_via_judge() {
         let (db, path) = open_db("conflict");
         let agent = AgentId(uuid::Uuid::new_v4());
@@ -826,9 +1067,9 @@ mod tests {
         // Loose bands so the hash-embedding neighbor qualifies as a candidate
         // (hash similarity is not semantic). The judge says they contradict.
         let params = ConflictDetectionParams {
-            check_floor: 0.0,
+            check_floor: -1.0,
             near_identical: 1.0,
-            top_k: 6,
+            ..Default::default()
         };
         let judge = MockLlmJudge::new(r#"{"verdict":"contradicts","reason":"tabs vs spaces"}"#);
         let recorded = db

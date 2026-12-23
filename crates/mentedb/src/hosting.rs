@@ -12,10 +12,11 @@ use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
 use mentedb_core::memory::AttributeValue;
 use mentedb_core::types::{AgentId, MemoryId, Timestamp};
-use mentedb_core::{MemoryEdge, MemoryNode, MenteError};
+use mentedb_core::{Intention, MemoryEdge, MemoryNode, MenteError};
 use tracing::warn;
 
 use crate::provenance::ProvenanceFilter;
+use crate::recall::{ContextBoostConfig, edge_active_at};
 use crate::reranker::Reranker;
 use crate::{MenteDb, StoreOutcome};
 
@@ -38,8 +39,8 @@ pub struct HybridOptions<'a> {
     /// the call carries query text.
     pub reranker: Option<&'a dyn Reranker>,
     /// Choose the top k on relevance alone, then blend in decayed salience to
-    /// order just those. By default the blend is applied before the cut, so a
-    /// faded but relevant memory can lose its place to a fresher, weaker one.
+    /// order just those. By default the small salience share is applied before
+    /// the cut, so it can settle a near tie for the last place.
     pub relevance_first: bool,
     /// Count the hits as accesses when `CognitiveConfig::refresh_access_on_search`
     /// is on. Set by callers serving a user's search; internal recalls leave it
@@ -49,6 +50,23 @@ pub struct HybridOptions<'a> {
     /// kind). Resolved through the bitmap index before the search, so a
     /// narrow filter searches only its own memories.
     pub provenance: Option<&'a ProvenanceFilter>,
+    /// Lift for turns around a match in this call, overriding
+    /// `CognitiveConfig::context_boost`.
+    pub context_boost: Option<ContextBoostConfig>,
+    /// Share of the score that comes from decayed salience in this call,
+    /// overriding `CognitiveConfig::recall_salience_weight`.
+    pub salience_weight: Option<f32>,
+    /// Memories to consider beside what the search finds. They get no head
+    /// start: each is scored and filtered like any other candidate.
+    pub candidates: Option<&'a [MemoryId]>,
+    /// Return nothing when no match stands out from unrelated memories (see
+    /// `CognitiveConfig::abstention`). Off for explicit searches by default.
+    pub may_abstain: bool,
+    /// Nobody asked: the result is context for a prompt. Memories woken by
+    /// their situation come back apart, in `RecallOutcome::woken`, and rules
+    /// that say when they matter are held back otherwise (see
+    /// [`crate::situations`]).
+    pub unasked: bool,
 }
 
 /// Changes applied by [`MenteDb::update_memory_fields`]. Unset fields are
@@ -62,6 +80,11 @@ pub struct MemoryPatch {
     /// Sets (`Some(Some(t))`) or clears (`Some(None)`) the end of the
     /// validity window.
     pub valid_until: Option<Option<Timestamp>>,
+    /// Replaces when the memory matters (`MemoryNode::situations`) when set.
+    pub situations: Option<Vec<String>>,
+    /// Replaces when it is to be done and what became of it
+    /// (`MemoryNode::intention`) when set.
+    pub intention: Option<Intention>,
 }
 
 /// One page of [`MenteDb::list_memories_page`].
@@ -196,7 +219,30 @@ impl MenteDb {
         if let Some(until) = patch.valid_until {
             node.valid_until = until;
         }
+        if let Some(intention) = &patch.intention {
+            node.intention = Some(intention.clone());
+        }
+        if let Some(situations) = &patch.situations {
+            node.situations = situations.clone();
+        }
+        crate::intentions::settle_tags(&mut node);
+        // What is embedded and searched for names the moment too.
+        let reworded = node.indexed_text() != old.indexed_text();
+        if reworded && self.embedder.is_some() {
+            node.embedding.clear();
+        }
+        if reworded || node.situations != old.situations {
+            self.embed_nodes(std::slice::from_mut(&mut node))?;
+            // A crash before the next snapshot must not bring the old ones back.
+            self.index
+                .outdate_saved_situations(&self.path.join("indexes"))?;
+        }
         self.update_node(page, &node)?;
+        if reworded {
+            self.index.index_memory(&node);
+        } else if node.situations != old.situations {
+            self.index.index_situations(&node);
+        }
         if node.tags != old.tags {
             self.index.reindex_tags(&node);
             if self
@@ -268,11 +314,9 @@ impl MenteDb {
 
     /// Whether an active `Supersedes` edge points at `id` at time `at`.
     fn superseded_at(&self, id: MemoryId, at: Timestamp) -> bool {
-        self.graph
-            .graph()
-            .incoming(id)
-            .iter()
-            .any(|(_, e)| e.edge_type == EdgeType::Supersedes && e.is_valid_at(at))
+        self.graph.graph().incoming(id).iter().any(|(_, e)| {
+            e.edge_type == EdgeType::Supersedes && edge_active_at(e, at, now_micros())
+        })
     }
 
     /// Whether a memory is current at `at`: inside its validity window and not

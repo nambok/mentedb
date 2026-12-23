@@ -2,13 +2,17 @@
 
 use std::sync::Arc;
 
+use axum::extract::Extension;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::IntoResponse;
+use mentedb_core::types::AgentId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, warn};
 
+use crate::auth::AuthenticatedAgent;
+use crate::error::ApiError;
 use crate::state::AppState;
 
 /// Inbound message from a WebSocket client.
@@ -31,13 +35,16 @@ struct WsOutbound {
 
 /// Axum handler that upgrades an HTTP request to a WebSocket connection.
 pub async fn ws_handler(
+    agent: Option<Extension<AuthenticatedAgent>>,
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+) -> Result<impl IntoResponse, ApiError> {
+    // Queries on the socket see what the token's agent may see.
+    let scope = crate::handlers_memory::scope_agent(&agent, None)?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, scope)))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>, scope: Option<AgentId>) {
     info!("websocket client connected");
 
     while let Some(msg) = socket.recv().await {
@@ -66,7 +73,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     }
                 };
 
-                let response = process_message(&inbound, &state).await;
+                let response = process_message(&inbound, &state, scope).await;
                 let payload = serde_json::to_string(&response).unwrap_or_default();
                 if socket.send(Message::Text(payload.into())).await.is_err() {
                     break;
@@ -80,12 +87,16 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     info!("websocket client disconnected");
 }
 
-async fn process_message(inbound: &WsInbound, state: &AppState) -> WsOutbound {
+async fn process_message(
+    inbound: &WsInbound,
+    state: &AppState,
+    scope: Option<AgentId>,
+) -> WsOutbound {
     match inbound.msg_type.as_str() {
         "query" => {
             let query = inbound.data.as_str().unwrap_or("");
             let db = &*state.db;
-            match db.recall(query) {
+            match db.recall_scoped(query, scope, None) {
                 Ok(window) => {
                     let memory_count: usize = window.blocks.iter().map(|b| b.memories.len()).sum();
                     WsOutbound {

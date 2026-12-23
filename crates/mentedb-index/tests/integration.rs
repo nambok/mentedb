@@ -4,7 +4,7 @@ use mentedb_core::MemoryNode;
 use mentedb_core::memory::MemoryType;
 use mentedb_core::types::{AgentId, MemoryId};
 use mentedb_index::hnsw::HnswConfig;
-use mentedb_index::manager::IndexManagerConfig;
+use mentedb_index::manager::{FusionConfig, IndexManagerConfig};
 use mentedb_index::{
     BitmapIndex, DistanceMetric, HnswIndex, IndexManager, SalienceIndex, TemporalIndex,
 };
@@ -113,11 +113,16 @@ fn test_index_remove_requery() {
 
 #[test]
 fn test_salience_ranking_influence() {
-    let mgr = IndexManager::new(IndexManagerConfig {
+    let mut mgr = IndexManager::new(IndexManagerConfig {
         hnsw: HnswConfig {
             metric: DistanceMetric::Euclidean,
             ..HnswConfig::default()
         },
+        ..Default::default()
+    });
+    // Off by default: the engine applies current salience at recall.
+    mgr.set_fusion(FusionConfig {
+        w_salience: 0.1,
         ..Default::default()
     });
 

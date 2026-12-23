@@ -53,7 +53,7 @@ use mentedb_cognitive::speculative::{CacheEntry, CacheStats, SpeculativeCache};
 use mentedb_cognitive::stream::{CognitionStream, StreamAlert, StreamConfig};
 use mentedb_cognitive::trajectory::{TrajectoryNode, TrajectoryTracker};
 use mentedb_cognitive::write_inference::{
-    ContradictionPolicy, InferredAction, WriteInferenceConfig, WriteInferenceEngine,
+    InferredAction, WriteInferenceConfig, WriteInferenceEngine,
 };
 use mentedb_consolidation::archival::{ArchivalConfig, ArchivalDecision, ArchivalPipeline};
 use mentedb_consolidation::compression::{CompressedMemory, MemoryCompressor};
@@ -62,12 +62,13 @@ use mentedb_consolidation::decay::{DecayConfig, DecayEngine};
 use mentedb_context::{AssemblyConfig, ContextAssembler, ContextWindow, ScoredMemory};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
-use mentedb_core::memory::MemoryType;
+use mentedb_core::memory::{MemoryType, check_vector};
+use mentedb_core::text::split_windows;
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
-use mentedb_core::{MemoryEdge, MemoryNode, MenteError};
+use mentedb_core::{MemoryEdge, MemoryNode, MenteError, Passages};
 use mentedb_embedding::provider::EmbeddingProvider;
 use mentedb_graph::{GraphManager, PropagationConfig};
-use mentedb_index::{FusionConfig, IndexManager};
+use mentedb_index::{FusionConfig, IndexManager, SimilaritySpread};
 use mentedb_query::{Condition, Field, Filter, Mql, Operator, OrderBy, QueryPlan, Value};
 use mentedb_storage::StorageEngine;
 use parking_lot::RwLock;
@@ -98,6 +99,13 @@ pub use mentedb_storage as storage;
 /// Unified process_turn orchestration.
 pub mod process_turn;
 
+/// The recall core: ranking, similarity, context boost, abstention.
+pub mod recall;
+pub use recall::{
+    AbstentionConfig, ContextBoostConfig, NoiseLevel, RecallHit, RecallOrder, RecallOutcome,
+    RecallRequest,
+};
+
 /// Engine-native injection attention (selection policy for context injection).
 pub mod injection;
 
@@ -120,10 +128,26 @@ pub mod reranker;
 /// and batched access statistics: the primitives a hosting server needs.
 pub mod hosting;
 pub use hosting::{HybridOptions, MemoryPage, MemoryPatch};
+pub use in_view::{Correction, InView, ViewChange};
+pub use intentions::IntentionConfig;
+pub use situations::SituationConfig;
+pub use use_links::{InjectionOutcome, UseLinkConfig};
 
 /// Maximal Marginal Relevance: an optional diversity pass over recall results
 /// (off by default; enabled by `CognitiveConfig::mmr_lambda` below 1.0).
 pub(crate) mod mmr;
+
+/// Memories that come up in the situations they are for.
+pub mod situations;
+
+/// Things to do later, and when they come up.
+pub mod intentions;
+
+/// What a reader was told that is no longer so.
+pub mod in_view;
+
+/// Links between memories, learned from replies that used them together.
+pub mod use_links;
 
 /// Top k for `ORDER BY salience DESC LIMIT k` MQL scans without loading
 /// every candidate.
@@ -151,7 +175,8 @@ pub mod memory_tool;
 /// later one, deriving it for engine made memories, and finding memories by
 /// session and source through the bitmap index.
 pub mod provenance;
-pub use mentedb_core::provenance::{Provenance, SourceKind};
+pub use mentedb_core::intention::{Intention, IntentionChange, IntentionState};
+pub use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 pub use provenance::ProvenanceFilter;
 
 /// Lease-based elastic sharding: places each account on exactly one node and
@@ -204,6 +229,9 @@ pub struct EnrichmentConfig {
     /// Memory types enrichment reads as candidates. Default: episodic only.
     /// Derived memories (tagged `source:enrichment`) are never candidates.
     pub candidate_types: Vec<MemoryType>,
+    /// Most bytes of conversation sent to extraction in one call. A longer
+    /// batch is read in several calls, never cut. Default: 24000.
+    pub max_extraction_bytes: usize,
 }
 
 impl Default for EnrichmentConfig {
@@ -218,6 +246,7 @@ impl Default for EnrichmentConfig {
             entity_separate_threshold: 0.4,
             copy_source_attributes: Vec::new(),
             candidate_types: vec![MemoryType::Episodic],
+            max_extraction_bytes: 24_000,
         }
     }
 }
@@ -350,6 +379,32 @@ pub enum StoreOutcome {
     /// Not written: it duplicates the existing memory `of`.
     Duplicate { of: MemoryId },
 }
+/// Most texts sent to the embedder in one call. Providers limit both the
+/// number of inputs and the size of a request.
+const EMBED_CHUNK: usize = 64;
+
+/// Embed `texts` in one call, one usable vector for each or an error.
+fn embed_exactly(embedder: &dyn EmbeddingProvider, texts: &[&str]) -> MenteResult<Vec<Vec<f32>>> {
+    let vectors = embedder.embed_batch(texts)?;
+    if vectors.len() != texts.len() {
+        return Err(MenteError::Storage(format!(
+            "embedder returned {} vectors for {} texts",
+            vectors.len(),
+            texts.len()
+        )));
+    }
+    vectors.iter().try_for_each(|v| check_vector(v))?;
+    Ok(vectors)
+}
+
+/// Most memories a vector query with a WHERE clause loads while looking for
+/// enough that pass it.
+const MAX_FILTERED_FETCH: usize = 4096;
+
+/// Nearest memories a new memory is compared with for contradictions and links.
+const WRITE_INFERENCE_CANDIDATES: usize = 20;
+/// Nearest memories a new memory is compared with for duplicates.
+const DUPLICATE_CANDIDATES: usize = 5;
 
 /// Configuration for the cognitive engine subsystems.
 #[derive(Debug, Clone)]
@@ -400,6 +455,35 @@ pub struct CognitiveConfig {
     pub speculative_embedding_threshold: f32,
     /// Keyword-overlap threshold for a query to hit a speculative cache entry.
     pub speculative_keyword_threshold: f32,
+    /// Share of the ranking score that comes from decayed salience, in
+    /// `[0, 1]`. Relevance makes up the rest, so with weight `w` salience and
+    /// age can only reorder memories whose relevance differs by less than
+    /// `w / (1 - w)`. Ignored when `decay_on_recall` is off.
+    pub recall_salience_weight: f32,
+    /// Among conversation turns of the same shape with different values, or
+    /// events about one subject, the newer is placed above the older only when
+    /// its relevance is at most this much lower. Facts of the same shape always come newest first.
+    pub turn_version_gap: f32,
+    /// Among facts about the same subject, the newer is placed above the older
+    /// when its relevance is at most this much lower. A change told in other
+    /// words often matches the question a little less well than the old value.
+    pub subject_version_gap: f32,
+    /// How far apart in time, in microseconds, two such memories must be.
+    /// Facts taken from one message are stored moments apart, and which of
+    /// them was written first means nothing.
+    pub subject_version_min_apart_us: u64,
+    /// How strongly a match lifts the turns around it in recall.
+    pub context_boost: ContextBoostConfig,
+    /// When a long memory gets a vector per passage.
+    pub passages: PassageConfig,
+    /// How memories that say when they matter are woken.
+    pub situations: SituationConfig,
+    /// When things to do later come up.
+    pub intentions: IntentionConfig,
+    /// How memories used together bring each other along.
+    pub use_links: UseLinkConfig,
+    /// When injection and turn recall return nothing instead of a weak match.
+    pub abstention: AbstentionConfig,
     /// Recall relevance penalty for a memory from a DIFFERENT project than the
     /// query's current project (0.0 = off, 1.0 = hard isolation). A weighted
     /// signal, not a filter: a strongly-relevant cross-project memory still
@@ -541,6 +625,31 @@ pub struct CognitiveConfig {
     pub storage: mentedb_core::config::StorageConfig,
 }
 
+/// How a long text is cut into passages, each with a vector of its own.
+///
+/// An embedding model reads the start of a text and averages it, so one vector
+/// says little about a fact late in a long reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassageConfig {
+    /// Texts longer than this many bytes get passages.
+    pub from_bytes: usize,
+    /// Length of a passage in bytes. Cuts fall on line breaks or spaces.
+    pub bytes: usize,
+    /// Most passages per memory; longer texts get longer ones. 0 turns
+    /// passages off.
+    pub max: usize,
+}
+
+impl Default for PassageConfig {
+    fn default() -> Self {
+        Self {
+            from_bytes: 768,
+            bytes: 512,
+            max: 64,
+        }
+    }
+}
+
 impl Default for CognitiveConfig {
     fn default() -> Self {
         Self {
@@ -564,6 +673,16 @@ impl Default for CognitiveConfig {
             speculative_cache_size: 32,
             speculative_embedding_threshold: 0.5,
             speculative_keyword_threshold: 0.4,
+            recall_salience_weight: 0.05,
+            turn_version_gap: 0.1,
+            subject_version_gap: 0.2,
+            subject_version_min_apart_us: 1_000_000,
+            context_boost: ContextBoostConfig::default(),
+            passages: PassageConfig::default(),
+            situations: SituationConfig::default(),
+            intentions: IntentionConfig::default(),
+            use_links: UseLinkConfig::default(),
+            abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
             rerank_pool_factor: 4,
             mmr_lambda: 1.0,
@@ -820,6 +939,21 @@ pub struct MenteDb {
     /// Serializes [`Self::erase`] calls, which share snapshot temp files and
     /// the free space scrub.
     erase_serial: parking_lot::Mutex<()>,
+    /// Turn order of recently touched sessions (see [`recall`]).
+    session_lines: parking_lot::Mutex<recall::SessionLines>,
+}
+
+/// The `AS OF` time of a query, when it has one.
+fn as_of(filters: &[Filter], condition: Option<&Condition>) -> Option<Timestamp> {
+    let time = |f: &Filter| match (f.field, &f.value) {
+        (Field::ValidAt, Value::Integer(i)) => Some((*i).max(0) as Timestamp),
+        _ => None,
+    };
+    filters.iter().find_map(time).or_else(|| match condition? {
+        Condition::Leaf(f) => time(f),
+        Condition::And(parts) => parts.iter().find_map(|c| as_of(&[], Some(c))),
+        _ => None,
+    })
 }
 
 /// Agent visibility rule for scoped retrieval: a node is visible to an agent
@@ -882,11 +1016,15 @@ impl MenteDb {
         Self::open_with_config(path, CognitiveConfig::default())
     }
 
-    /// Set the hybrid-search fusion strategy for this instance. The engine opens
-    /// with rank-only fusion; a host calls this after `open` to enable the
-    /// magnitude-aware path from its own configuration, e.g. to A/B it in prod.
+    /// Set the hybrid-search fusion strategy for this instance, after `open`,
+    /// from the host's own configuration.
     pub fn set_fusion(&mut self, fusion: FusionConfig) {
         self.index.set_fusion(fusion);
+    }
+
+    /// Set the limits of the vector leg's scale in magnitude aware fusion.
+    pub fn set_similarity_spread(&mut self, spread: SimilaritySpread) {
+        self.index.set_similarity_spread(spread);
     }
 
     /// Opens a MenteDB instance with custom cognitive configuration.
@@ -981,6 +1119,21 @@ impl MenteDb {
                 reindexed += 1;
             }
         }
+        // Passage vectors are kept in the records, so they are read back, never
+        // made again.
+        if index.passages_outdated() {
+            for page_id in page_map.values() {
+                let Ok(node) = storage.load_memory(*page_id) else {
+                    continue;
+                };
+                if node.passages.is_some() {
+                    index.index_passages(&node);
+                }
+                if node.situation_vectors.is_some() {
+                    index.index_situations(&node);
+                }
+            }
+        }
         // After an erase a crash interrupted, the vectors are scrubbed too,
         // not only tombstoned (see `erase::finish_pending_erase`).
         let erase_pending = erase::pending(path);
@@ -1033,6 +1186,17 @@ impl MenteDb {
             }
             if backfilled > 0 {
                 info!(backfilled, "backfilled browse index reserved keys");
+            }
+        }
+
+        // The owner index is derived from those keys. A memory it still lacks
+        // (stored without a vector after the last snapshot) is indexed now.
+        index.rebuild_owners();
+        for (memory_id, page_id) in &page_map {
+            if !index.owners.contains(*memory_id)
+                && let Ok(node) = storage.load_memory(*page_id)
+            {
+                index.index_memory(&node);
             }
         }
 
@@ -1122,6 +1286,7 @@ impl MenteDb {
             enrichment_pending: RwLock::new(false),
             pending_access: parking_lot::Mutex::new(HashMap::new()),
             erase_serial: parking_lot::Mutex::new(()),
+            session_lines: parking_lot::Mutex::new(recall::SessionLines::default()),
         };
         if erase_pending {
             db.finish_pending_erase()?;
@@ -1191,6 +1356,9 @@ impl MenteDb {
                 self.write_inference = WriteInferenceEngine::with_config(
                     self.cognitive_config.inference_config.clone(),
                 );
+                if let Some(noise) = cal.noise() {
+                    self.index.set_cosine_noise(noise.std_dev);
+                }
                 self.calibration = Some(cal);
             }
             Err(e) => {
@@ -1295,12 +1463,8 @@ impl MenteDb {
         // A memory stored without a vector is invisible to semantic search,
         // contradiction checks and dedup. Embed it here when an embedder is
         // configured, so callers that send only text are still searchable.
-        if node.embedding.is_empty()
-            && !node.content.is_empty()
-            && let Some(e) = &self.embedder
-        {
-            node.embedding = e.embed(&node.content)?;
-        }
+        self.embed_nodes(std::slice::from_mut(&mut node))?;
+        check_vector(&node.embedding)?;
         let id = node.id;
         debug!("Storing memory {}", id);
 
@@ -1323,6 +1487,7 @@ impl MenteDb {
             && let Some(of) = self.find_duplicate_standing_rule(&node)
         {
             debug!("scope:always dedup: {id} matches an existing standing rule, skipping insert");
+            self.lend_situations(&node, of)?;
             return Ok(StoreOutcome::Duplicate { of });
         }
 
@@ -1338,6 +1503,7 @@ impl MenteDb {
             && let Some(of) = self.find_paraphrase_duplicate_of(&node)
         {
             debug!("memory dedup: {id} is a paraphrase of an existing memory, skipping insert");
+            self.lend_situations(&node, of)?;
             return Ok(StoreOutcome::Duplicate { of });
         }
 
@@ -1371,7 +1537,8 @@ impl MenteDb {
 
         // Run write inference to auto-create edges and detect contradictions.
         if self.cognitive_config.write_inference {
-            self.run_write_inference(&node);
+            let links = self.run_write_inference(&node);
+            self.add_inferred_links(&links);
         }
 
         Self::record_latency(&self.store_latency_us, started.elapsed());
@@ -1445,21 +1612,14 @@ impl MenteDb {
         min_overlap: f32,
         guard_value_update: bool,
     ) -> Option<MemoryId> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-        let Ok(candidates) = self.recall_hybrid_scoped_at_mode(
+        if node.is_raw_turn() {
+            return self.find_repeated_turn(node);
+        }
+        let Ok(candidates) = self.nearest(
             &node.embedding,
-            None,
-            5,
-            now,
-            None,
-            false,
-            None,
+            DUPLICATE_CANDIDATES,
             Some(node.agent_id),
             Some(node.user_id),
-            None,
         ) else {
             return None;
         };
@@ -1467,6 +1627,7 @@ impl MenteDb {
         if new_tokens.is_empty() {
             return None;
         }
+        let now = Self::now_micros();
         for (id, _) in candidates {
             if id == node.id {
                 continue;
@@ -1479,22 +1640,26 @@ impl MenteDb {
             if existing.agent_id != node.agent_id || existing.user_id != node.user_id {
                 continue;
             }
+            // A conversation turn is a source, never a copy of the fact drawn
+            // from it. And the same words are another memory when someone else
+            // said them or meant them otherwise: the user deciding on what the
+            // assistant had only suggested must not be lost in the suggestion.
+            if existing.is_raw_turn() || !existing.same_origin(node) {
+                continue;
+            }
+            // Something to do later is the same only as one that is still
+            // open for the same moment: asked for again after it was done, it
+            // is to be done again.
+            let open = |n: &MemoryNode| n.intention.as_ref().filter(|i| i.is_open_at(now)).cloned();
+            if (node.intention.is_some() || existing.intention.is_some())
+                && !matches!((open(node), open(&existing)), (Some(a), Some(b)) if (&a.when, a.due) == (&b.when, b.due))
+            {
+                continue;
+            }
             // Scope tags are part of a memory's identity: the same sentence
             // scoped globally and scoped to a project are two memories, never
             // duplicates of each other.
-            let existing_scopes: std::collections::BTreeSet<&str> = existing
-                .tags
-                .iter()
-                .filter(|t| t.starts_with("scope:"))
-                .map(|t| t.as_str())
-                .collect();
-            let node_scopes: std::collections::BTreeSet<&str> = node
-                .tags
-                .iter()
-                .filter(|t| t.starts_with("scope:"))
-                .map(|t| t.as_str())
-                .collect();
-            if existing_scopes != node_scopes {
+            if recall::scope_tags(&existing) != recall::scope_tags(node) {
                 continue;
             }
             if existing.embedding.is_empty()
@@ -1531,6 +1696,38 @@ impl MenteDb {
         None
     }
 
+    /// The stored turn `node` repeats, if any. Turns are kept as said, so only
+    /// the same words sent again count: identical to the latest such turn of
+    /// the same session (a retried write), or, without a session, to a nearest
+    /// turn of the same owner.
+    fn find_repeated_turn(&self, node: &MemoryNode) -> Option<MemoryId> {
+        if node.session_id().is_some() {
+            return self
+                .last_turn_like(node)
+                .filter(|n| n.id != node.id && n.content == node.content)
+                .map(|n| n.id);
+        }
+        self.nearest(
+            &node.embedding,
+            DUPLICATE_CANDIDATES,
+            Some(node.agent_id),
+            Some(node.user_id),
+        )
+        .ok()?
+        .into_iter()
+        .filter_map(|(id, _)| self.get_memory(id).ok())
+        .find(|n| {
+            n.id != node.id
+                && n.is_raw_turn()
+                && n.session_id().is_none()
+                && n.agent_id == node.agent_id
+                && n.user_id == node.user_id
+                && n.tags == node.tags
+                && n.content == node.content
+        })
+        .map(|n| n.id)
+    }
+
     /// Retroactively merge paraphrase duplicates among the given memories,
     /// returning how many were merged away. For each memory that still exists,
     /// the same two-gate policy as write-time dedup finds a duplicate; the
@@ -1547,6 +1744,10 @@ impl MenteDb {
             let Ok(node) = self.get_memory(*id) else {
                 continue;
             };
+            // A merge removes one of the two, and these are never removed.
+            if node.stands_alone() {
+                continue;
+            }
             let Some(dup_id) = self.find_sweep_duplicate_of(&node) else {
                 continue;
             };
@@ -1625,38 +1826,215 @@ impl MenteDb {
         dot / (na.sqrt() * nb.sqrt())
     }
 
+    /// Store the halves of one conversation turn (what the user said, the
+    /// reply) in one logged write, so a turn costs one flush and is never
+    /// half kept. Returns the id each half has afterwards: a repeated one
+    /// names the memory already stored.
+    pub(crate) fn store_turn_halves(
+        &self,
+        mut halves: Vec<MemoryNode>,
+    ) -> MenteResult<Vec<MemoryId>> {
+        let started = std::time::Instant::now();
+        self.embed_nodes(&mut halves)?;
+        let repeats: Vec<Option<MemoryId>> = halves
+            .iter()
+            .map(|n| {
+                self.cognitive_config
+                    .memory_dedup
+                    .then(|| self.find_repeated_turn(n))
+                    .flatten()
+            })
+            .collect();
+        if let ([said, reply], [None, None]) = (&mut halves[..], &repeats[..]) {
+            reply.id = recall::paired_turn_id(said.id);
+        }
+        let ids = halves
+            .iter()
+            .zip(&repeats)
+            .map(|(n, repeat)| repeat.unwrap_or(n.id))
+            .collect();
+        let fresh: Vec<MemoryNode> = halves
+            .into_iter()
+            .zip(&repeats)
+            .filter_map(|(n, repeat)| repeat.is_none().then_some(n))
+            .collect();
+        if !fresh.is_empty() {
+            self.store_batch(fresh)?;
+        }
+        Self::record_latency(&self.store_latency_us, started.elapsed());
+        Ok(ids)
+    }
+
+    /// Embed what these nodes still lack: a vector for each that carries text
+    /// and none, one per passage for each long text (see [`PassageConfig`]),
+    /// and one per situation. Passages of a text that has changed since are
+    /// dropped. Without an embedder nodes stay as they are.
+    ///
+    /// A memory needs its own vector, so failing to get one is an error. It
+    /// can do without passages: when those fail the memory is stored as it is
+    /// and [`Self::add_missing_passages`] can add them later.
+    fn embed_nodes(&self, nodes: &mut [MemoryNode]) -> MenteResult<()> {
+        let cfg = &self.cognitive_config.passages;
+        let mut whole: Vec<(usize, String)> = Vec::new();
+        let mut long: Vec<(usize, String)> = Vec::new();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            intentions::settle_tags(node);
+            if self.cognitive_config.situations.max_per_memory > 0 {
+                situations::tidy(
+                    &mut node.situations,
+                    self.cognitive_config.situations.max_per_memory,
+                );
+            }
+            let when = node.situation_text();
+            if node
+                .situation_vectors
+                .as_ref()
+                .is_some_and(|v| !v.are_of(&when))
+            {
+                node.situation_vectors = None;
+            }
+            let text = node.indexed_text().into_owned();
+            if node.passages.as_ref().is_some_and(|p| !p.are_of(&text)) {
+                node.passages = None;
+            }
+            // Vectors of another dimension than the memory's own could never
+            // be found by the same query.
+            let fits = node.embedding.is_empty()
+                || self
+                    .embedder
+                    .as_ref()
+                    .is_some_and(|e| e.dimensions() == node.embedding.len());
+            if node.passages.is_none() && cfg.max > 0 && text.len() > cfg.from_bytes && fits {
+                long.push((i, text.clone()));
+            }
+            if node.embedding.is_empty() && !text.is_empty() {
+                whole.push((i, text));
+            }
+        }
+        let Some(embedder) = &self.embedder else {
+            return Ok(());
+        };
+        let texts: Vec<&str> = whole.iter().map(|(_, text)| text.as_str()).collect();
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_CHUNK) {
+            vectors.extend(embed_exactly(embedder.as_ref(), chunk)?);
+        }
+        for ((i, _), vector) in whole.iter().zip(vectors) {
+            nodes[*i].embedding = vector;
+        }
+
+        let parts: Vec<(usize, &str)> = long
+            .iter()
+            .enumerate()
+            .flat_map(|(l, (_, text))| {
+                // A text too long for `max` passages gets longer ones, so its
+                // end is never left out. A cut may fall halfway a passage.
+                split_windows(text, cfg.bytes.max((text.len() * 2).div_ceil(cfg.max)))
+                    .into_iter()
+                    .map(move |part| (l, part))
+            })
+            .collect();
+        let mut own: Vec<Vec<Vec<f32>>> = vec![Vec::new(); long.len()];
+        let mut wanted = vec![0usize; long.len()];
+        parts.iter().for_each(|(l, _)| wanted[*l] += 1);
+        for chunk in parts.chunks(EMBED_CHUNK) {
+            let texts: Vec<&str> = chunk.iter().map(|(_, part)| *part).collect();
+            match embed_exactly(embedder.as_ref(), &texts) {
+                Ok(vectors) => {
+                    for ((l, _), v) in chunk.iter().zip(vectors) {
+                        own[*l].push(v);
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "stored without the vectors of some passages");
+                    break;
+                }
+            }
+        }
+        for (((i, text), own), wanted) in long.iter().zip(&own).zip(wanted) {
+            let node = &mut nodes[*i];
+            if own.len() == wanted && own.iter().all(|v| v.len() == node.embedding.len()) {
+                node.passages = Some(Passages::new(text, own));
+            }
+        }
+        self.embed_situations(nodes, embedder.as_ref());
+        Ok(())
+    }
+
+    /// Embed the situations of these nodes that have no vectors yet. Like
+    /// passages they can be added later, so failing is not an error.
+    fn embed_situations(&self, nodes: &mut [MemoryNode], embedder: &dyn EmbeddingProvider) {
+        let wanting: Vec<usize> = (0..nodes.len())
+            .filter(|i| self.lacks_situation_vectors(&nodes[*i]))
+            .collect();
+        let texts: Vec<&str> = wanting
+            .iter()
+            .flat_map(|i| nodes[*i].situations.iter().map(String::as_str))
+            .collect();
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_CHUNK) {
+            match embed_exactly(embedder, chunk) {
+                Ok(v) => vectors.extend(v),
+                Err(e) => {
+                    warn!(error = %e, "stored without the vectors of some situations");
+                    break;
+                }
+            }
+        }
+        let mut vectors = vectors.into_iter();
+        for i in wanting {
+            let node = &mut nodes[i];
+            let own: Vec<Vec<f32>> = vectors.by_ref().take(node.situations.len()).collect();
+            if own.len() == node.situations.len()
+                && own
+                    .iter()
+                    .all(|v| v.len() == node.embedding.len() && check_vector(v).is_ok())
+            {
+                node.situation_vectors = Some(Passages::new(&node.situation_text(), &own));
+            }
+        }
+    }
+
+    /// A skipped duplicate may say when the memory it repeats matters, where
+    /// that one does not yet.
+    fn lend_situations(&self, duplicate: &MemoryNode, of: MemoryId) -> MenteResult<()> {
+        if duplicate.situations.is_empty() || !self.get_memory(of)?.situations.is_empty() {
+            return Ok(());
+        }
+        let patch = MemoryPatch {
+            situations: Some(duplicate.situations.clone()),
+            ..MemoryPatch::default()
+        };
+        self.update_memory_fields(of, &patch).map(|_| ())
+    }
+
+    /// Replace the text of a stored memory everywhere: its record, its vector
+    /// and passages, and every index. Without an embedder it keeps its vector,
+    /// which is all a search by meaning could still find it with. When the
+    /// embedder fails it has none until [`Self::reembed_ids`] makes one.
+    fn rewrite_text(&self, page: PageId, mut node: MemoryNode, text: String) -> MenteResult<()> {
+        node.content = text;
+        if self.embedder.is_some() {
+            node.embedding = Vec::new();
+        }
+        if let Err(e) = self.embed_nodes(std::slice::from_mut(&mut node)) {
+            warn!(error = %e, id = %node.id, "changed a text without a vector for it");
+        }
+        self.update_node(page, &node)?;
+        self.index.index_memory(&node);
+        Ok(())
+    }
+
     /// Store multiple memories in a single batch transaction.
     ///
     /// Uses a single WAL lock for all writes, avoiding per-write overhead of
     /// flock acquisition, header reload, and LSN scan. Significantly faster
     /// for bulk inserts.
     pub fn store_batch(&self, mut nodes: Vec<MemoryNode>) -> MenteResult<Vec<MemoryId>> {
-        // Embed nodes sent without a vector in one provider call, as `store`
-        // does one at a time.
-        if let Some(e) = &self.embedder {
-            let missing: Vec<usize> = nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.embedding.is_empty() && !n.content.is_empty())
-                .map(|(i, _)| i)
-                .collect();
-            if !missing.is_empty() {
-                let texts: Vec<&str> = missing.iter().map(|&i| nodes[i].content.as_str()).collect();
-                let vectors = e.embed_batch(&texts)?;
-                if vectors.len() != missing.len() {
-                    return Err(MenteError::Storage(format!(
-                        "embedder returned {} vectors for {} texts",
-                        vectors.len(),
-                        missing.len()
-                    )));
-                }
-                for (i, v) in missing.into_iter().zip(vectors) {
-                    nodes[i].embedding = v;
-                }
-            }
-        }
+        self.embed_nodes(&mut nodes)?;
         // Validate all embeddings upfront
         for node in &nodes {
+            check_vector(&node.embedding)?;
             if self.embedding_dim > 0
                 && !node.embedding.is_empty()
                 && node.embedding.len() != self.embedding_dim
@@ -1694,8 +2072,18 @@ impl MenteDb {
         let mut ids = Vec::with_capacity(nodes.len());
         for node in &nodes {
             self.index.index_memory(node);
-            self.graph.add_memory(node.id);
             ids.push(node.id);
+        }
+        self.graph.add_memories(&ids);
+        // Keep the O(1) dashboard counts current, as `store` does.
+        if self
+            .scope_counts_ready
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut counts = self.scope_counts.write();
+            for (node, _) in nodes.iter().zip(&replaces).filter(|(_, r)| r.is_none()) {
+                counts.apply(node, 1, &self.cognitive_config.hidden_count_tags);
+            }
         }
         self.stores
             .fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1703,9 +2091,11 @@ impl MenteDb {
         // Batch inserts get the same auto-linking, contradiction detection,
         // and invalidation as single stores.
         if self.cognitive_config.write_inference {
-            for node in &nodes {
-                self.run_write_inference(node);
-            }
+            let links: Vec<MemoryEdge> = nodes
+                .iter()
+                .flat_map(|node| self.run_write_inference(node))
+                .collect();
+            self.add_inferred_links(&links);
         }
 
         Ok(ids)
@@ -1716,13 +2106,27 @@ impl MenteDb {
     /// Parses the query, builds an execution plan, runs it against the
     /// appropriate indexes/graph, and assembles the results into a
     /// token-budget-aware context window.
+    ///
+    /// Reads the whole database. Use [`recall_scoped`](Self::recall_scoped)
+    /// on behalf of one agent or user.
     pub fn recall(&self, query: &str) -> MenteResult<ContextWindow> {
+        self.recall_scoped(query, None, None)
+    }
+
+    /// [`recall`](Self::recall) limited to what `agent` and `user` may see:
+    /// their own memories and those owned by nobody. None leaves an axis open.
+    pub fn recall_scoped(
+        &self,
+        query: &str,
+        agent: Option<AgentId>,
+        user: Option<UserId>,
+    ) -> MenteResult<ContextWindow> {
         debug!("Recalling with query: {}", query);
         self.recalls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let plan = Mql::parse(query)?;
 
-        let scored = self.execute_plan(&plan, Self::now_micros())?;
+        let scored = self.execute_plan(&plan, Self::now_micros(), (agent, user))?;
         let config = AssemblyConfig::default();
         let window = ContextAssembler::assemble(scored, vec![], &config);
         Ok(window)
@@ -1732,18 +2136,34 @@ impl MenteDb {
     /// a context window. This is the raw query primitive behind `recall` (which
     /// additionally packs the results into a token-budgeted context), and it powers
     /// the `mentedb` CLI and the admin query endpoint.
+    ///
+    /// Reads the whole database. Use [`query_scoped`](Self::query_scoped) on
+    /// behalf of one agent or user.
     pub fn query(&self, mql: &str) -> MenteResult<Vec<ScoredMemory>> {
+        self.query_scoped(mql, None, None)
+    }
+
+    /// [`query`](Self::query) limited to what `agent` and `user` may see:
+    /// their own memories and those owned by nobody. LIMIT counts visible
+    /// memories. None leaves an axis open.
+    pub fn query_scoped(
+        &self,
+        mql: &str,
+        agent: Option<AgentId>,
+        user: Option<UserId>,
+    ) -> MenteResult<Vec<ScoredMemory>> {
         self.recalls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.query_at(mql, Self::now_micros())
+        self.execute_plan(&Mql::parse(mql)?, Self::now_micros(), (agent, user))
     }
 
     /// [`query`](Self::query) evaluated as of `now` (microseconds since the
     /// epoch): every `salience` comparison and `ORDER BY salience` in the
     /// query reads the memory's decayed salience at this one instant.
+    #[cfg(test)]
     pub(crate) fn query_at(&self, mql: &str, now: u64) -> MenteResult<Vec<ScoredMemory>> {
         let plan = Mql::parse(mql)?;
-        self.execute_plan(&plan, now)
+        self.execute_plan(&plan, now, (None, None))
     }
 
     /// The current time in microseconds since the epoch.
@@ -1768,7 +2188,7 @@ impl MenteDb {
     ) -> MenteResult<ContextWindow> {
         use crate::reranker::RerankCandidate;
         let plan = Mql::parse(query)?;
-        let mut scored = self.execute_plan(&plan, Self::now_micros())?;
+        let mut scored = self.execute_plan(&plan, Self::now_micros(), (None, None))?;
 
         let candidates: Vec<RerankCandidate<'_>> = scored
             .iter()
@@ -1795,7 +2215,9 @@ impl MenteDb {
 
     /// Shortcut for vector similarity search.
     ///
-    /// Returns the top-k most similar memory IDs with their scores.
+    /// Returns the top-k most similar memory IDs with their true cosine
+    /// similarity, highest first, so the value can be compared with a
+    /// similarity threshold. Age and salience play no part.
     /// Memories that have been superseded, contradicted, or temporally
     /// invalidated are automatically excluded from results.
     pub fn recall_similar(&self, embedding: &[f32], k: usize) -> MenteResult<Vec<(MemoryId, f32)>> {
@@ -1881,28 +2303,32 @@ impl MenteDb {
             return Ok(Vec::new());
         }
         let cfg = &self.cognitive_config;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-
-        let pool = k.saturating_mul(cfg.action_overfetch.max(1));
-        let hits =
-            self.recall_hybrid_at(action_embedding, action_text, pool, now, None, None, None)?;
+        // Searched within the caller's scope, so another owner's memories
+        // never take the places of the caller's rules.
+        let hits = self
+            .recall_detailed(&RecallRequest {
+                query_text: action_text,
+                agent: agent_id,
+                user: user_id,
+                ..RecallRequest::new(
+                    action_embedding,
+                    k.saturating_mul(cfg.action_overfetch.max(1)),
+                )
+            })?
+            .hits;
 
         let action_tokens: Vec<String> = action_text
             .map(|t| keyword_tokens(t, cfg.action_keyword_min_len))
             .unwrap_or_default();
 
         let mut scored: Vec<(MemoryNode, f32)> = Vec::new();
-        for (id, _fused) in hits {
-            let Ok(node) = self.get_memory(id) else {
+        for hit in hits {
+            let Ok(node) = self.get_memory(hit.id) else {
                 continue;
             };
-            if !node.is_valid_at(now)
-                || !agent_visible(node.agent_id, agent_id)
-                || !user_visible(node.user_id, user_id)
-            {
+            // Something to do later shows when its moment has come, not because
+            // it resembles what is being done.
+            if node.intention.is_some() {
                 continue;
             }
             let weight = cfg.action_type_weights[action_type_index(node.memory_type)];
@@ -1912,10 +2338,15 @@ impl MenteDb {
             // True cosine is the semantic signal; a shared keyword is the
             // lexical one. Absolute cosine thresholds are embedder-coupled, so
             // the keyword path is what carries recall when the vector is weak.
-            let sim = Self::cosine(action_embedding, &node.embedding);
+            // An action that is a situation the memory is for counts the same.
+            let woken = hit.situation.is_some();
+            let sim = hit
+                .similarity
+                .unwrap_or(0.0)
+                .max(hit.situation.unwrap_or(0.0));
             let keyword = !action_tokens.is_empty()
                 && shares_keyword(&action_tokens, &node.content, cfg.action_keyword_min_len);
-            if sim < cfg.action_min_similarity && !keyword {
+            if sim < cfg.action_min_similarity && !keyword && !woken {
                 continue;
             }
             let relevance = sim
@@ -1963,14 +2394,27 @@ impl MenteDb {
         tags: Option<&[&str]>,
         time_range: Option<(Timestamp, Timestamp)>,
     ) -> MenteResult<Vec<(MemoryId, f32)>> {
-        self.recall_hybrid_at(embedding, None, k, at, tags, time_range, None)
+        let req = RecallRequest {
+            at: Some(at),
+            tags,
+            time_range,
+            order: RecallOrder::Similarity,
+            ..RecallRequest::new(embedding, k)
+        };
+        Ok(self
+            .recall_detailed(&req)?
+            .hits
+            .into_iter()
+            .map(|h| (h.id, h.score))
+            .collect())
     }
 
     /// Hybrid search combining vector similarity and BM25 keyword matching.
     ///
     /// When `query_text` is provided, BM25 results are fused with vector
-    /// results via Reciprocal Rank Fusion (RRF) for better recall on
-    /// exact entity names, dates, and specific terms.
+    /// results for better recall on exact entity names, dates, and specific
+    /// terms. The returned value is a ranking score, not a similarity: use
+    /// [`Self::recall_detailed`] for both.
     #[allow(clippy::too_many_arguments)]
     pub fn recall_hybrid_at(
         &self,
@@ -2074,215 +2518,24 @@ impl MenteDb {
         current_project: Option<&str>,
         opts: &HybridOptions<'_>,
     ) -> MenteResult<Vec<(MemoryId, f32)>> {
-        let started = std::time::Instant::now();
-        let reranker: Option<&dyn crate::reranker::Reranker> =
-            opts.reranker.or(self.reranker.as_deref());
-        let mmr_lambda = opts.mmr_lambda.unwrap_or(self.cognitive_config.mmr_lambda);
-        let decay_on_recall = self.cognitive_config.decay_on_recall;
-        let decay_in_selection = decay_on_recall && !opts.relevance_first;
-        debug!(
-            "Recall hybrid, k={}, at={}, bm25={}, tags_or={}",
-            k,
-            at,
-            query_text.is_some(),
-            tags_or
-        );
-        // Project scope weight: precompute the current project's scope tag and the
-        // retained fraction for cross-project memories. None (or empty) disables
-        // the weighting entirely, which is the "search across all projects"
-        // override.
-        let current_project_tag = current_project
-            .filter(|p| !p.is_empty())
-            .map(|p| format!("scope:project:{p}"));
-        let cross_project_keep = 1.0 - self.cognitive_config.project_scope_penalty;
-        // When a reranker or the MMR diversity pass is active, over-fetch a larger
-        // candidate pool so it can promote (or diversify in) a relevant hit the
-        // first pass ranked outside the top k; otherwise the usual 3x over-fetch
-        // covers results filtered out below.
-        let want_rerank = reranker.is_some() && query_text.map(|q| !q.is_empty()).unwrap_or(false);
-        let want_mmr = mmr_lambda < 1.0;
-        let fetch_k = if want_rerank || want_mmr {
-            k.saturating_mul(self.cognitive_config.rerank_pool_factor.max(1))
-        } else {
-            k * 3
-        };
-        let restrict = opts.provenance.and_then(|f| self.memory_ids_matching(f));
-        let results = self.index.hybrid_search_restricted(
-            embedding,
+        let req = RecallRequest {
             query_text,
+            at: Some(at),
             tags,
             tags_or,
             time_range,
-            restrict.as_ref(),
-            fetch_k,
-        );
-        let contradicts_hides = self.cognitive_config.inference_config.contradiction_policy
-            == ContradictionPolicy::Supersede;
-        // Resolve pages and drop superseded hits under the locks, then load
-        // with no lock held, so a writer waiting on either lock (and every
-        // reader queued behind it) is never stuck behind this recall's I/O.
-        // Lock order when both are held: `page_map` first, then the graph.
-        let resolved: Vec<(MemoryId, f32, Option<PageId>)> = {
-            let pm = self.page_map.read();
-            let graph = self.graph.graph();
-            results
-                .into_iter()
-                .filter(|(id, _)| {
-                    // Exclude memories that an active Supersedes/Contradicts
-                    // edge has invalidated. Under the Flag contradiction policy
-                    // a Contradicts edge is a hint for the caller, so both
-                    // sides stay recallable and only Supersedes hides a memory.
-                    !graph.incoming(*id).iter().any(|(_, e)| {
-                        (e.edge_type == EdgeType::Supersedes
-                            || (e.edge_type == EdgeType::Contradicts && contradicts_hides))
-                            && e.is_valid_at(at)
-                    })
-                })
-                .map(|(id, raw_score)| (id, raw_score, pm.get(&id).copied()))
-                .collect()
+            agent,
+            user,
+            current_project,
+            options: *opts,
+            ..RecallRequest::new(embedding, k)
         };
-        // (id, score, content for a reranker, embedding for the MMR pass); the
-        // last two are captured only when their stage is active.
-        type ScoredCandidate = (MemoryId, f32, Option<String>, Option<Vec<f32>>);
-        let deferred_decay: std::cell::RefCell<HashMap<MemoryId, f32>> =
-            std::cell::RefCell::new(HashMap::new());
-        let mut scored: Vec<ScoredCandidate> = resolved
+        Ok(self
+            .recall_detailed(&req)?
+            .hits
             .into_iter()
-            .filter_map(|(id, raw_score, page_id)| {
-                // Without a page entry we cannot check validity or decay; keep
-                // the raw score rather than silently dropping the hit.
-                let Some(page_id) = page_id else {
-                    return Some((id, raw_score, None, None));
-                };
-                let Ok(node) = self.storage.load_memory(page_id) else {
-                    return Some((id, raw_score, None, None));
-                };
-                // Drop memories outside their validity window or not visible to
-                // this (user, agent) scope. Both owner axes must pass.
-                let visible =
-                    agent_visible(node.agent_id, agent) && user_visible(node.user_id, user);
-                if !node.is_valid_at(at) || !visible {
-                    return None;
-                }
-                // Decay at recall time: the index salience cache is frozen at
-                // insert, so recomputing decayed salience here is what actually
-                // lets decay affect ranking on this hot path. Blend 70%
-                // similarity with 30% freshly decayed salience, matching the
-                // MQL path, so old, unaccessed memories rank lower.
-                // With relevance first selection the blend is deferred until
-                // the top k are chosen, so decay only reorders within them.
-                let score = if decay_in_selection {
-                    let decayed = self.decayed_salience_at(&node, at);
-                    raw_score * 0.7 + decayed * 0.3
-                } else {
-                    raw_score
-                };
-                if decay_on_recall && !decay_in_selection {
-                    deferred_decay
-                        .borrow_mut()
-                        .insert(id, self.decayed_salience_at(&node, at));
-                }
-                // Weight down a memory that belongs to a DIFFERENT project than
-                // the query's current project. Same-project and global (no
-                // scope:project tag) memories are unaffected, so cross-project
-                // recall still works when a memory is strongly relevant, it is
-                // just ranked below the current project's.
-                let score = match &current_project_tag {
-                    Some(cpt)
-                        if node
-                            .tags
-                            .iter()
-                            .any(|t| t.starts_with("scope:project:") && t != cpt) =>
-                    {
-                        score * cross_project_keep
-                    }
-                    _ => score,
-                };
-                // Capture the content only when a reranker will consume it, and
-                // the embedding only when the MMR pass will, so the default path
-                // pays no extra allocation.
-                let content = if want_rerank {
-                    Some(node.content.clone())
-                } else {
-                    None
-                };
-                let embedding = if want_mmr && !node.embedding.is_empty() {
-                    Some(node.embedding.clone())
-                } else {
-                    None
-                };
-                Some((id, score, content, embedding))
-            })
-            .collect();
-        // Optional second pass: reorder the whole fetched pool by the installed
-        // reranker over the query text, before the sort cuts to k, so it can lift
-        // a candidate the first pass ranked outside the top k.
-        if want_rerank
-            && let Some(reranker) = reranker
-            && let Some(qt) = query_text
-        {
-            use crate::reranker::RerankCandidate;
-            let new_scores: std::collections::HashMap<MemoryId, f32> = {
-                let cands: Vec<RerankCandidate<'_>> = scored
-                    .iter()
-                    .map(|(id, sc, content, _)| RerankCandidate {
-                        id: *id,
-                        content: content.as_deref().unwrap_or(""),
-                        score: *sc,
-                    })
-                    .collect();
-                reranker.rerank(qt, &cands).into_iter().collect()
-            };
-            for (id, sc, _, _) in scored.iter_mut() {
-                if let Some(&ns) = new_scores.get(id) {
-                    *sc = ns;
-                }
-            }
-        }
-        // Re-rank by the (decay-adjusted, then optionally reranked) score before
-        // cutting to k, so the ranking reorders results rather than relabeling them.
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let scored: Vec<(MemoryId, f32)> = if want_mmr && scored.len() > 1 {
-            // Diversity pass: greedily pick k relevant-yet-distinct memories from
-            // the sorted pool, so near-duplicates do not all fill the budget.
-            let rel: Vec<f32> = scored.iter().map(|(_, sc, _, _)| *sc).collect();
-            let emb: Vec<Option<&[f32]>> = scored.iter().map(|(_, _, _, e)| e.as_deref()).collect();
-            mmr::mmr_select(&rel, &emb, mmr_lambda, k)
-                .into_iter()
-                .map(|i| (scored[i].0, scored[i].1))
-                .collect()
-        } else {
-            scored.truncate(k);
-            scored.into_iter().map(|(id, sc, _, _)| (id, sc)).collect()
-        };
-        // Relevance first: the top k were chosen on relevance alone; now blend
-        // in decayed salience and reorder just those.
-        let scored = {
-            let deferred = deferred_decay.into_inner();
-            if deferred.is_empty() {
-                scored
-            } else {
-                let mut blended: Vec<(MemoryId, f32)> = scored
-                    .into_iter()
-                    .map(|(id, sc)| match deferred.get(&id) {
-                        Some(d) => (id, sc * 0.7 + d * 0.3),
-                        None => (id, sc),
-                    })
-                    .collect();
-                blended.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                blended
-            }
-        };
-        // Only searches made on a caller's behalf count as an access; the
-        // engine's own internal recalls pass the default options.
-        if opts.record_access && self.cognitive_config.refresh_access_on_search {
-            self.note_access(scored.iter().map(|(id, _)| *id));
-        }
-        // Time only (do not increment recalls here): recall()/query() already
-        // count the read, and they reach this hybrid core via execute_plan, so
-        // counting here too would double-count them.
-        Self::record_latency(&self.search_latency_us, started.elapsed());
-        Ok(scored)
+            .map(|h| (h.id, h.score))
+            .collect())
     }
 
     /// Multi-query search with Reciprocal Rank Fusion (RRF).
@@ -2467,6 +2720,31 @@ impl MenteDb {
             current = prev;
         }
         Ok(history)
+    }
+
+    /// The version of a fact that `id` replaced last, for showing it beside
+    /// the current one. Recall hides a replaced memory, so without this "what
+    /// was it before" cannot be answered. None when nothing was replaced, or
+    /// when the older one belongs to another owner, says the same, or was never
+    /// so itself (a suggestion, a plan).
+    pub fn earlier_version(&self, id: MemoryId) -> Option<MemoryNode> {
+        let node = self.get_memory(id).ok()?;
+        self.graph
+            .graph()
+            .outgoing(id)
+            .into_iter()
+            .filter(|(_, edge)| {
+                edge.edge_type == EdgeType::Supersedes && edge.valid_until.is_none()
+            })
+            .filter_map(|(older, _)| self.get_memory(older).ok())
+            .filter(|older| {
+                older.agent_id == node.agent_id
+                    && older.user_id == node.user_id
+                    && !older.stands_alone()
+                    && older.is_settled()
+                    && older.content.trim() != node.content.trim()
+            })
+            .max_by_key(MemoryNode::effective_time)
     }
 
     /// Returns all memory IDs currently stored in the database.
@@ -2891,12 +3169,23 @@ impl MenteDb {
     }
 
     /// Removes a memory from storage, indexes, and the graph.
+    ///
+    /// One half of a conversation turn takes the other with it: what the user
+    /// said and the reply are stored apart but are one turn.
     pub fn forget(&self, id: MemoryId) -> MenteResult<()> {
+        if let Some(other) = self.other_half(id) {
+            self.forget_one(other)?;
+        }
+        self.forget_one(id)
+    }
+
+    fn forget_one(&self, id: MemoryId) -> MenteResult<()> {
         debug!("Forgetting memory {}", id);
 
         if let Some(page_id) = self.page_of(id) {
             if let Ok(node) = self.storage.load_memory(page_id) {
                 self.index.remove_memory(id, &node);
+                self.drop_session_line(&node);
                 if self
                     .scope_counts_ready
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -3046,29 +3335,25 @@ impl MenteDb {
     /// Finds semantically similar existing memories, runs the inference engine
     /// to detect contradictions and relationships, then applies the actions
     /// (creating edges, invalidating superseded memories, etc.).
-    fn run_write_inference(&self, new_memory: &MemoryNode) {
+    /// Compare a new memory with its neighbours and act on what that shows.
+    /// Returns the plain links it implies, for the caller to add with those of
+    /// the other memories of the same write.
+    #[must_use]
+    fn run_write_inference(&self, new_memory: &MemoryNode) -> Vec<MemoryEdge> {
         // Find candidate memories to compare against via vector search.
         // We load a small set of the most similar memories.
         let candidates = if !new_memory.embedding.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
             // Scope to the new memory's owner on BOTH axes: contradiction and
             // relationship inference must never compare against another user's
             // or another agent's memories. Nil owned (shared/global) memories
-            // stay in scope.
-            self.recall_hybrid_scoped_at_mode(
+            // stay in scope. Nearest by true cosine, so an old memory this one
+            // replaces is found however much fresher everything else is. One
+            // extra because the new memory finds itself.
+            self.nearest(
                 &new_memory.embedding,
-                None,
-                20,
-                now,
-                None,
-                false,
-                None,
+                WRITE_INFERENCE_CANDIDATES + 1,
                 Some(new_memory.agent_id),
                 Some(new_memory.user_id),
-                None,
             )
             .unwrap_or_default()
         } else {
@@ -3076,7 +3361,7 @@ impl MenteDb {
         };
 
         if candidates.is_empty() {
-            return;
+            return Vec::new();
         }
 
         // Load the actual MemoryNode data for each candidate.
@@ -3092,7 +3377,7 @@ impl MenteDb {
             .collect();
 
         if existing.is_empty() {
-            return;
+            return Vec::new();
         }
 
         let actions = self
@@ -3100,7 +3385,26 @@ impl MenteDb {
             .infer_on_write(new_memory, &existing, &[]);
 
         let action_count = actions.len();
-        for action in actions {
+        let (links, others): (Vec<_>, Vec<_>) = actions
+            .into_iter()
+            .partition(|a| matches!(a, InferredAction::CreateEdge { .. }));
+        let mut links: Vec<MemoryEdge> = links
+            .into_iter()
+            .filter_map(|a| match a {
+                InferredAction::CreateEdge {
+                    source,
+                    target,
+                    edge_type,
+                    weight,
+                } => Some(Self::inferred_edge(source, target, edge_type, weight)),
+                _ => None,
+            })
+            .collect();
+        // A belief change spreads along links, so they go in before it.
+        if !others.is_empty() {
+            self.add_inferred_links(&std::mem::take(&mut links));
+        }
+        for action in others {
             if let Err(e) = self.apply_inferred_action(action) {
                 warn!("Failed to apply inferred action: {}", e);
             }
@@ -3110,6 +3414,35 @@ impl MenteDb {
                 "Write inference for {} produced {} actions",
                 new_memory.id, action_count
             );
+        }
+        links
+    }
+
+    /// Add links the engine inferred, in one logged write. Links already in
+    /// the graph are left as they are. Failing to link is not a failure to
+    /// store.
+    fn add_inferred_links(&self, links: &[MemoryEdge]) {
+        let links: Vec<MemoryEdge> = {
+            let graph = self.graph.graph();
+            links
+                .iter()
+                .filter(|l| {
+                    !graph
+                        .outgoing(l.source)
+                        .iter()
+                        .any(|(target, e)| *target == l.target && e.edge_type == l.edge_type)
+                })
+                .cloned()
+                .collect()
+        };
+        if self.graph.add_relationships(&links).is_ok() {
+            return;
+        }
+        // One end was forgotten meanwhile: keep the links that still hold.
+        for link in &links {
+            if let Err(e) = self.graph.add_relationship(link) {
+                warn!("Failed to add inferred link: {}", e);
+            }
         }
     }
 
@@ -3165,6 +3498,24 @@ impl MenteDb {
         Ok(changed)
     }
 
+    fn inferred_edge(
+        source: MemoryId,
+        target: MemoryId,
+        edge_type: EdgeType,
+        weight: f32,
+    ) -> MemoryEdge {
+        MemoryEdge {
+            source,
+            target,
+            edge_type,
+            weight,
+            created_at: Self::now_micros(),
+            valid_from: None,
+            valid_until: None,
+            label: None,
+        }
+    }
+
     /// Apply a single inferred action from the write inference engine.
     fn apply_inferred_action(&self, action: InferredAction) -> MenteResult<()> {
         match action {
@@ -3174,25 +3525,12 @@ impl MenteDb {
                 edge_type,
                 weight,
             } => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64;
-                let edge = MemoryEdge {
-                    source,
-                    target,
-                    edge_type,
-                    weight,
-                    created_at: now,
-                    valid_from: None,
-                    valid_until: None,
-                    label: None,
-                };
                 debug!(
                     "Auto-creating {:?} edge {} -> {}",
                     edge_type, source, target
                 );
-                self.graph.add_relationship(&edge)?;
+                self.graph
+                    .add_relationship(&Self::inferred_edge(source, target, edge_type, weight))?;
             }
             InferredAction::InvalidateMemory {
                 memory,
@@ -3204,7 +3542,8 @@ impl MenteDb {
                     memory, superseded_by
                 );
                 self.invalidate_memory(memory, valid_until)?;
-                // Also create the Supersedes edge.
+                // Also create the Supersedes edge, in force from the moment
+                // the old value stopped being current.
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -3215,7 +3554,7 @@ impl MenteDb {
                     edge_type: EdgeType::Supersedes,
                     weight: 1.0,
                     created_at: now,
-                    valid_from: None,
+                    valid_from: Some(valid_until),
                     valid_until: None,
                     label: None,
                 };
@@ -3310,13 +3649,10 @@ impl MenteDb {
                 reason,
             } => {
                 debug!("Updating content of {}: {}", memory, reason);
-                if let Ok(mut node) = self.get_memory(memory) {
-                    node.content = new_content;
-                    if let Some(pid) = self.page_of(memory) {
-                        self.update_node(pid, &node)?;
-                    }
-                    self.index.remove_memory(memory, &node);
-                    self.index.index_memory(&node);
+                if let Ok(node) = self.get_memory(memory)
+                    && let Some(page) = self.page_of(memory)
+                {
+                    self.rewrite_text(page, node, new_content)?;
                 }
             }
         }
@@ -3354,6 +3690,7 @@ impl MenteDb {
                 .any(|e| e == t)
         });
         tagged
+            || memory.intention.is_some()
             || self
                 .cognitive_config
                 .decay_exempt_attribute
@@ -3516,13 +3853,55 @@ impl MenteDb {
             if embedding.len() != target {
                 continue;
             }
+            check_vector(&embedding)?;
             self.index.remove_vector_only(node.id);
             node.embedding = embedding;
+            node.passages = None;
+            node.situation_vectors = None;
+            self.embed_nodes(std::slice::from_mut(&mut node))?;
             self.update_node(*pid, &node)?;
             self.index.index_memory(&node);
             reembedded += 1;
         }
         Ok(reembedded)
+    }
+
+    /// Give long memories stored before passages existed their passage
+    /// vectors (see [`PassageConfig`]), and memories whose situations could not
+    /// be embedded when they were stored the vectors of those. Returns how many were changed. Nothing
+    /// runs this on its own, since it costs embedding calls. Safe to repeat;
+    /// feed ids in chunks to bound each call's work, as with
+    /// [`Self::reembed_ids`].
+    pub fn add_missing_passages(&self, ids: &[MemoryId]) -> MenteResult<usize> {
+        let mut changed = 0;
+        for id in ids {
+            let Some(page) = self.page_map.read().get(id).copied() else {
+                continue;
+            };
+            let Ok(mut node) = self.storage.load_memory(page) else {
+                continue;
+            };
+            let lacks_situations = self.lacks_situation_vectors(&node);
+            if (node.passages.is_some() && !lacks_situations) || node.embedding.is_empty() {
+                continue;
+            }
+            let had_passages = node.passages.is_some();
+            self.embed_nodes(std::slice::from_mut(&mut node))?;
+            let passages = !had_passages && node.passages.is_some();
+            let situations = lacks_situations && node.situation_vectors.is_some();
+            if passages || situations {
+                if changed == 0 {
+                    let saved = self.path.join("indexes");
+                    self.index.outdate_saved_passages(&saved)?;
+                    self.index.outdate_saved_situations(&saved)?;
+                }
+                self.update_node(page, &node)?;
+                self.index.index_passages(&node);
+                self.index.index_situations(&node);
+                changed += 1;
+            }
+        }
+        Ok(changed)
     }
 
     // -----------------------------------------------------------------------
@@ -3550,22 +3929,56 @@ impl MenteDb {
             .all_pages()
             .into_iter()
             .filter_map(|pid| self.storage.load_memory(pid).ok())
-            .filter(|node| ConsolidationEngine::should_consolidate(node, now))
+            .filter(|node| {
+                ConsolidationEngine::should_consolidate(node, now)
+                    && !node.is_invalidated()
+                    && !self.has_summary(node.id)
+            })
             .collect();
 
         if eligible.is_empty() {
             return Ok(vec![]);
         }
 
-        Ok(self
-            .consolidation
-            .find_candidates(&eligible, min_cluster_size, similarity_threshold))
+        let by_id: HashMap<MemoryId, &MemoryNode> = eligible.iter().map(|m| (m.id, m)).collect();
+        let mut clusters =
+            self.consolidation
+                .find_candidates(&eligible, min_cluster_size, similarity_threshold);
+        // A cluster holding two values of one fact would be summarized as if
+        // both were true.
+        clusters.retain(|c| {
+            let members: Vec<&MemoryNode> = c
+                .memories
+                .iter()
+                .filter_map(|id| by_id.get(id).copied())
+                .collect();
+            !members.iter().enumerate().any(|(i, a)| {
+                members[i + 1..].iter().any(|b| {
+                    self.write_inference
+                        .looks_like_value_update(&a.content, &b.content)
+                })
+            })
+        });
+        Ok(clusters)
+    }
+
+    /// Whether a stored memory was already derived from `id`, so maintenance
+    /// does not summarize the same turns again on every pass.
+    fn has_summary(&self, id: MemoryId) -> bool {
+        self.graph
+            .graph()
+            .incoming(id)
+            .iter()
+            .any(|(_, e)| e.edge_type == EdgeType::Derived && !e.is_invalidated())
     }
 
     /// Consolidate a cluster of memories into a single merged memory.
     ///
-    /// The source memories are invalidated (not deleted) and a new consolidated
-    /// semantic memory is stored with Derived edges back to the sources.
+    /// A new consolidated semantic memory is stored, in the scope its sources
+    /// share, with Derived edges back to them. Episodic sources stay
+    /// recallable: they are the full record the summary was made from. Other
+    /// sources are invalidated (not deleted). Sources in different scopes are
+    /// refused.
     pub fn consolidate_cluster(&self, memory_ids: &[MemoryId]) -> MenteResult<MemoryId> {
         let cluster: Vec<MemoryNode> = self
             .pages_of(memory_ids)
@@ -3596,6 +4009,24 @@ impl MenteDb {
             ));
         }
 
+        let scope: Vec<String> = recall::scope_tags(&cluster[0])
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if cluster.iter().any(|m| recall::scope_tags(m) != scope) {
+            return Err(MenteError::Query(
+                "consolidation cluster mixes scopes; refusing to merge".into(),
+            ));
+        }
+
+        // One text cannot say that part of it was only suggested.
+        if cluster.iter().any(|m| !m.same_origin(&cluster[0])) {
+            return Err(MenteError::Query(
+                "consolidation cluster mixes who said it or how it was meant; refusing to merge"
+                    .into(),
+            ));
+        }
+
         let result = self.consolidation.consolidate(&cluster);
 
         // Create the consolidated memory node, stamped with BOTH owner axes of
@@ -3612,16 +4043,29 @@ impl MenteDb {
         consolidated.confidence = result.combined_confidence;
         self.stamp_derived(&mut consolidated, &result.source_memories);
 
+        // A summary is recalled where its sources were, but is never pinned.
+        consolidated.tags = scope.into_iter().filter(|t| t != "scope:always").collect();
+
         let consolidated_id = consolidated.id;
-        self.store(consolidated)?;
+        // An identical summary may exist already; link the sources to that one.
+        let consolidated_id = match self.store_with_outcome(consolidated)? {
+            StoreOutcome::Stored => consolidated_id,
+            StoreOutcome::Duplicate { of } => of,
+        };
 
         // Invalidate source memories and create Derived edges.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-        for source_id in &result.source_memories {
-            let _ = self.invalidate_memory(*source_id, now);
+        for source in &cluster {
+            let source_id = &source.id;
+            if *source_id == consolidated_id {
+                continue;
+            }
+            if source.memory_type != MemoryType::Episodic {
+                let _ = self.invalidate_memory(*source_id, now);
+            }
             let edge = MemoryEdge {
                 source: consolidated_id,
                 target: *source_id,
@@ -3793,7 +4237,42 @@ impl MenteDb {
     /// filters, `ORDER BY salience`, and the recall decay blend all read the
     /// memory's decayed salience as of `now`, so one query never mixes two
     /// clocks.
-    fn execute_plan(&self, plan: &QueryPlan, now: u64) -> MenteResult<Vec<ScoredMemory>> {
+    ///
+    /// Every branch applies `scope`, the agent and user the query runs for:
+    /// the owner index narrows candidates before LIMIT, and each memory
+    /// returned is checked again.
+    fn execute_plan(
+        &self,
+        plan: &QueryPlan,
+        now: u64,
+        scope: (Option<AgentId>, Option<UserId>),
+    ) -> MenteResult<Vec<ScoredMemory>> {
+        let mut scored = self.execute_plan_within(plan, now, scope)?;
+        scored.retain(|sm| Self::in_scope(&sm.memory, scope));
+        Ok(scored)
+    }
+
+    fn in_scope(node: &MemoryNode, (agent, user): (Option<AgentId>, Option<UserId>)) -> bool {
+        agent_visible(node.agent_id, agent) && user_visible(node.user_id, user)
+    }
+
+    fn execute_plan_within(
+        &self,
+        plan: &QueryPlan,
+        now: u64,
+        scope: (Option<AgentId>, Option<UserId>),
+    ) -> MenteResult<Vec<ScoredMemory>> {
+        // None when the query is open on both axes.
+        let visible = match plan {
+            QueryPlan::TagScan { .. } | QueryPlan::TemporalScan { .. } => {
+                self.visible_ids(scope.0, scope.1)
+            }
+            _ => None,
+        };
+        let narrow = |ids: Option<std::collections::HashSet<MemoryId>>| match (ids, &visible) {
+            (Some(ids), Some(v)) => Some(ids.intersection(v).copied().collect()),
+            (ids, v) => ids.or_else(|| v.clone()),
+        };
         match plan {
             QueryPlan::VectorSearch {
                 query,
@@ -3827,24 +4306,46 @@ impl MenteDb {
                 } else {
                     query
                 };
-                let hits = self.index.hybrid_search(qvec, None, None, *k);
-                let mut scored = self.load_scored_memories(&hits, now)?;
                 // The SimilarTo filter is the query itself; apply any others. A
                 // boolean tree (NEAR combined with OR/NOT) takes over the whole
                 // post-filter when present.
-                match condition {
-                    Some(cond) => {
-                        scored.retain(|sm| self.condition_matches(cond, &sm.memory, now));
+                let matches = |m: &MemoryNode| match condition {
+                    Some(cond) => self.condition_matches(cond, m, now),
+                    None => filters
+                        .iter()
+                        .filter(|f| f.op != Operator::SimilarTo)
+                        .all(|f| self.filter_matches(f, m, now)),
+                };
+                let filtered =
+                    condition.is_some() || filters.iter().any(|f| f.op != Operator::SimilarTo);
+                let at = as_of(filters, condition.as_ref()).unwrap_or(now);
+                // LIMIT counts results that pass the WHERE clause, so fetch
+                // deeper until enough do, nothing is left, or the limit on
+                // how many memories one query may load is reached.
+                let deepest = MAX_FILTERED_FETCH.max(*k);
+                let mut fetch = if filtered {
+                    k.saturating_mul(4).min(deepest)
+                } else {
+                    *k
+                };
+                let mut scored = loop {
+                    let hits = self
+                        .recall_detailed(&RecallRequest {
+                            at: Some(at),
+                            agent: scope.0,
+                            user: scope.1,
+                            ..RecallRequest::new(qvec, fetch)
+                        })?
+                        .hits;
+                    let exhausted = hits.len() < fetch;
+                    let mut scored = self.load_scored_memories(&hits);
+                    scored.retain(|sm| matches(&sm.memory));
+                    if scored.len() >= *k || exhausted || !filtered || fetch >= deepest {
+                        break scored;
                     }
-                    None => {
-                        scored.retain(|sm| {
-                            filters
-                                .iter()
-                                .filter(|f| f.op != Operator::SimilarTo)
-                                .all(|f| self.filter_matches(f, &sm.memory, now))
-                        });
-                    }
-                }
+                    fetch = fetch.saturating_mul(4).min(deepest);
+                };
+                scored.truncate(*k);
                 // Optional entity leg: boost candidates linked to an entity the
                 // query names. The SimilarTo filter carries the query text.
                 if self.cognitive_config.entity_boost_enabled
@@ -3879,17 +4380,18 @@ impl MenteDb {
                     && let Some(ob) = order_by
                     && self.salience_top_k_applies(ob)
                 {
-                    let candidates = if condition.is_none() {
+                    let candidates = narrow(if condition.is_none() {
                         self.indexed_candidates(filters)
                     } else {
                         None
-                    };
+                    });
                     if let Some(top) = self.salience_top_k(
                         candidates.as_ref(),
                         filters,
                         condition.as_ref(),
                         k,
                         now,
+                        false,
                     ) {
                         return Ok(top);
                     }
@@ -3900,12 +4402,55 @@ impl MenteDb {
                     // where the filters allow, and without an ORDER BY stop
                     // loading once k memories match.
                     let stop_at = if order_by.is_none() { Some(k) } else { None };
-                    self.scan_matching(filters, condition.as_ref(), stop_at, now)
+                    let candidates = narrow(if condition.is_none() {
+                        self.indexed_candidates(filters)
+                    } else {
+                        None
+                    });
+                    self.load_matching(
+                        candidates.as_ref(),
+                        filters,
+                        condition.as_ref(),
+                        stop_at,
+                        now,
+                    )
                 } else {
+                    // No query to be relevant to: the freshest of the tagged
+                    // memories first.
                     let tag_refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
-                    // Zero-vector for tag-only search; salience+bitmap still apply.
-                    let hits = self.index.hybrid_search(&[], Some(&tag_refs), None, k);
-                    self.load_scored_memories(&hits, now)?
+                    let tagged = narrow(Some(
+                        self.index
+                            .bitmap
+                            .query_tags_and(&tag_refs)
+                            .into_iter()
+                            .collect(),
+                    ));
+                    let by_salience = order_by
+                        .as_ref()
+                        .is_none_or(|ob| self.salience_top_k_applies(ob));
+                    if self.cognitive_config.mql_salience_top_k
+                        && by_salience
+                        && let Some(top) = self.salience_top_k(
+                            tagged.as_ref(),
+                            filters,
+                            condition.as_ref(),
+                            k,
+                            now,
+                            true,
+                        )
+                    {
+                        return Ok(top);
+                    }
+                    let mut scored = self.load_matching(tagged.as_ref(), &[], None, None, now);
+                    for sm in &mut scored {
+                        sm.score = self.decayed_salience_at(&sm.memory, now);
+                    }
+                    scored.sort_by(|a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| b.memory.created_at.cmp(&a.memory.created_at))
+                    });
+                    scored
                 };
                 // Apply the WHERE clause: a boolean tree when present (OR/NOT/
                 // grouping), otherwise the flat AND of metadata filters.
@@ -3945,19 +4490,21 @@ impl MenteDb {
                     .range(*start, *end)
                     .into_iter()
                     .collect();
-                let candidates = match self.indexed_candidates(filters) {
+                let candidates = narrow(Some(match self.indexed_candidates(filters) {
                     Some(ids) => ids.intersection(&in_range).copied().collect(),
                     None => in_range,
-                };
+                }));
                 // Every filter, the range ones included, is re-checked on load.
                 if let Some(ob) = order_by
                     && self.salience_top_k_applies(ob)
-                    && let Some(top) = self.salience_top_k(Some(&candidates), filters, None, k, now)
+                    && let Some(top) =
+                        self.salience_top_k(candidates.as_ref(), filters, None, k, now, false)
                 {
                     return Ok(top);
                 }
                 let stop_at = if order_by.is_none() { Some(k) } else { None };
-                let mut scored = self.load_matching(Some(&candidates), filters, None, stop_at, now);
+                let mut scored =
+                    self.load_matching(candidates.as_ref(), filters, None, stop_at, now);
                 if let Some(ob) = order_by {
                     self.apply_order_by(&mut scored, ob, now);
                 }
@@ -3986,6 +4533,9 @@ impl MenteDb {
                     .copied()
                     .ok_or(MenteError::MemoryNotFound(*id))?;
                 let node = self.storage.load_memory(page_id)?;
+                if !Self::in_scope(&node, scope) {
+                    return Err(MenteError::MemoryNotFound(*id));
+                }
                 Ok(vec![ScoredMemory {
                     memory: node,
                     score: 1.0,
@@ -3993,30 +4543,6 @@ impl MenteDb {
             }
             _ => Ok(vec![]),
         }
-    }
-
-    /// Memories matching the WHERE clause of a tag-less scan, in page order.
-    ///
-    /// Equality filters on memory type, tag, and owner agent (`type = x`,
-    /// `tag = "y"`, `agent = <uuid>`, and `IN` lists of any of them) are
-    /// answered from the bitmap index, including the reserved type and agent
-    /// keys, so only candidate pages are loaded; every filter is still
-    /// re-checked on the loaded memory, so the index only narrows. A clause
-    /// with nothing indexable (or an OR/NOT tree) visits every memory. With
-    /// `stop_at` the scan ends as soon as that many memories match.
-    fn scan_matching(
-        &self,
-        filters: &[Filter],
-        condition: Option<&Condition>,
-        stop_at: Option<usize>,
-        now: u64,
-    ) -> Vec<ScoredMemory> {
-        let candidates = if condition.is_none() {
-            self.indexed_candidates(filters)
-        } else {
-            None
-        };
-        self.load_matching(candidates.as_ref(), filters, condition, stop_at, now)
     }
 
     /// Load the memories among `candidates` (every memory when None) that
@@ -4334,49 +4860,16 @@ impl MenteDb {
         }
     }
 
-    /// Loads MemoryNodes from storage and pairs them with their search scores.
-    ///
-    /// When decay is enabled, salience is decayed to `now` and factored into
-    /// the final score to prioritize temporally relevant memories.
-    fn load_scored_memories(
-        &self,
-        hits: &[(MemoryId, f32)],
-        now: u64,
-    ) -> MenteResult<Vec<ScoredMemory>> {
-        let pages: HashMap<MemoryId, PageId> = self
-            .pages_of(hits.iter().map(|(id, _)| id))
-            .into_iter()
-            .collect();
-
-        let mut scored = Vec::with_capacity(hits.len());
-        for &(id, score) in hits {
-            if let Some(&page_id) = pages.get(&id)
-                && let Ok(node) = self.storage.load_memory(page_id)
-            {
-                let final_score = if self.cognitive_config.decay_on_recall {
-                    let decayed_salience = self.decayed_salience_at(&node, now);
-                    // Blend search similarity with decayed salience.
-                    // 70% similarity, 30% salience — keeps search relevance
-                    // primary but rewards recently active memories.
-                    score * 0.7 + decayed_salience * 0.3
-                } else {
-                    score
-                };
-                scored.push(ScoredMemory {
-                    memory: node,
-                    score: final_score,
-                });
-            }
-        }
-        // Re-sort by blended score when decay is applied.
-        if self.cognitive_config.decay_on_recall {
-            scored.sort_unstable_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-        Ok(scored)
+    /// Load recalled memories and pair them with their ranking scores, in order.
+    fn load_scored_memories(&self, hits: &[RecallHit]) -> Vec<ScoredMemory> {
+        hits.iter()
+            .filter_map(|h| {
+                Some(ScoredMemory {
+                    memory: self.get_memory(h.id).ok()?,
+                    score: h.score,
+                })
+            })
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -4930,7 +5423,16 @@ impl MenteDb {
         let mut edges = 0usize;
 
         let inherited = self.inherited_attributes(source_ids);
+        // A fact is as recent as the conversation it came from, not as the
+        // run that extracted it, so extracting an old conversation late never
+        // replaces a newer value.
+        let said_at = source_ids
+            .iter()
+            .filter_map(|id| self.get_memory(*id).ok())
+            .map(|m| m.effective_time())
+            .max();
         for mut mem in memories {
+            mem.event_time = mem.event_time.or(said_at);
             // Tag as enrichment-generated
             if !mem.tags.contains(&"source:enrichment".to_string()) {
                 mem.tags.push("source:enrichment".to_string());
@@ -5459,15 +5961,9 @@ impl MenteDb {
             {
                 // Update existing summary content
                 let mut updated = mem.clone();
-                updated.content = summary.to_string();
                 hosting::mark_derived(&mut updated, hosting::DerivedKind::Community, &inherited);
-                if let Some(ref embedder) = self.embedder {
-                    updated.embedding = embedder
-                        .embed(summary)
-                        .unwrap_or_else(|_| updated.embedding.clone());
-                }
-                self.update_node(*pid, &updated)?;
                 existing_id = Some(updated.id);
+                self.rewrite_text(*pid, updated, summary.to_string())?;
                 break;
             }
         }
@@ -5555,6 +6051,11 @@ impl MenteDb {
                 if mem.confidence < 0.5 {
                     continue;
                 }
+                // A profile says who the user is, so only what is theirs and so
+                // today belongs in it, never a suggestion or a plan.
+                if !mem.is_settled() || mem.intention.is_some() {
+                    continue;
+                }
                 match mem.memory_type {
                     MemoryType::Semantic | MemoryType::Procedural => {
                         // Skip community summaries and entity nodes
@@ -5602,19 +6103,14 @@ impl MenteDb {
                 // without this the "updated" time stayed frozen at first creation
                 // (a regenerated profile still showed "updated N days ago").
                 let mut updated = mem.clone();
-                updated.content = profile.to_string();
                 hosting::mark_derived(&mut updated, hosting::DerivedKind::Profile, &HashMap::new());
                 updated.created_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_micros() as u64;
-                if let Some(ref embedder) = self.embedder {
-                    updated.embedding = embedder
-                        .embed(profile)
-                        .unwrap_or_else(|_| updated.embedding.clone());
-                }
-                self.update_node(*pid, &updated)?;
-                return Ok(updated.id);
+                let id = updated.id;
+                self.rewrite_text(*pid, updated, profile.to_string())?;
+                return Ok(id);
             }
         }
 
@@ -5928,6 +6424,35 @@ mod order_by_tests {
             ),
             vec!["low".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod update_content_tests {
+    use super::*;
+    use mentedb_embedding::HashEmbeddingProvider;
+
+    #[test]
+    fn a_changed_text_gets_its_own_vector_and_passages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MenteDb::open_with_embedder(dir.path(), Box::new(HashEmbeddingProvider::new(64)))
+            .unwrap();
+        let old: String = (0..300).map(|i| format!("cellar{i} ")).collect();
+        let node = MemoryNode::new(AgentId::nil(), MemoryType::Semantic, old, Vec::new());
+        let id = node.id;
+        db.store(node).unwrap();
+        let new: String = (0..300).map(|i| format!("garden{i} ")).collect();
+        db.apply_inferred_action(InferredAction::UpdateContent {
+            memory: id,
+            new_content: new.clone(),
+            reason: "test".into(),
+        })
+        .unwrap();
+        let kept = db.get_memory(id).unwrap();
+        let vector = db.embed_text(&new).unwrap().unwrap();
+        assert_eq!(kept.embedding, vector);
+        assert!(kept.passages.is_some_and(|p| p.are_of(&new)));
+        assert!(db.recall_similar(&vector, 1).unwrap()[0].1 > 0.99);
     }
 }
 
@@ -6475,12 +7000,13 @@ mod reranker_integration_tests {
     /// near-duplicate keeps its by-relevance slot.
     #[test]
     fn mmr_diversifies_top_k() {
-        // a: closest to the query. b: a near-duplicate of a (same direction),
-        // slightly less relevant. c: a distinct direction, less relevant still.
-        let a_emb = vec![1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let b_emb = vec![0.98, 0.16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        // The query covers two subjects. a: closest to it. b: a near-duplicate
+        // of a, slightly less relevant. c: the other subject, relevant too but
+        // less than b.
+        let a_emb = vec![1.0, 0.16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let b_emb = vec![0.98, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let c_emb = vec![0.1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let query = vec![1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let query = vec![1.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
         let fill = |db: &MenteDb| -> (MemoryId, MemoryId, MemoryId) {
             let a = MemoryNode::new(

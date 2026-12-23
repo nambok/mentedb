@@ -29,6 +29,8 @@ def test_store_read_filter_and_erase_session(tmp_path):
         session_id="plan-1",
         source="chat",
         source_ref="msg-9",
+        said_by="assistant",
+        status="suggested",
     )
     outside = db.store(
         "Written somewhere else entirely",
@@ -41,6 +43,10 @@ def test_store_read_filter_and_erase_session(tmp_path):
     assert p["source"] == "chat"
     assert p["source_ref"] == "msg-9"
     assert p["derived_from"] == []
+    assert (p["said_by"], p["status"]) == ("assistant", "suggested")
+    assert db.get_memory(outside)["provenance"]["said_by"] is None
+    with pytest.raises(ValueError):
+        db.store("x", embedding=_vec(0), said_by="nobody")
     assert db.get_memory(outside)["provenance"]["source"] == "api"
     assert db.memory_ids_in_session("plan-1") == [in_session]
 
