@@ -66,7 +66,8 @@ Endpoints that return a memory use this shape. Some add fields such as
   "valid_until": null,
   "event_time": null,
   "attributes": {},
-  "tags": ["preferences"]
+  "tags": ["preferences"],
+  "situations": []
 }
 ```
 
@@ -77,6 +78,16 @@ with `?fields=embedding`. `valid_until` is set once a memory has been closed
 current results. `event_time` is when what the memory says happened or became
 true, when the writer gave one. Of two values of the same fact, the one with
 the later event time (else `valid_from`, else `created_at`) is the current one.
+
+`situations` says when the memory would matter, in up to eight short texts
+written by whoever stores it: `"someone is about to change a large table that
+is in use"` for a rule about adding columns. They do two things. A `procedural`
+or `antipattern` memory with situations comes up in context for a prompt when
+the prompt matches one of them, even if it shares no words with the memory. And
+it stays out of that context otherwise, unless the prompt says nearly what the
+memory says. Direct searches always look at both the memory and its situations.
+Write them as descriptions of the moment, not as another wording of the rule:
+a poor one makes the memory harder to find in context.
 
 ## Databases and URL layout
 
@@ -441,6 +452,7 @@ Store one memory. Write.
 | `salience` | number | no | `0.5` | |
 | `confidence` | number | no | `1.0` | |
 | `valid_from`, `valid_until` | number | no | none | Microseconds. |
+| `situations` | array of strings | no | `[]` | When the memory would matter. See [the memory object](#the-memory-object). At most eight are kept. |
 
 `201`:
 
@@ -527,6 +539,7 @@ at least one must be present.
 |-------|------|---------|
 | `attributes` | object | Merged into the memory's attributes: listed keys are set, others kept. |
 | `tags` | array of strings | Replaces the tags. The tag index follows. |
+| `situations` | array of strings | Replaces when the memory would matter. `[]` removes it. |
 | `valid_until` | number or `null` | Closes the validity window at this time (microseconds), or reopens it with `null`. |
 
 ```bash
@@ -554,6 +567,7 @@ the old one.
 | `attributes` | object | `{}` | |
 | `tags` | array of strings | `[]` | |
 | `embedding` | array of numbers | embedded by the server | |
+| `situations` | array of strings | the old memory's | When it would matter. |
 
 The new memory keeps the old one's agent, user and space.
 
@@ -767,11 +781,33 @@ each with its score and the reason it was picked. Read.
 }
 ```
 
-`reason` is `pinned`, `relevant` or `mode_rule`. Pins are limited to 30 and
+`reason` is `pinned`, `relevant`, `mode_rule`, or `situation` for a memory
+whose [`situations`](#the-memory-object) the prompt matches. Pins are limited to 30 and
 8000 characters, the ones a person pinned first. `omitted_pins` names every pin
 left out and why: `too_many`, `too_large`, or `not_current` (expired or
 replaced). `abstained` is true when nothing relevant was found and only pins
 and rules, if any, are returned.
+
+### `POST /context/outcome`
+
+Tell the engine what became of the memories it gave for a prompt. Write.
+Memories that one reply drew on belong together a little more; after two such
+replies, a search that finds one of them can bring the other.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `shown` | array of UUIDs | The memories the model was given. |
+| `reply` | string | What it answered. A shown memory counts as used when the reply holds most of its telling words. |
+| `used` | array of UUIDs | The memories known to have been used, when the caller knows. |
+
+Send `shown` or `used`, or both. Being shown together teaches nothing by
+itself.
+
+```json
+{ "database": "default", "shown": 4, "used": 2 }
+```
+
+`404` when a memory does not exist, `403` when it belongs to another agent.
 
 ### `POST /recall`
 
