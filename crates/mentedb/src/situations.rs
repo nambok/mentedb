@@ -10,11 +10,14 @@
 //!   is closer to one of its situations than unrelated texts would be. The bar
 //!   rises with the number of situations stored, and only the closest few
 //!   wake, so a store full of rules does not flood a turn.
-//! - A rule that says when it matters is held back from unasked recall
+//! - A rule with at least three situations is held back from unasked recall
 //!   otherwise: sharing words with a message is no reason to show it. The
 //!   exception is a message that says nearly what the rule itself says.
 //! - **An explicit search** treats a woken memory as at least as close as its
 //!   situation, and holds nothing back.
+//!
+//! What works is several messages someone might send at such a moment ("we need
+//! a currency field on invoices this sprint"), not one description of it.
 //!
 //! Both bars come from the installed embedder's calibration. Without one
 //! nothing wakes and nothing is held back.
@@ -32,6 +35,11 @@ use crate::recall::{NoiseLevel, RecallRequest, noise_ceiling};
 /// by all of them; with very few, each would take so much of it that the same
 /// rule came up again and again.
 const LEAST_COMPARED: usize = 50;
+
+/// Fewest situations a rule needs before it waits for them. One or two rarely
+/// cover the moments a rule is for, and a rule held back on their account would
+/// be harder to find than one with none.
+const LEAST_TO_WAIT: usize = 3;
 
 /// How memories with situations are kept and woken.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,7 +62,7 @@ impl Default for SituationConfig {
     fn default() -> Self {
         Self {
             max_per_memory: 8,
-            chance: 0.25,
+            chance: 0.01,
             max_woken: 3,
             restated: 0.75,
         }
@@ -133,7 +141,8 @@ impl MenteDb {
 /// Whether a memory tells how to act and says when. Only those wait for their
 /// situation; a fact is still found by what it says.
 pub(crate) fn waits_for_its_situation(node: &MemoryNode) -> bool {
-    node.situation_vectors.is_some()
+    node.situations.len() >= LEAST_TO_WAIT
+        && node.situation_vectors.is_some()
         && matches!(
             node.memory_type,
             MemoryType::Procedural | MemoryType::AntiPattern

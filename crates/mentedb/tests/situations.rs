@@ -12,6 +12,11 @@ use mentedb_embedding::provider::EmbeddingProvider;
 const DIMS: usize = 256;
 const RULE: &str = "Add new columns as nullable first and fill them afterwards.";
 const WHEN: &str = "someone changes a large table that is in use";
+/// Two more moments for the same rule: with three, it waits for them.
+const ALSO: [&str; 2] = [
+    "please put one extra field onto every invoice",
+    "marketing wants gift flags for all purchases",
+];
 /// Shares its words with the situation and none with the rule.
 const NEEDED: &str = "tonight someone changes the large orders table while in use";
 /// Shares its words with the rule and none with the situation.
@@ -125,8 +130,26 @@ fn vector_bytes_on_disk(dir: &std::path::Path) -> Vec<u8> {
 fn a_rule_wakes_in_its_situation_and_not_for_words_it_shares() {
     for (situations, needed, alike) in [
         (vec![], None, Some(SelectionReason::Relevant)),
-        (vec![WHEN], Some(SelectionReason::Situation), None),
-        (vec!["guests arrive early for breakfast"], None, None),
+        (
+            vec![WHEN, ALSO[0], ALSO[1]],
+            Some(SelectionReason::Situation),
+            None,
+        ),
+        // One example wakes the rule but is too little to hold it back on.
+        (
+            vec![WHEN],
+            Some(SelectionReason::Situation),
+            Some(SelectionReason::Relevant),
+        ),
+        (
+            vec![
+                "guests arrive early for breakfast",
+                "two suitcases went missing at check in",
+                "somebody lost their room key again",
+            ],
+            None,
+            None,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());
@@ -147,10 +170,10 @@ fn a_turn_and_a_search_find_it_too_and_a_fact_is_never_held_back() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     fill(&db);
-    let n = rule(&[WHEN]);
+    let n = rule(&[WHEN, ALSO[0], ALSO[1]]);
     let id = n.id;
     db.store(n).unwrap();
-    let mut fact = rule(&[WHEN]);
+    let mut fact = rule(&[WHEN, ALSO[0], ALSO[1]]);
     fact.memory_type = MemoryType::Semantic;
     fact.content = "The nullable report counts new columns first.".into();
     let fact_id = fact.id;

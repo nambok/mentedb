@@ -71,8 +71,9 @@ export interface StoreOptions {
    */
   eventTime?: number;
   /**
-   * When the memory would matter, in a few short texts, such as "someone is
-   * about to change a large table that is in use". A rule then comes up in
+   * When the memory would matter, best as three to five messages someone
+   * might send at such a moment, like "we need a currency field on invoices
+   * this sprint". A rule then comes up in
    * the situations it is for, even when they share no words with it, and
    * stays out of the way otherwise.
    */

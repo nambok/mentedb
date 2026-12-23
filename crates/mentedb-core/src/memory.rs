@@ -108,8 +108,8 @@ pub struct MemoryNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passages: Option<Passages>,
     /// When this memory would matter, in a few short texts written by whoever
-    /// stores it, such as "someone is about to change a large table that is in
-    /// use". Each is embedded on its own, so a rule comes up in the situations
+    /// stores it: best three to five messages someone might send at such a
+    /// moment, like "we need a currency field on invoices this sprint". Each is embedded on its own, so a rule comes up in the situations
     /// it is for even when they share no words with it. They are never part of
     /// the content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

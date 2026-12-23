@@ -80,14 +80,15 @@ true, when the writer gave one. Of two values of the same fact, the one with
 the later event time (else `valid_from`, else `created_at`) is the current one.
 
 `situations` says when the memory would matter, in up to eight short texts
-written by whoever stores it: `"someone is about to change a large table that
-is in use"` for a rule about adding columns. They do two things. A `procedural`
-or `antipattern` memory with situations comes up in context for a prompt when
-the prompt matches one of them, even if it shares no words with the memory. And
-it stays out of that context otherwise, unless the prompt says nearly what the
-memory says. Direct searches always look at both the memory and its situations.
-Write them as descriptions of the moment, not as another wording of the rule:
-a poor one makes the memory harder to find in context.
+written by whoever stores it. Write three to five messages someone might send
+at such a moment: `"we need a currency field on invoices this sprint"` for a
+rule about adding columns. Several examples work much better than one
+description of the moment. They do two things. A memory comes up in context for
+a prompt that is close to one of them, even if it shares no words with the
+memory. And a `procedural` or `antipattern` memory with at least three stays out
+of that context otherwise, unless the prompt says nearly what the memory says.
+Direct searches always look at both the memory and its situations. Do not
+reword the memory itself: that makes it harder to find in context.
 
 ## Databases and URL layout
 
