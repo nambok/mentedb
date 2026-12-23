@@ -68,6 +68,7 @@ Endpoints that return a memory use this shape. Some add fields such as
   "attributes": {},
   "tags": ["preferences"],
   "situations": [],
+  "intention": null,
   "date": "2025-10-18",
   "note": null
 }
@@ -91,6 +92,30 @@ memory. And a `procedural` or `antipattern` memory with at least three stays out
 of that context otherwise, unless the prompt says nearly what the memory says.
 Direct searches always look at both the memory and its situations. Do not
 reword the memory itself: that makes it harder to find in context.
+
+`intention` is set for something to do later, such as "Rotate the signing key"
+once the release is out:
+
+```json
+{
+  "state": "waiting",
+  "when": "the 2.4 release is out",
+  "due": null,
+  "expires": null,
+  "shown_count": 0,
+  "last_shown": null,
+  "changed_at": null
+}
+```
+
+`when` is the moment it is for, in words, and `due` a time. With a `when`,
+`situations` hold messages someone might send once that moment has come; the
+words of `when` are used if there are none. It comes up in
+[context](#post-context) at that moment, or with the first prompt after `due`,
+and then its `state` is `shown`. It stays open until somebody
+[says](#post-memoriesidintention) that it is `done` or `cancelled`, or until
+`expires`, 30 days after `due` unless given. Direct searches still find a closed
+one, and `state` says so.
 
 ## Databases and URL layout
 
@@ -456,6 +481,7 @@ Store one memory. Write.
 | `confidence` | number | no | `1.0` | |
 | `valid_from`, `valid_until` | number | no | none | Microseconds. |
 | `situations` | array of strings | no | `[]` | When the memory would matter. See [the memory object](#the-memory-object). At most eight are kept. |
+| `intention` | object | no | none | Makes it something to do later: `when`, `due`, `expires`. Times are microseconds or text such as `2026-01-31T09:30:00Z`. Needs a `when`, a `due` or `situations`. |
 
 `201`:
 
@@ -585,6 +611,28 @@ The new memory keeps the old one's agent, user and space.
 `201` on success, `404` when the old memory does not exist, `403` when it
 belongs to another agent, `409` when the replacement duplicates an existing
 memory (nothing is stored or closed).
+
+### `POST /memories/{id}/intention`
+
+Say what became of something to do later. Write. Returns the memory.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `state` | string | `done`, `cancelled`, `moved`, or `waiting` to open it again. |
+| `when`, `due` | string, time | For `moved`: the new moment or time. They replace both old ones. |
+| `situations` | array of strings | For `moved`: messages someone might send at the new moment. |
+
+`400` when the memory is not something to do later.
+
+### `GET /intentions`
+
+The things to do later that are open: by their time, then the newest first.
+Read. `?closed=true` adds those done, cancelled and expired. Optional `agent_id`
+and `user_id`.
+
+```json
+{ "database": "default", "intentions": [ { "id": "...", "content": "Rotate the signing key", "intention": { "state": "waiting", ... }, ... } ] }
+```
 
 ### `DELETE /memories/{id}`
 
@@ -775,6 +823,8 @@ each with its score and the reason it was picked. Read.
 | `session_id` | string | none | |
 | `project` | string | none | Current project. |
 | `exclude_ids` | array of UUIDs | `[]` | Memories to leave out, for example ones already in the prompt. |
+| `in_view` | array of objects | `[]` | Memories the model has in front of it, each with its `id` and the `version` it was returned with. They are left out too, and those that changed since are named under `corrections`. |
+| `message` | string | none | What the user just said, when the query holds more than that, such as the turn before. Things to do later come up by it alone. |
 | `agent_id` | UUID | the token's agent | |
 | `user_id` | UUID | none | |
 
@@ -782,20 +832,32 @@ each with its score and the reason it was picked. Read.
 {
   "database": "alice",
   "memories": [
-    { "id": "...", "content": "Always answer in Portuguese", "score": 1.0, "reason": "pinned", ... },
+    { "id": "...", "content": "Always answer in Portuguese", "score": 1.0, "reason": "pinned", "version": "8d1c0e6fa2b94377", ... },
     { "id": "...", "content": "...", "score": 0.42, "reason": "relevant", ... }
   ],
   "omitted_pins": [ { "id": "...", "reason": "too_many" } ],
-  "abstained": false
+  "abstained": false,
+  "corrections": [
+    { "id": "...", "change": "replaced", "version": "...", "now": { "id": "...", "content": "...", "version": "...", ... } }
+  ]
 }
 ```
 
 `reason` is `pinned`, `relevant`, `mode_rule`, or `situation` for a memory
-whose [`situations`](#the-memory-object) the prompt matches. Pins are limited to 30 and
+whose [`situations`](#the-memory-object) the prompt matches. Something to do
+later has `due` when its time has come and `moment` when the prompt is close to
+the moment it is for. A prompt about the same thing at another moment can be
+that close too, so tell the model to leave it out if the moment has not come. Pins are limited to 30 and
 8000 characters, the ones a person pinned first. `omitted_pins` names every pin
 left out and why: `too_many`, `too_large`, or `not_current` (expired or
 replaced). `abstained` is true when nothing relevant was found and only pins
 and rules, if any, are returned.
+
+`corrections` tell what a model was shown that no longer holds. `change` is
+`edited`, `replaced`, `ended` (nothing took its place) or `removed`, and `now` is
+the memory that holds, or null. Keep the `version` given there for the old id,
+and add the id and version of `now`, so that each change is told once. When the
+model loses its context, start with an empty list again.
 
 ### `POST /context/outcome`
 

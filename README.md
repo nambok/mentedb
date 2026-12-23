@@ -532,6 +532,10 @@ Long memories are found by any part of them. A text over 768 bytes gets a vector
 
 A rule can say when it matters. Give it three to five messages someone might send at such a moment: `MemoryNode::with_situations(["we need a currency field on invoices this sprint", "marketing wants a gift flag on every purchase", "can you put the tax number on customer records?"])` lets "add new columns as nullable first" come up for prompts that share no words with it. With three or more it also stays out of most prompts that only sound similar. The writer supplies the texts; the engine makes no model call. Set `CognitiveConfig::situations` to change how easily a rule wakes, or `max_per_memory` to 0 to turn it off.
 
+A memory can be something to do later: `MemoryNode::with_intention(Intention::when("the 2.4 release is out"))` or `Intention::due(time)`, with situations that show the moment has come. It comes up in context at its time or moment, is then marked shown, and comes up again next time until `change_intention` says it is done, cancelled or moved. `MenteDb::intentions` lists what is open.
+
+A model that keeps its context need not be sent a memory twice. Pass the ids it has seen as `InjectionQuery::exclude_ids`, keep `version_in_view` of each, and `MenteDb::corrections` names those that were edited, replaced or removed since, with what holds now.
+
 Memories used together bring each other along. Pass the reply, or the ids it used, to `record_outcome`: after two replies that drew on the same two memories, finding one brings the other. Being found by the same search teaches nothing, and a memory used with everything is linked to nothing. Set `CognitiveConfig::use_links` to change it, or `enabled` to false to turn it off.
 
 Context recall (`recall_for_injection`, `process_turn`) may find nothing relevant. The bar follows the size of the store: with n memories, a match must be more similar than the best of n unrelated ones would be by chance, or share the query's words. Direct searches always return their best matches unless `may_abstain` is set.
