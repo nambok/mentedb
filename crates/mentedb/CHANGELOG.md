@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.50.1](https://github.com/nambok/mentedb/compare/mentedb-v0.50.0...mentedb-v0.50.1) - 2026-12-23
+
+### Fixed
+
+- update libraries, and refuse an empty token secret ([#583](https://github.com/nambok/mentedb/pull/583))
+
 ## [0.50.0](https://github.com/nambok/mentedb/compare/mentedb-v0.49.0...mentedb-v0.50.0) - 2026-12-23
 
 ### Fixed
