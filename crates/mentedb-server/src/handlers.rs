@@ -143,7 +143,7 @@ pub async fn store_memory(
             context: None,
             provenance: Some(parse_provenance(&req, agent_id, SourceKind::Api)?),
             passages: None,
-            situations: Vec::new(),
+            situations: crate::handlers_memory::string_array(&req, "situations")?,
             situation_vectors: None,
             use_links: None,
         };
@@ -892,6 +892,7 @@ pub(crate) fn memory_node_to_json_with(node: &MemoryNode, include_embedding: boo
         "event_time": node.event_time,
         "attributes": attrs,
         "tags": node.tags,
+        "situations": node.situations,
         "provenance": provenance_to_json(node.provenance.as_ref()),
     });
     if include_embedding && let Value::Object(m) = &mut out {

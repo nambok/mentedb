@@ -260,7 +260,7 @@ impl MemoryService for MemoryServiceImpl {
             context: None,
             provenance: Some(provenance),
             passages: None,
-            situations: Vec::new(),
+            situations: req.situations,
             situation_vectors: None,
             use_links: None,
         };

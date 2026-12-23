@@ -129,6 +129,9 @@ message StoreRequest {
     // When what the memory says happened or became true, in microseconds.
     // Unset: valid_from, else the write time.
     optional uint64 event_time = 15;
+    // When the memory would matter, a few short texts. A memory of how to act
+    // comes up in the situations it is for.
+    repeated string situations = 16;
 }
 
 message StoreResponse {

@@ -806,3 +806,93 @@ async fn an_agent_token_never_reads_another_agents_memories() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn situations_and_outcomes_go_through_the_api() {
+    let (app, _tmp) = build_app(true);
+    let mine = auth::create_token(JWT_SECRET, AGENT, false, 1);
+    let theirs = auth::create_token(JWT_SECRET, OTHER_AGENT, false, 1);
+    let read_only = auth::create_scoped_token(JWT_SECRET, AGENT, false, 1, None, true);
+    let when = "someone changes a large table";
+
+    let mut rule = memory("Add new columns as nullable first.", "procedural", &[]);
+    rule["situations"] = json!([when, when]);
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/memories",
+        Some(rule.clone()),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    rule["content"] = json!("Doctor Osei checks every sum by hand.");
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/memories/batch",
+        Some(json!({ "memories": [rule] })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let other = body["ids"][0].as_str().unwrap().to_string();
+
+    let uri = format!("/v1/memories/{id}");
+    let (_, body) = send(&app, "GET", &uri, None, Some(&mine)).await;
+    assert_eq!(body["situations"], json!([when]));
+    let change = json!({ "situations": ["guests arrive early"] });
+    let (status, body) = send(&app, "PATCH", &uri, Some(change), Some(&mine)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["situations"], json!(["guests arrive early"]));
+    let (status, _) = send(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({ "situations": "one" })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A replacement is for the same situations unless it says otherwise.
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("{uri}/supersede"),
+        Some(json!({ "content": "Add new columns with a default." })),
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let (_, body) = send(
+        &app,
+        "GET",
+        &format!("/v1/memories/{id}"),
+        None,
+        Some(&mine),
+    )
+    .await;
+    assert_eq!(body["situations"], json!(["guests arrive early"]));
+
+    let outcome = json!({
+        "shown": [id, other],
+        "reply": "Add new columns with a default. Doctor Osei checks every sum by hand."
+    });
+    let post = |token| {
+        send(
+            &app,
+            "POST",
+            "/v1/context/outcome",
+            Some(outcome.clone()),
+            Some(token),
+        )
+    };
+    let (status, body) = post(&mine).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["shown"], &body["used"]), (&json!(2), &json!(2)));
+    assert_eq!(post(&theirs).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(&read_only).await.0, StatusCode::FORBIDDEN);
+}

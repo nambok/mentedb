@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use mentedb::InjectionOutcome;
 use mentedb::injection::{InjectionQuery, SelectionReason};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteError;
@@ -95,6 +96,7 @@ pub fn routes_with_limits(limits: MemoryApiLimits) -> Router<Arc<AppState>> {
     Router::new()
         .route("/search/hybrid", post(search_hybrid))
         .route("/context", post(context))
+        .route("/context/outcome", post(context_outcome))
         .route("/memories/batch", post(store_batch))
         .route("/memories/{id}/history", get(history))
         .route("/memories/{id}/erase", post(erase))
@@ -319,6 +321,50 @@ async fn context(
         "omitted_pins": crate::handlers::omitted_pins_json(&report.omitted_pins),
         "abstained": report.abstained,
     })))
+}
+
+/// What became of the memories served for a prompt. Memories one reply drew on
+/// bring each other along later. Body: `shown` and `used` (ids), `reply`.
+async fn context_outcome(
+    agent: Caller,
+    db: Db,
+    Json(req): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ids = |field: &str| {
+        string_array(&req, field)?
+            .iter()
+            .map(|s| {
+                let id = s
+                    .parse::<MemoryId>()
+                    .map_err(|_| ApiError::BadRequest(format!("invalid id in '{field}': {s}")))?;
+                load_owned(&agent, &db, id).map(|node| node.id)
+            })
+            .collect::<Result<Vec<MemoryId>, ApiError>>()
+    };
+    let (shown, used) = (ids("shown")?, ids("used")?);
+    if shown.is_empty() && used.is_empty() {
+        return Err(ApiError::BadRequest("send 'shown' or 'used' ids".into()));
+    }
+    let reply = body_str(&req, "reply");
+    let embedding = match &reply {
+        Some(text) if !shown.is_empty() => Some(embed_query(&db, text).await?),
+        _ => None,
+    };
+    let handle = db.handle.clone();
+    let (counted, drawn_on) = tokio::task::spawn_blocking(move || {
+        handle.record_outcome(&InjectionOutcome {
+            shown: &shown,
+            used: &used,
+            reply: reply.as_deref(),
+            reply_embedding: embedding.as_deref(),
+        })
+    })
+    .await
+    .map_err(task_failed)?
+    .map_err(|e| engine_error("record outcome", e))?;
+    Ok(Json(
+        json!({ "database": db.name, "shown": counted, "used": drawn_on }),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -910,7 +956,7 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         context: None,
         provenance: Some(parse_provenance(req, agent_id, SourceKind::Api)?),
         passages: None,
-        situations: Vec::new(),
+        situations: string_array(req, "situations")?,
         situation_vectors: None,
         use_links: None,
     })
@@ -1045,7 +1091,7 @@ fn body_str(req: &Value, field: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn string_array(req: &Value, field: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) fn string_array(req: &Value, field: &str) -> Result<Vec<String>, ApiError> {
     match req.get(field) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items

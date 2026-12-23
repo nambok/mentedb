@@ -400,8 +400,8 @@ pub async fn list_memories(
 // PATCH /memories/{id}
 // ---------------------------------------------------------------------------
 
-/// Update a memory in place. Body: `attributes` (merged), `tags` (replaces),
-/// `valid_until` (microseconds, or null to clear). The id is kept.
+/// Update a memory in place. Body: `attributes` (merged), `tags` and
+/// `situations` (replace), `valid_until` (microseconds, or null to clear). The id is kept.
 pub async fn patch_memory(
     agent: Caller,
     db: Db,
@@ -431,9 +431,16 @@ pub async fn patch_memory(
             })?),
         });
     }
-    if patch.attributes.is_empty() && patch.tags.is_none() && patch.valid_until.is_none() {
+    if req.get("situations").is_some_and(|v| !v.is_null()) {
+        patch.situations = Some(string_array(&req, "situations")?);
+    }
+    if patch.attributes.is_empty()
+        && patch.tags.is_none()
+        && patch.valid_until.is_none()
+        && patch.situations.is_none()
+    {
         return Err(ApiError::BadRequest(
-            "nothing to update: send attributes, tags or valid_until".into(),
+            "nothing to update: send attributes, tags, valid_until or situations".into(),
         ));
     }
     let handle = db.handle.clone();
@@ -483,6 +490,10 @@ pub async fn supersede_memory(
     node.space_id = old.space_id;
     node.attributes = parse_attributes(req.get("attributes"));
     node.tags = string_array(&req, "tags")?;
+    node.situations = match req.get("situations") {
+        None | Some(Value::Null) => old.situations,
+        Some(_) => string_array(&req, "situations")?,
+    };
     let new_id = node.id;
     let handle = db.handle.clone();
     let at = now_micros();
