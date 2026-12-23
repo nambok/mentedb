@@ -59,7 +59,8 @@ What they change:
 
 `MenteDb::earlier_version` gives the version of a fact that a memory replaced.
 Recall hides a replaced memory, so a client that shows the current one adds
-"until 2026-10-14 it was: ..." from it.
+"replaced on 2026-10-14: ..." from it. It may have been a mistake, so do not say
+that it "was" so.
 
 ## It never changes
 
