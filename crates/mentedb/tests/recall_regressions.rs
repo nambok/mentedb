@@ -1094,3 +1094,48 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+#[test]
+fn many_similar_memories_become_several_short_texts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MenteDb::open_with_embedder_and_config(
+        dir.path(),
+        Box::new(BagOfWords),
+        CognitiveConfig::default(),
+    )
+    .unwrap();
+    let at = db.embed_text("garden party").unwrap().unwrap();
+    let texts = [
+        "lemonade was offered by a neighbour",
+        "the lake has covered tables",
+        "nobody wants loud music after ten",
+        "parking is hard on saturdays",
+        "two people asked about gluten",
+        "bring candles in case it gets dark early",
+        "ice runs out first every year",
+        "kids need something to do while we cook",
+        "flowers from the market are cheaper on fridays",
+        "last time we forgot plates",
+        "if it rains we move indoors",
+        "an invitation should go out next week",
+    ];
+    for text in texts {
+        let mut n = fact(text, at.clone(), 3 * DAY_US);
+        n.memory_type = MemoryType::Episodic;
+        n.access_count = 5;
+        put(&db, n);
+    }
+    // Several callers at once: one of them does it.
+    let merged: Vec<usize> = std::thread::scope(|s| {
+        let calls: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| db.consolidate_if_due().unwrap()))
+            .collect();
+        calls
+            .into_iter()
+            .filter_map(|c| c.join().unwrap())
+            .collect()
+    });
+    assert_eq!(merged, [2], "eight in one text and four in another");
+    assert_eq!(db.consolidate_if_due().unwrap(), None);
+    assert_eq!(db.memory_ids().len(), texts.len() + 2, "the originals stay");
+}

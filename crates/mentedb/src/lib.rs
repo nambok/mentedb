@@ -3961,7 +3961,9 @@ impl MenteDb {
     /// Merge similar memories now, and return how many groups were merged.
     ///
     /// [`MenteDb::process_turn`] does this by itself, see
-    /// [`CognitiveConfig::consolidate_every_hours`].
+    /// [`CognitiveConfig::consolidate_every_hours`]. Every candidate is
+    /// compared with every other one, so one call looks at the newest
+    /// [`Self::CONSOLIDATE_AT_ONCE`] of them.
     pub fn consolidate_similar(&self) -> MenteResult<usize> {
         // Marked first, so turns arriving meanwhile do not start it again.
         let now = Self::now_micros();
@@ -3970,24 +3972,47 @@ impl MenteDb {
         if let Err(e) = hosting::write_consolidated_at(&self.path, now) {
             warn!(error = %e, "saving when memories were last merged failed");
         }
+        let mut eligible = self.consolidation_eligible();
+        eligible.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+        eligible.truncate(Self::CONSOLIDATE_AT_ONCE);
         let mut merged = 0;
-        for c in self.find_consolidation_candidates(2, 0.85)? {
-            match self.consolidate_cluster(&c.memories) {
-                Ok(_) => merged += 1,
-                Err(e) => debug!(error = %e, "a group of similar memories was not merged"),
+        for c in self.similar_groups(&eligible, 2, 0.85) {
+            // Similar to the next one is not similar to all, so a long chain
+            // becomes several short texts, not one long one.
+            for group in c.memories.chunks(Self::CONSOLIDATE_GROUP) {
+                match self.consolidate_cluster(group) {
+                    Ok(_) => merged += 1,
+                    Err(e) => debug!(error = %e, "a group of similar memories was not merged"),
+                }
             }
         }
         Ok(merged)
     }
 
-    /// Whether it is time to merge similar memories again.
-    pub(crate) fn consolidation_due(&self) -> bool {
+    /// How many memories one [`Self::consolidate_similar`] compares.
+    pub const CONSOLIDATE_AT_ONCE: usize = 1_000;
+    /// How many memories one [`Self::consolidate_similar`] merges into one.
+    const CONSOLIDATE_GROUP: usize = 8;
+
+    /// [`Self::consolidate_similar`] when it is time to, else None. Of several
+    /// callers at once, one does it. A long running host can call this from a
+    /// background task, so that no turn has to.
+    pub fn consolidate_if_due(&self) -> MenteResult<Option<usize>> {
+        use std::sync::atomic::Ordering::Relaxed;
         const HOUR_US: u64 = 3_600_000_000;
         let every = self.cognitive_config.consolidate_every_hours;
-        let last = self
-            .consolidated_at
-            .load(std::sync::atomic::Ordering::Relaxed);
-        every > 0 && Self::now_micros().saturating_sub(last) >= every.saturating_mul(HOUR_US)
+        let last = self.consolidated_at.load(Relaxed);
+        let now = Self::now_micros();
+        let due = every > 0 && now.saturating_sub(last) >= every.saturating_mul(HOUR_US);
+        if !due
+            || self
+                .consolidated_at
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        self.consolidate_similar().map(Some)
     }
 
     /// Find groups of similar memories that are candidates for consolidation.
@@ -3999,16 +4024,20 @@ impl MenteDb {
         min_cluster_size: usize,
         similarity_threshold: f32,
     ) -> MenteResult<Vec<ConsolidationCandidate>> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
+        Ok(self.similar_groups(
+            &self.consolidation_eligible(),
+            min_cluster_size,
+            similarity_threshold,
+        ))
+    }
 
-        // Load all memories eligible for consolidation. The page ids are copied
-        // out first: this visits every memory, which on a large database on
-        // network storage takes minutes, and must not hold the page map.
-        let eligible: Vec<MemoryNode> = self
-            .all_pages()
+    /// Load all memories eligible for consolidation.
+    fn consolidation_eligible(&self) -> Vec<MemoryNode> {
+        let now = Self::now_micros();
+        // The page ids are copied out first: this visits every memory, which on
+        // a large database on network storage takes minutes, and must not hold
+        // the page map.
+        self.all_pages()
             .into_iter()
             .filter_map(|pid| self.storage.load_memory(pid).ok())
             .filter(|node| {
@@ -4016,16 +4045,19 @@ impl MenteDb {
                     && !node.is_invalidated()
                     && !self.has_summary(node.id)
             })
-            .collect();
+            .collect()
+    }
 
-        if eligible.is_empty() {
-            return Ok(vec![]);
-        }
-
+    fn similar_groups(
+        &self,
+        eligible: &[MemoryNode],
+        min_cluster_size: usize,
+        similarity_threshold: f32,
+    ) -> Vec<ConsolidationCandidate> {
         let by_id: HashMap<MemoryId, &MemoryNode> = eligible.iter().map(|m| (m.id, m)).collect();
         let mut clusters =
             self.consolidation
-                .find_candidates(&eligible, min_cluster_size, similarity_threshold);
+                .find_candidates(eligible, min_cluster_size, similarity_threshold);
         // A cluster holding two values of one fact would be summarized as if
         // both were true.
         clusters.retain(|c| {
@@ -4041,7 +4073,7 @@ impl MenteDb {
                 })
             })
         });
-        Ok(clusters)
+        clusters
     }
 
     /// Whether a stored memory was already derived from `id`, so maintenance

@@ -1219,13 +1219,10 @@ impl MenteDb {
 
         // By the clock, not the turn number: turns are counted per conversation,
         // and most conversations are short.
-        if self.consolidation_due() {
-            match self.consolidate_similar() {
-                Ok(merged) => debug!(turn_id, merged, "auto-maintenance: consolidation"),
-                Err(e) => {
-                    warn!(turn_id, error = %e, "auto-maintenance: consolidation failed");
-                }
-            }
+        match self.consolidate_if_due() {
+            Ok(Some(merged)) => debug!(turn_id, merged, "auto-maintenance: consolidation"),
+            Ok(None) => {}
+            Err(e) => warn!(turn_id, error = %e, "auto-maintenance: consolidation failed"),
         }
 
         // Enrichment trigger: mark pending when interval is reached

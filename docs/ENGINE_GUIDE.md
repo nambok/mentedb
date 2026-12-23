@@ -59,7 +59,7 @@ decayed = salience × 2^(-Δt / half_life) + boost × ln(1 + access_count)
 
 Conversation memories that say nearly the same thing are merged into one, once a day, during `process_turn`. There is nothing to call. The originals stay recallable, linked to the merged memory by `Derived` edges. A memory takes part once it is a day old and has been recalled more than twice.
 
-`CognitiveConfig::consolidate_every_hours` changes how often, and 0 turns it off. To run it on your own schedule, call `db.consolidate_similar()`. The server and MenteDB Cloud do it in their scheduled upkeep.
+`CognitiveConfig::consolidate_every_hours` changes how often, and 0 turns it off. Each run looks at the newest 1,000 that qualify. In a program that keeps running, call `db.consolidate_if_due()` from a background task so that no turn has to wait for it, or `db.consolidate_similar()` on your own schedule. The server and MenteDB Cloud do it in their scheduled upkeep.
 
 ## Configuration
 
