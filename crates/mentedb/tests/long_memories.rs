@@ -125,6 +125,9 @@ fn passages_survive_reopen_crash_and_a_lost_or_foreign_index_file() {
     let n = node(long_reply("house", FACT));
     let id = n.id;
     db.store(n).unwrap();
+    let gone = node(long_reply("boat", "Keel paint dries slowly."));
+    let gone_id = gone.id;
+    db.store(gone).unwrap();
     let check = |db: &MenteDb, when: &str| {
         let hits = found(db);
         assert!(hits[0].0 == id && hits[0].1 > CLOSE, "{when}: {hits:?}");
@@ -143,10 +146,20 @@ fn passages_survive_reopen_crash_and_a_lost_or_foreign_index_file() {
     let ours = std::fs::read(indexes.join("passages.bin")).unwrap();
     let db = open(dir.path());
     db.store(node("a short note".into())).unwrap();
+    let late = node(long_reply("garden", "Hedges need water weekly."));
+    let late_id = late.id;
+    db.store(late).unwrap();
+    db.forget(gone_id).unwrap();
     db.close().unwrap();
     std::fs::write(indexes.join("passages.bin"), ours).unwrap();
     let db = open(dir.path());
     check(&db, "after a file from another snapshot");
+    // What was stored since is added, what was forgotten since is dropped.
+    db.close().unwrap();
+    let file = indexes.join("passages.bin");
+    let (saved, _) = mentedb_index::passages::PassageIndex::load(&file, [0; 32], 50).unwrap();
+    let owners = saved.owners();
+    assert!(owners.contains(&late_id) && !owners.contains(&gone_id));
 }
 
 /// The passage vectors of a memory, as the index file holds them.

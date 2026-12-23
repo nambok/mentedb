@@ -628,6 +628,48 @@ fn summaries_and_time_leave_the_original_turns_in_place() {
     );
 }
 
+// Turns are counted per conversation, so the turn number must not decide.
+#[test]
+fn similar_memories_are_merged_in_a_short_conversation() {
+    let run = |hours: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CognitiveConfig {
+            consolidate_every_hours: hours,
+            ..Default::default()
+        };
+        let db = MenteDb::open_with_embedder_and_config(dir.path(), Box::new(BagOfWords), config)
+            .unwrap();
+        let at = db.embed_text("garden party").unwrap().unwrap();
+        for text in [
+            "somebody offered to bring blankets and lemonade",
+            "rain is likely, so a covered spot by the lake",
+        ] {
+            let mut n = fact(text, at.clone(), 3 * DAY_US);
+            n.memory_type = MemoryType::Episodic;
+            n.agent_id = AgentId::nil();
+            n.access_count = 5;
+            put(&db, n);
+        }
+        let mut seen = DeltaTracker::new();
+        let mut turn = |turn_id| {
+            let input = ProcessTurnInput {
+                user_message: format!("hello number {turn_id}"),
+                assistant_response: None,
+                turn_id,
+                project_context: None,
+                agent_id: None,
+                user_id: None,
+                session_id: None,
+            };
+            db.process_turn(&input, &mut seen).unwrap();
+            db.find_consolidation_candidates(2, 0.85).unwrap().len()
+        };
+        (turn(1), turn(2))
+    };
+    assert_eq!(run(24), (0, 0), "merged on the first turn");
+    assert_eq!(run(0), (1, 1), "off: left for the host");
+}
+
 // The next question is answered from the cache of predicted topics. A value
 // replaced since the cache was filled must not come from there.
 #[test]

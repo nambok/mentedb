@@ -335,11 +335,24 @@ impl IndexManager {
         self.cosine_noise = std_dev.max(0.0);
     }
 
-    /// True when the saved passage or situation vectors did not belong to the saved main
-    /// vectors and were left out: the write was cut short, or an older release
-    /// changed the database in between. Fill them in from the stored records.
+    /// True when the saved passage or situation vectors did not belong to the
+    /// saved main vectors: the write was cut short, or an older release changed
+    /// the database in between. Some may be missing or out of date, so set them
+    /// again from the stored records and call [`Self::keep_parts_of`].
     pub fn passages_outdated(&self) -> bool {
         self.passages_outdated
+    }
+
+    /// Drop the passages of every memory not in `passages`, and the situations
+    /// of every one not in `situations`.
+    pub fn keep_parts_of(&self, passages: &HashSet<MemoryId>, situations: &HashSet<MemoryId>) {
+        for (index, keep) in [(&self.passages, passages), (&self.situations, situations)] {
+            for owner in index.owners() {
+                if !keep.contains(&owner) {
+                    index.remove(owner);
+                }
+            }
+        }
     }
 
     /// Set the limits of the vector leg's scale (see [`SimilaritySpread`]).
@@ -401,9 +414,14 @@ impl IndexManager {
                 .then(|| PassageIndex::load(&saved, stamp(&vectors), ef_search))
         };
         let (passages, situations) = (parts("passages.bin"), parts(SITUATIONS_FILE));
-        let passages_outdated = matches!(passages, Some(None)) || matches!(situations, Some(None));
-        let passages = passages.flatten().unwrap_or_default();
-        let situations = situations.flatten().unwrap_or_default();
+        let outdated = |part: &Option<Option<(PassageIndex, bool)>>| {
+            !matches!(part, None | Some(Some((_, true))))
+        };
+        let passages_outdated = outdated(&passages) || outdated(&situations);
+        let vectors_of = |part: Option<Option<(PassageIndex, bool)>>| {
+            part.flatten().map(|(index, _)| index).unwrap_or_default()
+        };
+        let (passages, situations) = (vectors_of(passages), vectors_of(situations));
 
         let bm25_bin = dir.join("bm25.bin");
         let bm25_json = dir.join("bm25.json");

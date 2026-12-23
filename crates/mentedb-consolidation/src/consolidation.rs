@@ -152,17 +152,7 @@ impl ConsolidationEngine {
 
         let source_memories: Vec<MemoryId> = cluster.iter().map(|m| m.id).collect();
 
-        // Deduplicated summary
-        let mut seen_sentences: Vec<String> = Vec::new();
-        for m in cluster {
-            for sentence in m.content.split('.') {
-                let trimmed = sentence.trim().to_lowercase();
-                if !trimmed.is_empty() && !seen_sentences.contains(&trimmed) {
-                    seen_sentences.push(trimmed);
-                }
-            }
-        }
-        let summary = seen_sentences.join(". ");
+        let summary = merged_text(cluster);
 
         // Max confidence
         let combined_confidence = cluster.iter().map(|m| m.confidence).fold(0.0_f32, f32::max);
@@ -212,6 +202,41 @@ impl Default for ConsolidationEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The texts of a cluster as one: every sentence once, as it was written.
+fn merged_text(cluster: &[MemoryNode]) -> String {
+    let mut seen: ahash::HashSet<String> = ahash::HashSet::default();
+    let mut lines: Vec<String> = Vec::new();
+    for line in cluster.iter().flat_map(|m| m.content.lines()) {
+        let new: Vec<&str> = sentences(line)
+            .into_iter()
+            .filter(|s| seen.insert(s.trim_end_matches(['.', '!', '?']).to_lowercase()))
+            .collect();
+        if !new.is_empty() {
+            lines.push(new.join(" "));
+        }
+    }
+    lines.join("\n")
+}
+
+/// The sentences of a line. A dot ends one only before a space, so a version
+/// number, a file name or an address stays whole.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let ends = matches!(c, '.' | '!' | '?')
+            && chars.peek().is_some_and(|(_, next)| next.is_whitespace());
+        if ends {
+            out.push(line[start..=i].trim());
+            start = i + 1;
+        }
+    }
+    out.push(line[start..].trim());
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 /// The scope tags of a memory in a stable order.
@@ -299,6 +324,23 @@ mod tests {
         let consolidated = engine.consolidate(&[m1, m2]);
         assert_eq!(consolidated.new_type, MemoryType::Semantic);
         assert!(!consolidated.combined_embedding.is_empty());
+    }
+
+    #[test]
+    fn merged_text_keeps_the_words_as_written() {
+        let text = |parts: &[&str]| {
+            let cluster: Vec<MemoryNode> =
+                parts.iter().map(|p| make_memory(p, vec![1.0])).collect();
+            merged_text(&cluster)
+        };
+        assert_eq!(
+            text(&[
+                "User: Deploy 0.49.0 to app.example.com. Ask Ana first!",
+                "User: deploy 0.49.0 to app.example.com. Then tell Bo.",
+            ]),
+            "User: Deploy 0.49.0 to app.example.com. Ask Ana first!\nThen tell Bo."
+        );
+        assert_eq!(text(&["Ends in ¿qué? é.", ""]), "Ends in ¿qué? é.");
     }
 
     #[test]

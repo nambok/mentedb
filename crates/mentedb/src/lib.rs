@@ -423,6 +423,10 @@ pub struct CognitiveConfig {
     pub speculative_cache: bool,
     /// Whether archival evaluation is available.
     pub archival_evaluation: bool,
+    /// Similar memories are merged by themselves, on the first turn after this
+    /// many hours since the last time. 0 turns it off, for a host that calls
+    /// [`MenteDb::consolidate_similar`] on its own schedule.
+    pub consolidate_every_hours: u64,
     /// Memories carrying any of these tags never fade and are never archived
     /// (pinned memories). Default: `scope:always`.
     pub decay_exempt_tags: Vec<String>,
@@ -660,6 +664,7 @@ impl Default for CognitiveConfig {
             phantom_tracking: true,
             speculative_cache: true,
             archival_evaluation: true,
+            consolidate_every_hours: 24,
             decay_exempt_tags: vec!["scope:always".to_string()],
             inference_config: WriteInferenceConfig::default(),
             belief_propagation: PropagationConfig::default(),
@@ -931,6 +936,8 @@ pub struct MenteDb {
     archival: ArchivalPipeline,
     /// Turn ID of the last completed enrichment cycle.
     last_enrichment_turn: RwLock<u64>,
+    /// When similar memories were last merged (microseconds).
+    consolidated_at: std::sync::atomic::AtomicU64,
     /// Whether enrichment is currently pending (set by maintenance trigger).
     enrichment_pending: RwLock<bool>,
     /// Search hits waiting to have their access statistics written:
@@ -1122,17 +1129,7 @@ impl MenteDb {
         // Passage vectors are kept in the records, so they are read back, never
         // made again.
         if index.passages_outdated() {
-            for page_id in page_map.values() {
-                let Ok(node) = storage.load_memory(*page_id) else {
-                    continue;
-                };
-                if node.passages.is_some() {
-                    index.index_passages(&node);
-                }
-                if node.situation_vectors.is_some() {
-                    index.index_situations(&node);
-                }
-            }
+            Self::read_parts_back(&storage, &index, page_map.values().copied().collect());
         }
         // After an erase a crash interrupted, the vectors are scrubbed too,
         // not only tombstoned (see `erase::finish_pending_erase`).
@@ -1283,6 +1280,7 @@ impl MenteDb {
             compressor,
             archival,
             last_enrichment_turn: RwLock::new(hosting::read_enrichment_watermark(path)),
+            consolidated_at: hosting::read_consolidated_at(path).into(),
             enrichment_pending: RwLock::new(false),
             pending_access: parking_lot::Mutex::new(HashMap::new()),
             erase_serial: parking_lot::Mutex::new(()),
@@ -3866,6 +3864,58 @@ impl MenteDb {
         Ok(reembedded)
     }
 
+    /// Bring the passage and situation vectors in line with the records. Every
+    /// record is read, which on network storage is mostly waiting, so several
+    /// are read at once.
+    fn read_parts_back(storage: &StorageEngine, index: &IndexManager, pages: Vec<PageId>) {
+        const READERS: usize = 8;
+        let started = std::time::Instant::now();
+        let read = |pages: &[PageId]| {
+            let (mut passages, mut situations) = (Vec::new(), Vec::new());
+            for page in pages {
+                let Ok(node) = storage.load_memory(*page) else {
+                    continue;
+                };
+                if node.passages.is_some() {
+                    index.index_passages(&node);
+                    passages.push(node.id);
+                }
+                if node.situation_vectors.is_some() {
+                    index.index_situations(&node);
+                    situations.push(node.id);
+                }
+            }
+            (passages, situations)
+        };
+        let share = pages.len().div_ceil(READERS).max(1);
+        let (mut passages, mut situations) = (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = pages
+                .chunks(share)
+                .map(|some| scope.spawn(move || read(some)))
+                .collect();
+            for reader in readers {
+                match reader.join() {
+                    Ok((p, s)) => {
+                        passages.extend(p);
+                        situations.extend(s);
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
+        index.keep_parts_of(&passages, &situations);
+        info!(
+            memories = pages.len(),
+            with_passages = passages.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "passage vectors brought in line with the records"
+        );
+    }
+
     /// Give long memories stored before passages existed their passage
     /// vectors (see [`PassageConfig`]), and memories whose situations could not
     /// be embedded when they were stored the vectors of those. Returns how many were changed. Nothing
@@ -3907,6 +3957,38 @@ impl MenteDb {
     // -----------------------------------------------------------------------
     // Cognitive Engine: Consolidation
     // -----------------------------------------------------------------------
+
+    /// Merge similar memories now, and return how many groups were merged.
+    ///
+    /// [`MenteDb::process_turn`] does this by itself, see
+    /// [`CognitiveConfig::consolidate_every_hours`].
+    pub fn consolidate_similar(&self) -> MenteResult<usize> {
+        // Marked first, so turns arriving meanwhile do not start it again.
+        let now = Self::now_micros();
+        self.consolidated_at
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = hosting::write_consolidated_at(&self.path, now) {
+            warn!(error = %e, "saving when memories were last merged failed");
+        }
+        let mut merged = 0;
+        for c in self.find_consolidation_candidates(2, 0.85)? {
+            match self.consolidate_cluster(&c.memories) {
+                Ok(_) => merged += 1,
+                Err(e) => debug!(error = %e, "a group of similar memories was not merged"),
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Whether it is time to merge similar memories again.
+    pub(crate) fn consolidation_due(&self) -> bool {
+        const HOUR_US: u64 = 3_600_000_000;
+        let every = self.cognitive_config.consolidate_every_hours;
+        let last = self
+            .consolidated_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        every > 0 && Self::now_micros().saturating_sub(last) >= every.saturating_mul(HOUR_US)
+    }
 
     /// Find groups of similar memories that are candidates for consolidation.
     ///

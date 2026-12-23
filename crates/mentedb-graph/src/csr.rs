@@ -1,6 +1,6 @@
 //! Compressed Sparse Row/Column graph storage with delta log for incremental updates.
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use mentedb_core::edge::{EdgeType, MemoryEdge};
 use mentedb_core::error::{MenteError, MenteResult};
 use mentedb_core::types::{MemoryId, Timestamp};
@@ -105,6 +105,21 @@ impl CompressedStorage {
     }
 }
 
+/// Positions in the delta log by source and by target, each in log order.
+#[derive(Debug, Clone, Default)]
+struct DeltaIndex {
+    from: HashMap<u32, Vec<u32>>,
+    to: HashMap<u32, Vec<u32>>,
+}
+
+impl DeltaIndex {
+    fn note(&mut self, position: usize, edge: &DeltaEdge) {
+        let position = position as u32;
+        self.from.entry(edge.source_idx).or_default().push(position);
+        self.to.entry(edge.target_idx).or_default().push(position);
+    }
+}
+
 /// Bidirectional graph with CSR (outgoing) and CSC (incoming) plus a delta log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CsrGraph {
@@ -121,7 +136,11 @@ pub struct CsrGraph {
     /// Recent edges not yet merged into the compressed storage.
     delta_edges: Vec<DeltaEdge>,
     /// Edges marked for removal (source_idx, target_idx).
-    removed_edges: Vec<(u32, u32)>,
+    removed_edges: HashSet<(u32, u32)>,
+    /// Where in `delta_edges` the edges of each node are, so a lookup does not
+    /// walk all of them. Derived: rebuilt on load.
+    #[serde(skip)]
+    delta_at: DeltaIndex,
 
     /// Live edge count per type, maintained incrementally so counts (e.g. the
     /// dashboard conflict badge) are O(1) instead of a walk over every node ever
@@ -158,7 +177,8 @@ impl CsrGraph {
             csr: CompressedStorage::default(),
             csc: CompressedStorage::default(),
             delta_edges: Vec::new(),
-            removed_edges: Vec::new(),
+            removed_edges: HashSet::default(),
+            delta_at: DeltaIndex::default(),
             edge_type_counts: HashMap::default(),
             conflict_edges: HashMap::default(),
         }
@@ -210,10 +230,11 @@ impl CsrGraph {
                     decrements.push(in_types[i]);
                 }
             }
-            for e in &self.delta_edges {
-                if e.source_idx == idx || e.target_idx == idx {
-                    decrements.push(e.data.edge_type);
-                }
+            for e in self.delta_from(idx) {
+                decrements.push(e.data.edge_type);
+            }
+            for e in self.delta_to(idx).filter(|e| e.source_idx != idx) {
+                decrements.push(e.data.edge_type);
             }
         }
         for et in decrements {
@@ -224,14 +245,15 @@ impl CsrGraph {
 
         // Mark all outgoing and incoming edges for removal
         for &neighbor in self.csr.neighbors(idx) {
-            self.removed_edges.push((idx, neighbor));
+            self.removed_edges.insert((idx, neighbor));
         }
         for &neighbor in self.csc.neighbors(idx) {
-            self.removed_edges.push((neighbor, idx));
+            self.removed_edges.insert((neighbor, idx));
         }
         // Also remove from delta
-        self.delta_edges
-            .retain(|e| e.source_idx != idx && e.target_idx != idx);
+        if self.delta_at.from.contains_key(&idx) || self.delta_at.to.contains_key(&idx) {
+            self.retain_delta(|e| e.source_idx != idx && e.target_idx != idx);
+        }
         // Drop any conflict edges touching this node.
         self.conflict_edges
             .retain(|(s, t, _), _| *s != id && *t != id);
@@ -255,7 +277,7 @@ impl CsrGraph {
             return;
         }
 
-        self.delta_edges.push(DeltaEdge {
+        self.push_delta(DeltaEdge {
             source_idx,
             target_idx,
             data: StoredEdge::from_memory_edge(edge),
@@ -289,32 +311,36 @@ impl CsrGraph {
         }
 
         // Bump an existing delta edge in place.
-        if let Some(existing) = self
-            .delta_edges
-            .iter_mut()
-            .find(|e| e.source_idx == source_idx && e.target_idx == target_idx)
-        {
+        let waiting = self.delta_at.from.get(&source_idx).and_then(|at| {
+            at.iter()
+                .map(|p| *p as usize)
+                .find(|p| self.delta_edges[*p].target_idx == target_idx)
+        });
+        if let Some(position) = waiting {
+            let existing = &mut self.delta_edges[position];
             existing.data.weight = (existing.data.weight + delta).min(1.0);
             return;
         }
 
         // Edge lives in compressed storage: suppress the CSR copy and push a
-        // delta override. Removed-edge filtering only applies to compressed
-        // edges, so the override remains visible.
-        if let Some((_, stored)) = self
+        // delta override. Suppression covers every edge of the pair, so the
+        // ones of other types are carried over as they are. Removed-edge
+        // filtering only applies to compressed edges, so all stay visible.
+        let mut pair: Vec<StoredEdge> = self
             .outgoing_by_idx(source_idx)
             .into_iter()
-            .find(|(id, _)| *id == target)
-        {
-            let new_weight = (stored.weight + delta).min(1.0);
-            self.removed_edges.push((source_idx, target_idx));
-            self.delta_edges.push(DeltaEdge {
+            .filter(|(id, _)| *id == target)
+            .map(|(_, stored)| stored)
+            .collect();
+        if let Some(first) = pair.first_mut() {
+            first.weight = (first.weight + delta).min(1.0);
+            self.removed_edges.insert((source_idx, target_idx));
+        }
+        for data in pair {
+            self.push_delta(DeltaEdge {
                 source_idx,
                 target_idx,
-                data: StoredEdge {
-                    weight: new_weight,
-                    ..stored
-                },
+                data,
             });
         }
     }
@@ -326,9 +352,10 @@ impl CsrGraph {
         else {
             return;
         };
-        self.removed_edges.push((src_idx, tgt_idx));
-        self.delta_edges
-            .retain(|e| !(e.source_idx == src_idx && e.target_idx == tgt_idx));
+        self.removed_edges.insert((src_idx, tgt_idx));
+        if self.delta_from(src_idx).any(|e| e.target_idx == tgt_idx) {
+            self.retain_delta(|e| !(e.source_idx == src_idx && e.target_idx == tgt_idx));
+        }
         // Pair-granular removal drops every edge between the pair.
         self.conflict_edges
             .retain(|(s, t, _), _| !(*s == source && *t == target));
@@ -374,7 +401,7 @@ impl CsrGraph {
 
         // Delta edges: drop matching ones directly.
         let before = self.delta_edges.len();
-        self.delta_edges.retain(|e| !matches(e.data.edge_type));
+        self.retain_delta(|e| !matches(e.data.edge_type));
         removed += before - self.delta_edges.len();
 
         // Compressed edges: suppress matching ones. Suppression is pair level,
@@ -402,7 +429,7 @@ impl CsrGraph {
                 continue;
             }
             for &tgt_idx in &matched_pairs {
-                self.removed_edges.push((src_idx, tgt_idx));
+                self.removed_edges.insert((src_idx, tgt_idx));
             }
             for (tgt_idx, e) in row {
                 if !matched_pairs.contains(&tgt_idx) {
@@ -419,7 +446,9 @@ impl CsrGraph {
                 }
             }
         }
-        self.delta_edges.extend(restore);
+        for edge in restore {
+            self.push_delta(edge);
+        }
         // Bulk type removal touches many edges via suppression and restore; just
         // recount from the resulting live set rather than track each delta.
         self.recompute_edge_counts();
@@ -457,10 +486,8 @@ impl CsrGraph {
         }
 
         // From delta
-        for delta in &self.delta_edges {
-            if delta.source_idx == idx
-                && let Some(&id) = self.idx_to_id.get(delta.target_idx as usize)
-            {
+        for delta in self.delta_from(idx) {
+            if let Some(&id) = self.idx_to_id.get(delta.target_idx as usize) {
                 results.push((id, delta.data.clone()));
             }
         }
@@ -569,10 +596,8 @@ impl CsrGraph {
         }
 
         // From delta
-        for delta in &self.delta_edges {
-            if delta.target_idx == idx
-                && let Some(&id) = self.idx_to_id.get(delta.source_idx as usize)
-            {
+        for delta in self.delta_to(idx) {
+            if let Some(&id) = self.idx_to_id.get(delta.source_idx as usize) {
                 results.push((id, delta.data.clone()));
             }
         }
@@ -606,10 +631,40 @@ impl CsrGraph {
         &self.idx_to_id
     }
 
+    fn push_delta(&mut self, edge: DeltaEdge) {
+        self.delta_at.note(self.delta_edges.len(), &edge);
+        self.delta_edges.push(edge);
+    }
+
+    fn retain_delta(&mut self, keep: impl Fn(&DeltaEdge) -> bool) {
+        let before = self.delta_edges.len();
+        self.delta_edges.retain(keep);
+        if self.delta_edges.len() != before {
+            self.index_delta();
+        }
+    }
+
+    fn index_delta(&mut self) {
+        self.delta_at = DeltaIndex::default();
+        for (position, edge) in self.delta_edges.iter().enumerate() {
+            self.delta_at.note(position, edge);
+        }
+    }
+
+    /// Edges in the delta log that start at a node, oldest first.
+    fn delta_from(&self, idx: u32) -> impl Iterator<Item = &DeltaEdge> {
+        let at = self.delta_at.from.get(&idx).into_iter().flatten();
+        at.map(|p| &self.delta_edges[*p as usize])
+    }
+
+    /// Edges in the delta log that end at a node, oldest first.
+    fn delta_to(&self, idx: u32) -> impl Iterator<Item = &DeltaEdge> {
+        let at = self.delta_at.to.get(&idx).into_iter().flatten();
+        at.map(|p| &self.delta_edges[*p as usize])
+    }
+
     fn is_removed(&self, source: u32, target: u32) -> bool {
-        self.removed_edges
-            .iter()
-            .any(|&(s, t)| s == source && t == target)
+        !self.removed_edges.is_empty() && self.removed_edges.contains(&(source, target))
     }
 
     /// Merge all delta edges and removals into the compressed CSR/CSC storage.
@@ -643,6 +698,7 @@ impl CsrGraph {
         self.csc = Self::build_compressed(&all_edges, num_nodes, true);
 
         self.delta_edges.clear();
+        self.delta_at = DeltaIndex::default();
         self.removed_edges.clear();
 
         // Ground the running per-type counts against the freshly compacted
@@ -728,6 +784,7 @@ impl CsrGraph {
         // before this field existed carry an empty map; recomputing makes the
         // counts correct regardless, and the edge-log replay in
         // `GraphManager::open` then adjusts for changes since the snapshot.
+        graph.index_delta();
         graph.recompute_edge_counts();
         Ok(graph)
     }
@@ -915,6 +972,73 @@ mod tests {
         let inc_c = g.incoming(c);
         assert_eq!(inc_c.len(), 1);
         assert_eq!(inc_c[0].0, b);
+    }
+
+    #[test]
+    fn waiting_edges_are_found_as_if_they_were_compacted() {
+        let ids: Vec<MemoryId> = (0..12).map(|_| MemoryId::new()).collect();
+        let edge = |s: usize, t: usize, edge_type| MemoryEdge {
+            source: ids[s],
+            target: ids[t],
+            edge_type,
+            weight: 0.5,
+            created_at: 1,
+            valid_from: None,
+            valid_until: None,
+            label: None,
+        };
+        let mut waiting = CsrGraph::new();
+        let mut folded = CsrGraph::new();
+        let types = [EdgeType::Related, EdgeType::Supersedes, EdgeType::Caused];
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as usize
+        };
+        for step in 0..3000 {
+            let (s, t, what, kind) = (next(12), next(12), next(20), types[next(3)]);
+            for g in [&mut waiting, &mut folded] {
+                match what {
+                    0 => g.remove_edge(ids[s], ids[t]),
+                    1 => g.remove_edge_of_type(ids[s], ids[t], kind),
+                    2..=5 => g.strengthen_edge(ids[s], ids[t], 0.1),
+                    6 if step % 5 == 0 => g.remove_node(ids[s]),
+                    _ => g.add_edge(&edge(s, t, kind)),
+                }
+            }
+            folded.compact();
+            if step % 700 == 699 {
+                waiting.compact();
+            }
+            // Of two edges between one pair, which one is strengthened depends
+            // on where they are, so weights are left out.
+            let all = |g: &CsrGraph| {
+                let mut out = Vec::new();
+                for id in &ids {
+                    for (other, e) in g.outgoing(*id) {
+                        out.push(format!("{id} to {other} {:?}", e.edge_type));
+                    }
+                    for (other, e) in g.incoming(*id) {
+                        out.push(format!("{id} from {other} {:?}", e.edge_type));
+                    }
+                }
+                out.sort();
+                out
+            };
+            assert_eq!(all(&waiting), all(&folded), "step {step}, op {what}");
+        }
+        // The index of waiting edges is rebuilt from a saved graph.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.json");
+        waiting.add_edge(&edge(0, 1, EdgeType::Before));
+        waiting.save(&path).unwrap();
+        let back = CsrGraph::load(&path).unwrap();
+        for id in &ids {
+            assert_eq!(back.outgoing(*id), waiting.outgoing(*id));
+            assert_eq!(back.incoming(*id), waiting.incoming(*id));
+        }
     }
 
     #[test]

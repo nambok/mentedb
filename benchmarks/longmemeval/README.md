@@ -79,10 +79,12 @@ Results are saved to `benchmarks/longmemeval/results/`:
 - `hypotheses_combined.jsonl` — All pages combined (via `evaluate_all.py`)
 - `hypotheses_combined_report.md` — Full 500-question report
 
-## Published result
+## An earlier result, withdrawn
 
-The score MenteDB publishes is **92.0% (460/500)** on LongMemEval-S, judged by
-gpt-4o-2024-08-06. The proof is committed in `results/`:
+An earlier run scored 460 of 500 on LongMemEval-S, judged by gpt-4o-2024-08-06.
+MenteDB no longer publishes that score, because the script read labels of the
+dataset that a real system would not have (see below). The files stay in
+`results/` so anyone can check:
 
 - `hypotheses_baseline-shared_q0-500.jsonl` — the 500 answers
   (`longmemeval_s_results.jsonl` is an identical copy)
