@@ -961,3 +961,94 @@ fn vectors_that_are_not_finite_are_refused() {
     let hits = db.recall_similar(&q, 3).unwrap();
     assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [kept]);
 }
+
+// Earlier releases hid a fact when a newer one shared its wording. The judge
+// reads those pairs once more: a fact that is still true comes back, for good,
+// and one that was really replaced stays hidden.
+#[tokio::test]
+async fn facts_hidden_for_their_wording_come_back_when_still_true() {
+    struct Reader(Arc<AtomicUsize>);
+    impl LlmJudge for Reader {
+        async fn complete(&self, _system: &str, user: &str) -> Result<String, LlmJudgeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(if user.contains("friend") {
+                r#"{"verdict":"compatible","reason":"two people"}"#
+            } else {
+                r#"{"verdict":"contradicts","reason":"one code"}"#
+            }
+            .into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Vectors(77);
+    let (a, b, c) = (v.random(), v.random(), v.random());
+    let (ana, code, tea);
+    {
+        let db = MenteDb::open(dir.path()).unwrap();
+        // What the old rule left behind: the older one closed, and an edge.
+        let hide = |old: &str, new: MemoryNode, e: &[f32]| {
+            let mut o = fact(old, e.to_vec(), 9 * DAY_US);
+            o.confidence = 0.4;
+            let id = put(&db, o);
+            db.supersede_memory(id, new, now()).unwrap();
+            assert!(db.get_memory(id).unwrap().is_invalidated());
+            id
+        };
+        let near = v.at(&a, 0.95);
+        ana = hide(
+            "My friend Ana works at the big hospital",
+            fact("My friend Ben works at the big hospital", near, 0),
+            &a,
+        );
+        let near = v.at(&b, 0.95);
+        code = hide(
+            "The code for the back door is 4471",
+            fact("The code for the back door is 9026", near, 0),
+            &b,
+        );
+        let near = v.at(&c, 0.95);
+        let mut said = fact("The user likes to drink black tea", near, 0);
+        said.memory_type = MemoryType::Correction;
+        tea = hide("The user likes to drink green tea", said, &c);
+
+        let pairs = db.replaced_on_wording();
+        let mut older: Vec<MemoryId> = pairs.iter().map(|p| p.1).collect();
+        older.sort();
+        let mut expected = vec![ana, code];
+        expected.sort();
+        assert_eq!(older, expected, "a correction was asked for");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let done = db
+            .recheck_replaced_with_llm(&pairs, Reader(asked.clone()))
+            .await
+            .unwrap();
+        assert_eq!(done, (1, 0));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // Not closed: what was restored must already be on disk.
+        std::mem::forget(db);
+    }
+    let copy = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), copy.path());
+    let db = MenteDb::open(copy.path()).unwrap();
+    let back = db.get_memory(ana).unwrap();
+    assert!(db.is_active_at(&back, now()));
+    assert!((back.confidence - 0.8).abs() < 1e-6);
+    assert!(db.recall_similar(&a, 3).unwrap().iter().any(|h| h.0 == ana));
+    for gone in [code, tea] {
+        assert!(!db.is_active_at(&db.get_memory(gone).unwrap(), now()));
+    }
+    assert_eq!(db.replaced_on_wording().len(), 1);
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}

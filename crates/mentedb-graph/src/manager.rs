@@ -307,6 +307,19 @@ impl GraphManager {
         self.graph.write().remove_edges_of_types(types)
     }
 
+    /// Remove the edges of one type between two memories. Not logged, so like
+    /// [`Self::remove_edges_of_types`] it lasts only once the caller saves.
+    pub fn remove_edge_of_type(
+        &self,
+        source: MemoryId,
+        target: MemoryId,
+        edge_type: mentedb_core::edge::EdgeType,
+    ) {
+        self.graph
+            .write()
+            .remove_edge_of_type(source, target, edge_type);
+    }
+
     /// Strengthen an edge weight (Hebbian learning: neurons that fire together wire together).
     pub fn strengthen_edge(&self, source: MemoryId, target: MemoryId, delta: f32) {
         self.graph.write().strengthen_edge(source, target, delta);

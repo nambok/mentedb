@@ -334,6 +334,30 @@ impl CsrGraph {
             .retain(|(s, t, _), _| !(*s == source && *t == target));
     }
 
+    /// Remove the edges of type `edge_type` from `source` to `target`, keeping
+    /// edges of other types between the two.
+    pub fn remove_edge_of_type(&mut self, source: MemoryId, target: MemoryId, edge_type: EdgeType) {
+        let kept: Vec<StoredEdge> = self
+            .outgoing(source)
+            .into_iter()
+            .filter(|(t, e)| *t == target && e.edge_type != edge_type)
+            .map(|(_, e)| e)
+            .collect();
+        self.remove_edge(source, target);
+        for e in kept {
+            self.add_edge(&MemoryEdge {
+                source,
+                target,
+                edge_type: e.edge_type,
+                weight: e.weight,
+                created_at: e.created_at,
+                valid_from: e.valid_from,
+                valid_until: e.valid_until,
+                label: e.label,
+            });
+        }
+    }
+
     /// Remove every edge whose type is in `types`, preserving all other edges,
     /// including edges of a different type between the same pair. Returns the
     /// number of edges removed.

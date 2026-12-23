@@ -588,6 +588,118 @@ impl MenteDb {
             .any(|(_, e)| e.edge_type == EdgeType::Supersedes)
     }
 
+    /// Pairs `(newer, older)` where the older memory counts as replaced and the
+    /// two differ in only a few words of one sentence.
+    ///
+    /// Earlier releases retired a fact as soon as a newer one shared its
+    /// wording, which also hid facts that are both true ("my friend Ana works
+    /// at the hospital", then the same about Ben). These are the pairs that may
+    /// have been hidden that way, for [`Self::recheck_replaced_with_llm`].
+    /// Replacements stored as a `Correction` were asked for and are left out.
+    pub fn replaced_on_wording(&self) -> Vec<(MemoryId, MemoryId)> {
+        let edges: Vec<(MemoryId, MemoryId)> = self
+            .graph()
+            .graph()
+            .conflict_edges()
+            .into_iter()
+            .filter(|(_, _, kind, _)| *kind == EdgeType::Supersedes)
+            .map(|(newer, older, _, _)| (newer, older))
+            .collect();
+        edges
+            .into_iter()
+            .filter(|(newer, older)| {
+                let (Ok(n), Ok(o)) = (self.get_memory(*newer), self.get_memory(*older)) else {
+                    return false;
+                };
+                n.memory_type != MemoryType::Correction
+                    && n.agent_id == o.agent_id
+                    && n.user_id == o.user_id
+                    && self
+                        .write_inference
+                        .looks_like_value_update(&n.content, &o.content)
+            })
+            .collect()
+    }
+
+    /// Have the judge read `pairs` from [`Self::replaced_on_wording`] and bring
+    /// back every older memory that is still true beside the newer one.
+    /// Conversation turns record what was said and come back without a call.
+    /// Returns `(restored, failed)`; a pair whose call failed stays as it was.
+    pub async fn recheck_replaced_with_llm<J: LlmJudge>(
+        &self,
+        pairs: &[(MemoryId, MemoryId)],
+        judge: J,
+    ) -> MenteResult<(usize, usize)> {
+        let svc = CognitiveLlmService::new(judge);
+        let (mut restored, mut failed) = (0usize, 0usize);
+        for &(newer, older) in pairs {
+            let (Ok(n), Ok(o)) = (self.get_memory(newer), self.get_memory(older)) else {
+                continue;
+            };
+            if !n.is_raw_turn() && !o.is_raw_turn() {
+                match svc
+                    .detect_contradiction(&conflict_summary(&o), &conflict_summary(&n))
+                    .await
+                {
+                    Ok(ContradictionVerdict::Compatible { .. }) => {}
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rechecking a replaced memory failed");
+                        failed += 1;
+                        continue;
+                    }
+                }
+            }
+            self.undo_replacement(newer, older)?;
+            restored += 1;
+        }
+        if restored > 0 {
+            // Edge removals are not logged, so they need a fresh snapshot.
+            self.graph().compact();
+            self.flush_full()?;
+        }
+        Ok((restored, failed))
+    }
+
+    /// Make `older` current again after `newer` wrongly replaced it.
+    fn undo_replacement(&self, newer: MemoryId, older: MemoryId) -> MenteResult<()> {
+        let closed_at: Vec<Option<u64>> = self
+            .graph()
+            .graph()
+            .incoming(older)
+            .into_iter()
+            .filter(|(from, e)| *from == newer && e.edge_type == EdgeType::Supersedes)
+            .map(|(_, e)| e.valid_from)
+            .collect();
+        // Read again: the judge took seconds, and the memory may have changed.
+        let node = self.get_memory(older)?;
+        // An end date the replacement did not set is someone else's.
+        let ended_by_this = node.valid_until.is_some()
+            && closed_at
+                .iter()
+                .any(|at| at.is_none() || *at == node.valid_until);
+        if ended_by_this {
+            self.update_memory_fields(
+                older,
+                &crate::hosting::MemoryPatch {
+                    valid_until: Some(None),
+                    ..Default::default()
+                },
+            )?;
+        }
+        // The rule also cut its confidence by this factor.
+        let factor = self
+            .cognitive_config
+            .inference_config
+            .confidence_decay_factor;
+        if factor > 0.0 && node.confidence <= factor {
+            self.set_memory_confidence(older, (node.confidence / factor).min(1.0))?;
+        }
+        self.graph()
+            .remove_edge_of_type(newer, older, EdgeType::Supersedes);
+        Ok(())
+    }
+
     /// True if a Contradicts or Supersedes edge already links `a` and `b` in
     /// either direction, so the conflict sweep never re-judges the same pair.
     fn has_conflict_edge(&self, a: MemoryId, b: MemoryId) -> bool {
