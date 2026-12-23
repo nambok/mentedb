@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.0](https://github.com/nambok/mentedb/compare/mentedb-storage-v0.48.1...mentedb-storage-v0.49.0) - 2026-12-23
+
+### Added
+
+- [**breaking**] rank by relevance, recall by situation, reminders and corrections ([#578](https://github.com/nambok/mentedb/pull/578))
+
 ## [0.48.1](https://github.com/nambok/mentedb/compare/mentedb-storage-v0.48.0...mentedb-storage-v0.48.1) - 2026-11-15
 
 ### Fixed
