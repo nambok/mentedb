@@ -123,6 +123,9 @@ const PREFILTER_MAX_CANDIDATES: usize = 500_000;
 /// what the caller sees, so what others store never changes the method.
 const EXACT_MAX_VECTORS: usize = 5_000;
 
+/// File of the situation vectors, next to `hnsw.bin`.
+pub const SITUATIONS_FILE: &str = "situations.bin";
+
 /// Relevance left at the end of the spread. From there to the opposite
 /// direction it falls to zero, so matches far behind the best keep their order
 /// and never outweigh one that is close.
@@ -245,6 +248,14 @@ pub struct Match {
     near: bool,
 }
 
+impl Match {
+    /// Rank this match as at least `similarity` close to the query, because
+    /// something kept beside the memory is. Its own similarity is unchanged.
+    pub fn raise_to(&mut self, similarity: f32) {
+        self.fair = Some(self.fair.map_or(similarity, |s| s.max(similarity)));
+    }
+}
+
 /// The result of [`IndexManager::matches`].
 #[derive(Debug, Clone, Default)]
 pub struct Matches {
@@ -274,6 +285,10 @@ pub struct IndexManager {
     pub hnsw: HnswIndex,
     /// Extra vectors of long memories.
     pub passages: PassageIndex,
+    /// Vectors of the situations memories are for. They have rules of their
+    /// own (see [`IndexManager::situations_near`]) and take no part in a
+    /// search by meaning.
+    pub situations: PassageIndex,
     /// BM25 full-text index for keyword search.
     pub bm25: Bm25Index,
     /// Tag and attribute bitmap index.
@@ -300,6 +315,7 @@ impl IndexManager {
         Self {
             hnsw: HnswIndex::new(config.hnsw),
             passages: PassageIndex::default(),
+            situations: PassageIndex::default(),
             bm25: Bm25Index::new(),
             bitmap: BitmapIndex::new(),
             temporal: TemporalIndex::new(),
@@ -319,7 +335,7 @@ impl IndexManager {
         self.cosine_noise = std_dev.max(0.0);
     }
 
-    /// True when the saved passage vectors did not belong to the saved main
+    /// True when the saved passage or situation vectors did not belong to the saved main
     /// vectors and were left out: the write was cut short, or an older release
     /// changed the database in between. Fill them in from the stored records.
     pub fn passages_outdated(&self) -> bool {
@@ -347,6 +363,10 @@ impl IndexManager {
         if !self.passages.is_empty() || passages.exists() {
             self.passages.save(&passages, stamp(&vectors))?;
         }
+        let situations = dir.join(SITUATIONS_FILE);
+        if !self.situations.is_empty() || situations.exists() {
+            self.situations.save(&situations, stamp(&vectors))?;
+        }
         crate::write_atomic(&dir.join("hnsw.bin"), &vectors)?;
         self.bm25.save(&dir.join("bm25.bin"))?;
         self.bitmap.save(&dir.join("bitmap.bin"))?;
@@ -362,18 +382,28 @@ impl IndexManager {
         self.passages.outdate(&dir.join("passages.bin"))
     }
 
+    /// [`Self::outdate_saved_passages`] for the situation vectors.
+    pub fn outdate_saved_situations(&self, dir: &Path) -> MenteResult<()> {
+        std::fs::create_dir_all(dir)?;
+        self.situations.outdate(&dir.join(SITUATIONS_FILE))
+    }
+
     /// Load all indexes from the given directory. Tries `.bin` first, falls back to `.json`.
     pub fn load(dir: &Path) -> MenteResult<Self> {
         let hnsw_path = Self::resolve_path(dir, "hnsw");
         let ef_search = HnswConfig::default().ef_search;
         let vectors = std::fs::read(&hnsw_path)?;
         let hnsw = HnswIndex::deserialize(&vectors, ef_search)?;
-        let saved = dir.join("passages.bin");
-        let passages = saved
-            .exists()
-            .then(|| PassageIndex::load(&saved, stamp(&vectors), ef_search));
-        let passages_outdated = matches!(passages, Some(None));
+        let parts = |name: &str| {
+            let saved = dir.join(name);
+            saved
+                .exists()
+                .then(|| PassageIndex::load(&saved, stamp(&vectors), ef_search))
+        };
+        let (passages, situations) = (parts("passages.bin"), parts(SITUATIONS_FILE));
+        let passages_outdated = matches!(passages, Some(None)) || matches!(situations, Some(None));
         let passages = passages.flatten().unwrap_or_default();
+        let situations = situations.flatten().unwrap_or_default();
 
         let bm25_bin = dir.join("bm25.bin");
         let bm25_json = dir.join("bm25.json");
@@ -391,6 +421,7 @@ impl IndexManager {
         let loaded = Self {
             hnsw,
             passages,
+            situations,
             passages_outdated,
             cosine_noise: DEFAULT_COSINE_NOISE,
             bm25,
@@ -501,6 +532,7 @@ impl IndexManager {
             self.hnsw.upsert(node.id, &node.embedding);
         }
         self.index_passages(node);
+        self.index_situations(node);
 
         // BM25 full-text index, over the context-prefixed text so contextual
         // retrieval also matches the caller's situating blurb.
@@ -539,6 +571,33 @@ impl IndexManager {
             .set_passages(node.id, self.passages.count(node.id));
     }
 
+    /// Index the situation vectors a memory's record carries, replacing any
+    /// indexed before.
+    pub fn index_situations(&self, node: &MemoryNode) {
+        match &node.situation_vectors {
+            Some(v) => self.situations.set(node.id, &v.vectors()),
+            None => {
+                self.situations.remove(node.id);
+            }
+        }
+    }
+
+    /// The memories seen by `scope` with a situation closest to `query`, with
+    /// its similarity, nearest first, and how many situations were compared.
+    pub fn situations_near(
+        &self,
+        query: &[f32],
+        k: usize,
+        scope: Scope,
+    ) -> (Vec<(MemoryId, f32)>, usize) {
+        if k == 0 || self.situations.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let view = self.owners.view(scope);
+        self.situations
+            .closest(query, k, EXACT_MAX_VECTORS, |id| view.sees(id))
+    }
+
     /// True when the memory's vector is indexed and live.
     pub fn contains_vector(&self, id: MemoryId) -> bool {
         self.hnsw.contains(id)
@@ -554,6 +613,7 @@ impl IndexManager {
     pub fn remove_vector_only(&self, id: MemoryId) {
         let _ = self.hnsw.remove(id);
         self.passages.remove(id);
+        self.situations.remove(id);
         self.bm25.remove(id);
         self.owners.remove(id);
     }
@@ -562,6 +622,7 @@ impl IndexManager {
     pub fn remove_memory(&self, id: MemoryId, node: &MemoryNode) {
         let _ = self.hnsw.remove(id);
         self.passages.remove(id);
+        self.situations.remove(id);
         self.bm25.remove(id);
         self.owners.remove(id);
         self.bitmap.remove_all(id);
@@ -573,7 +634,9 @@ impl IndexManager {
     /// its creation time and salience are unknown: every entry for the id
     /// goes, found by id.
     pub fn erase_orphan(&self, id: MemoryId, erasing: &HashSet<MemoryId>) -> usize {
-        let scrubbed = self.hnsw.erase_among(id, erasing) + self.passages.erase(id, erasing);
+        let scrubbed = self.hnsw.erase_among(id, erasing)
+            + self.passages.erase(id, erasing)
+            + self.situations.erase(id, erasing);
         self.bm25.remove(id);
         self.owners.remove(id);
         self.bitmap.erase(id);
@@ -595,7 +658,9 @@ impl IndexManager {
         node: &MemoryNode,
         erasing: &HashSet<MemoryId>,
     ) -> usize {
-        let scrubbed = self.hnsw.erase_among(id, erasing) + self.passages.erase(id, erasing);
+        let scrubbed = self.hnsw.erase_among(id, erasing)
+            + self.passages.erase(id, erasing)
+            + self.situations.erase(id, erasing);
         self.bm25.remove(id);
         self.owners.remove(id);
         self.bitmap.erase(id);

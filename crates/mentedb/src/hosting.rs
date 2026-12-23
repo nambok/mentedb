@@ -62,6 +62,11 @@ pub struct HybridOptions<'a> {
     /// Return nothing when no match stands out from unrelated memories (see
     /// `CognitiveConfig::abstention`). Off for explicit searches by default.
     pub may_abstain: bool,
+    /// Nobody asked: the result is context for a prompt. Memories woken by
+    /// their situation come back apart, in `RecallOutcome::woken`, and rules
+    /// that say when they matter are held back otherwise (see
+    /// [`crate::situations`]).
+    pub unasked: bool,
 }
 
 /// Changes applied by [`MenteDb::update_memory_fields`]. Unset fields are
@@ -75,6 +80,8 @@ pub struct MemoryPatch {
     /// Sets (`Some(Some(t))`) or clears (`Some(None)`) the end of the
     /// validity window.
     pub valid_until: Option<Option<Timestamp>>,
+    /// Replaces when the memory matters (`MemoryNode::situations`) when set.
+    pub situations: Option<Vec<String>>,
 }
 
 /// One page of [`MenteDb::list_memories_page`].
@@ -209,7 +216,19 @@ impl MenteDb {
         if let Some(until) = patch.valid_until {
             node.valid_until = until;
         }
+        if let Some(situations) = &patch.situations
+            && *situations != old.situations
+        {
+            node.situations = situations.clone();
+            self.embed_nodes(std::slice::from_mut(&mut node))?;
+            // A crash before the next snapshot must not bring the old ones back.
+            self.index
+                .outdate_saved_situations(&self.path.join("indexes"))?;
+        }
         self.update_node(page, &node)?;
+        if node.situations != old.situations {
+            self.index.index_situations(&node);
+        }
         if node.tags != old.tags {
             self.index.reindex_tags(&node);
             if self

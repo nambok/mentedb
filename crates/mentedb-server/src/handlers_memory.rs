@@ -308,6 +308,7 @@ async fn context(
                 SelectionReason::Pinned => "pinned",
                 SelectionReason::Relevant => "relevant",
                 SelectionReason::ModeRule => "mode_rule",
+                SelectionReason::Situation => "situation",
             };
             with_fields(&c.node, json!({ "score": c.score, "reason": reason }))
         })
@@ -909,6 +910,9 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         context: None,
         provenance: Some(parse_provenance(req, agent_id, SourceKind::Api)?),
         passages: None,
+        situations: Vec::new(),
+        situation_vectors: None,
+        use_links: None,
     })
 }
 

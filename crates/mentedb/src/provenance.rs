@@ -109,6 +109,11 @@ impl MenteDb {
             Some(page) => {
                 let stored = self.storage.load_memory(page)?;
                 node.provenance = stored.provenance;
+                // What was learned from use belongs to the memory, not to
+                // whoever writes it again.
+                if node.use_links.is_none() {
+                    node.use_links = stored.use_links;
+                }
             }
             None => {
                 if node.provenance.is_none() {

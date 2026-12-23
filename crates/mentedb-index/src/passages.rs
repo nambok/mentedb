@@ -183,6 +183,41 @@ impl PassageIndex {
         Some(hits)
     }
 
+    /// The memories `accept` admits whose closest passage is nearest to
+    /// `query`, with its similarity, nearest first, and how many passages were
+    /// up for comparison.
+    pub fn closest(
+        &self,
+        query: &[f32],
+        k: usize,
+        exact_max: usize,
+        accept: impl Fn(MemoryId) -> bool,
+    ) -> (Vec<(MemoryId, f32)>, usize) {
+        let owners = self.owners.read();
+        let admitted: Vec<&MemoryId> = owners
+            .held
+            .iter()
+            .filter(|(owner, _)| accept(**owner))
+            .flat_map(|(_, (_, ids))| ids)
+            .collect();
+        let count = admitted.len();
+        let through_graph = (count > exact_max)
+            .then(|| {
+                self.vectors
+                    .search_where(query, k.saturating_mul(WIDEN), count, |id| {
+                        owners.of.get(&id).is_some_and(|m| accept(*m))
+                    })
+            })
+            .flatten();
+        let found = through_graph
+            .unwrap_or_else(|| self.vectors.scan(query, admitted.into_iter(), usize::MAX));
+        let near = once_each(&owners, found, k);
+        (
+            near.into_iter().map(|(id, d)| (id, 1.0 - d)).collect(),
+            count,
+        )
+    }
+
     /// Raise each similarity in `best` to that of the memory's closest passage.
     pub fn raise(&self, query: &[f32], ids: &[MemoryId], best: &mut HashMap<MemoryId, f32>) {
         let owners = self.owners.read();

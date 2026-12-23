@@ -32,6 +32,7 @@ use mentedb_index::owners::Scope;
 
 use crate::hosting::HybridOptions;
 use crate::reranker::{RerankCandidate, Reranker};
+use crate::situations::waits_for_its_situation;
 use crate::{MenteDb, agent_visible, mmr, user_visible};
 
 /// Candidate over-fetch for results the validity and owner checks drop.
@@ -232,7 +233,7 @@ impl<'a> RecallRequest<'a> {
         }
     }
 
-    fn scope(&self) -> Scope {
+    pub(crate) fn scope(&self) -> Scope {
         Scope {
             agent: self.agent,
             user: self.user,
@@ -254,6 +255,12 @@ pub struct RecallHit {
     pub relevance: f32,
     /// How much a neighbouring or same session match raised the relevance.
     pub context_boost: f32,
+    /// Similarity of the query to a situation this memory is for, when that
+    /// woke it (see [`crate::situations`]).
+    pub situation: Option<f32>,
+    /// True when it owes its place to a match it is often used with (see
+    /// [`crate::use_links`]).
+    pub linked: bool,
 }
 
 /// The result of [`MenteDb::recall_detailed`].
@@ -261,6 +268,10 @@ pub struct RecallHit {
 pub struct RecallOutcome {
     /// Results, best first.
     pub hits: Vec<RecallHit>,
+    /// For recall nobody asked for: memories woken by the situation, closest
+    /// first, whatever `hits` holds. At most
+    /// `SituationConfig::max_woken` of them are meant to be shown.
+    pub woken: Vec<RecallHit>,
     /// True when matches existed but none stood out from what unrelated
     /// memories would give, so nothing was returned.
     pub abstained: bool,
@@ -390,6 +401,28 @@ impl MenteDb {
         let mut pool = req.k.saturating_mul(factor).min(widest);
         let restrict = opts.provenance.and_then(|f| self.memory_ids_matching(f));
 
+        let woken: HashMap<MemoryId, f32>;
+        let mut apart: Vec<RecallHit> = Vec::new();
+        {
+            let near = if by_score {
+                self.woken_by(req)
+            } else {
+                Vec::new()
+            };
+            let near: Vec<(MemoryId, f32)> = near
+                .into_iter()
+                .filter(|(id, _)| {
+                    restrict.as_ref().is_none_or(|allowed| allowed.contains(id))
+                        && !self.hidden_by_edge(*id, at, now)
+                })
+                .collect();
+            if opts.unasked {
+                apart = self.current_among(&near, req, at, now);
+                woken = HashMap::new();
+            } else {
+                woken = near.into_iter().take(cfg.situations.max_woken).collect();
+            }
+        }
         let mut found: Vec<Found>;
         let mut round = 0;
         // Matches this caller may not see or that are no longer current take
@@ -431,7 +464,11 @@ impl MenteDb {
         let on_scale = |found: Vec<Found>| -> Vec<Candidate> {
             found
                 .into_iter()
-                .map(|f| {
+                .map(|mut f| {
+                    let situation = woken.get(&f.matched.id).copied();
+                    if let Some(s) = situation {
+                        f.matched.raise_to(s);
+                    }
                     let hit = self.index.rank(&f.matched, &scale);
                     Candidate {
                         hit: RecallHit {
@@ -440,6 +477,8 @@ impl MenteDb {
                             similarity: hit.similarity,
                             relevance: hit.relevance,
                             context_boost: 0.0,
+                            situation,
+                            linked: false,
                         },
                         salience: f.salience,
                         node: f.node,
@@ -458,6 +497,7 @@ impl MenteDb {
         let boost = opts.context_boost.unwrap_or(cfg.context_boost);
         let boosting = by_score && !boost.is_off();
         let mut extra: Vec<MemoryId> = opts.candidates.unwrap_or_default().to_vec();
+        extra.extend(woken.keys());
         if boosting && boost.neighbor_weight > 0.0 {
             extra.extend(self.adjacent_turns(candidates.iter().take(boost.expand_top)));
         }
@@ -537,12 +577,18 @@ impl MenteDb {
 
         let mut similarity_bar = None;
         if opts.may_abstain && !candidates.is_empty() {
-            let (stands_out, bar) = self.stands_out(&candidates, req, matches.terms.as_ref());
+            let (stands_out, bar) = self.stands_out(
+                &candidates,
+                req,
+                matches.terms.as_ref(),
+                cfg.abstention.chance,
+            );
             similarity_bar = bar;
             if !stands_out {
                 Self::record_latency(&self.search_latency_us, started.elapsed());
                 return Ok(RecallOutcome {
                     hits: Vec::new(),
+                    woken: apart,
                     abstained: true,
                     similarity_bar,
                     spread_share: scale.spread_share(),
@@ -550,6 +596,17 @@ impl MenteDb {
             }
         }
 
+        if by_score {
+            let more = self.partners_to_add(
+                &mut candidates,
+                req,
+                matches.terms.as_ref(),
+                &on_scale,
+                (at, now),
+            );
+            candidates.extend(more);
+            sort_candidates(&mut candidates);
+        }
         if by_score {
             self.newest_version_first(&mut candidates, at, matches.terms.as_ref());
             self.newest_on_subject_first(&mut candidates, at, matches.terms.as_ref());
@@ -585,6 +642,7 @@ impl MenteDb {
         Self::record_latency(&self.search_latency_us, started.elapsed());
         Ok(RecallOutcome {
             hits,
+            woken: apart,
             abstained: false,
             similarity_bar,
             spread_share: scale.spread_share(),
@@ -642,6 +700,7 @@ impl MenteDb {
         at: Timestamp,
         now: Timestamp,
     ) -> Vec<Found> {
+        let hold_below = req.options.unasked.then(|| self.restated_floor()).flatten();
         let pages: HashMap<MemoryId, _> = self
             .pages_of(matches.iter().map(|m| &m.id))
             .into_iter()
@@ -650,7 +709,9 @@ impl MenteDb {
             .iter()
             .filter_map(|m| {
                 let node = self.storage.load_memory(*pages.get(&m.id)?).ok()?;
-                if !node_active_at(&node, at, now)
+                if (hold_below.is_some_and(|floor| m.similarity.is_none_or(|s| s < floor))
+                    && waits_for_its_situation(&node))
+                    || !node_active_at(&node, at, now)
                     || !agent_visible(node.agent_id, req.agent)
                     || !user_visible(node.user_id, req.user)
                 {
@@ -663,6 +724,100 @@ impl MenteDb {
                 })
             })
             .collect()
+    }
+
+    /// The woken memories a request may return, closest first.
+    fn current_among(
+        &self,
+        near: &[(MemoryId, f32)],
+        req: &RecallRequest<'_>,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> Vec<RecallHit> {
+        near.iter()
+            .filter_map(|(id, s)| {
+                let node = self.get_memory(*id).ok()?;
+                let other_project = req.current_project.is_some_and(|p| {
+                    let own = format!("scope:project:{p}");
+                    let mut scopes = node
+                        .tags
+                        .iter()
+                        .filter(|t| t.starts_with("scope:project:"))
+                        .peekable();
+                    !p.is_empty() && scopes.peek().is_some() && !scopes.any(|t| *t == own)
+                });
+                (!other_project
+                    && node_active_at(&node, at, now)
+                    && agent_visible(node.agent_id, req.agent)
+                    && user_visible(node.user_id, req.user)
+                    && passes_filters(&node, req))
+                .then_some(RecallHit {
+                    id: *id,
+                    score: *s,
+                    similarity: None,
+                    relevance: *s,
+                    context_boost: 0.0,
+                    situation: Some(*s),
+                    linked: false,
+                })
+            })
+            .collect()
+    }
+
+    /// Lift the memories the best matches are used with to the place that
+    /// earns them, and return those the search had not found. Only a match
+    /// that stands out from unrelated memories brings its partners.
+    fn partners_to_add(
+        &self,
+        candidates: &mut [Candidate],
+        req: &RecallRequest<'_>,
+        terms: Option<&QueryTerms>,
+        on_scale: &dyn Fn(Vec<Found>) -> Vec<Candidate>,
+        (at, now): (Timestamp, Timestamp),
+    ) -> Vec<Candidate> {
+        let cfg = &self.cognitive_config.use_links;
+        if !cfg.enabled || candidates.is_empty() {
+            return Vec::new();
+        }
+        let top = cfg.from_top.min(candidates.len());
+        let strong = candidates[..top].iter().filter(|c| {
+            c.node.use_links.is_some()
+                && self
+                    .stands_out(std::slice::from_ref(c), req, terms, cfg.chance)
+                    .0
+        });
+        let claims = self.partners_of(strong.map(|c| (&c.node, c.hit.score)));
+        if claims.is_empty() {
+            return Vec::new();
+        }
+        let mut left = cfg.max_added;
+        let mut more = Vec::new();
+        for (id, claim) in claims {
+            if left == 0 {
+                break;
+            }
+            if let Some(c) = candidates.iter_mut().find(|c| c.hit.id == id) {
+                if c.hit.score < claim {
+                    c.hit.score = claim;
+                    c.hit.linked = true;
+                    left -= 1;
+                }
+                continue;
+            }
+            if self.hidden_by_edge(id, at, now) {
+                continue;
+            }
+            let matched = self.index.match_ids(req.embedding, terms, &[id]);
+            let mut found = self.load_visible(&matched, req, at, now);
+            found.retain(|f| passes_filters(&f.node, req));
+            for mut c in on_scale(found) {
+                c.hit.score = c.hit.score.max(claim);
+                c.hit.linked = true;
+                more.push(c);
+                left -= 1;
+            }
+        }
+        more
     }
 
     /// Ids visible to this scope from the owner index, or None when the scope
@@ -683,16 +838,17 @@ impl MenteDb {
         candidates: &[Candidate],
         req: &RecallRequest<'_>,
         terms: Option<&QueryTerms>,
+        chance: f32,
     ) -> (bool, Option<f32>) {
         let cfg = &self.cognitive_config.abstention;
         let Some(noise) = cfg.noise.or_else(|| self.calibration.as_ref()?.noise()) else {
             return (true, None);
         };
         let searched = self.index.owners.totals(req.scope());
-        let bar = noise_ceiling(noise, searched.memories + searched.passages, cfg.chance);
+        let bar = noise_ceiling(noise, searched.memories + searched.passages, chance);
         let similar = candidates
             .iter()
-            .any(|c| c.hit.similarity.is_some_and(|s| s >= bar));
+            .any(|c| c.hit.situation.is_some() || c.hit.similarity.is_some_and(|s| s >= bar));
         if similar {
             return (true, Some(bar));
         }

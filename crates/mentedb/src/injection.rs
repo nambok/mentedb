@@ -38,6 +38,7 @@ use mentedb_storage::PageId;
 use crate::MenteDb;
 use crate::hosting::HybridOptions;
 use crate::recall::RecallRequest;
+use crate::use_links::InjectionOutcome;
 
 /// Attribute key: how many times this memory was injected into a context.
 pub const ATTR_INJECTION_SHOWN: &str = "injection_shown";
@@ -227,6 +228,9 @@ pub enum SelectionReason {
     /// A standing directive whose activity mode is active for this turn:
     /// the turn's embedding landed within the mode gate of the rule.
     ModeRule,
+    /// The message matches a situation the memory is for (see
+    /// [`crate::situations`]).
+    Situation,
 }
 
 /// One injection-ready memory with its selection metadata.
@@ -510,6 +514,7 @@ impl MenteDb {
                 current_project: query.current_project,
                 options: HybridOptions {
                     may_abstain: self.cognitive_config.abstention.enabled,
+                    unasked: true,
                     ..HybridOptions::default()
                 },
                 ..RecallRequest::new(query.embedding, cfg.candidate_pool)
@@ -521,6 +526,9 @@ impl MenteDb {
         let t_hybrid = t_start.elapsed();
         let hybrid_hits = hits.len();
         let mut candidates: Vec<(MemoryNode, f32, f32)> = Vec::new();
+        // Their place comes from use, not from resemblance, so the gates on
+        // resemblance below do not apply to them.
+        let linked: HashSet<MemoryId> = hits.iter().filter(|h| h.linked).map(|h| h.id).collect();
         for hit in hits {
             // The multipliers below act on a fraction of the best match.
             let (id, score) = (hit.id, recalled.fraction_of_best(hit.score));
@@ -594,14 +602,19 @@ impl MenteDb {
         let scores: Vec<f32> = candidates.iter().map(|(_, s, _)| *s).collect();
         // The head is trusted as ranked: a decisive gap inside it separates the
         // best match from other good ones, not matches from noise.
-        candidates.truncate(knee_cutoff(&scores, cfg.knee_gap_ratio).max(cfg.tail_min_keep));
+        let head = knee_cutoff(&scores, cfg.knee_gap_ratio).max(cfg.tail_min_keep);
+        let mut place = 0usize;
+        candidates.retain(|(node, _, _)| {
+            place += 1;
+            place <= head || linked.contains(&node.id)
+        });
 
         // Semantic tail gate: beyond the trusted head, weak-cosine candidates
         // vanish instead of being carried to MMR, which would otherwise fill
         // max_items however irrelevant the tail. Silence beats plausible noise.
         let mut idx = 0usize;
-        candidates.retain(|(_, _, cos)| {
-            let keep = passes_tail_gate(idx, *cos, best_cos, &cfg);
+        candidates.retain(|(node, _, cos)| {
+            let keep = linked.contains(&node.id) || passes_tail_gate(idx, *cos, best_cos, &cfg);
             idx += 1;
             keep
         });
@@ -926,6 +939,37 @@ impl MenteDb {
             }
         }
 
+        // Memories woken by the situation. They come beside the relevant ones,
+        // as mode rules do. How often one was shown without being drawn on is
+        // no reason to drop it: a rule that is obeyed leaves no trace.
+        let mut woken = 0usize;
+        for hit in &recalled.woken {
+            if woken >= self.cognitive_config.situations.max_woken {
+                break;
+            }
+            if excluded.contains(&hit.id) || result.iter().any(|c| c.node.id == hit.id) {
+                continue;
+            }
+            let Ok(node) = self.get_memory(hit.id) else {
+                continue;
+            };
+            if ["action", "scope:always", "ghost-memory"]
+                .iter()
+                .any(|t| has_tag(&node, t))
+                || session_tag.as_ref().is_some_and(|st| has_tag(&node, st))
+            {
+                continue;
+            }
+            woken += 1;
+            selected.retain(|c| c.node.id != hit.id);
+            result.push(InjectionCandidate {
+                node,
+                score: hit.score,
+                reason: SelectionReason::Situation,
+            });
+        }
+        let abstained = abstained && woken == 0;
+
         result.extend(selected);
         let total = t_start.elapsed();
         if total >= std::time::Duration::from_millis(self.cognitive_config.slow_recall_log_ms) {
@@ -958,12 +1002,29 @@ impl MenteDb {
         shown: &[MemoryId],
         reply_embedding: Option<&[f32]>,
     ) -> MenteResult<(usize, usize)> {
+        self.record_outcome(&InjectionOutcome {
+            shown,
+            reply_embedding,
+            ..InjectionOutcome::default()
+        })
+    }
+
+    /// [`Self::record_injection_outcome`] with better evidence of use: the
+    /// reply itself, or the memories the caller knows it drew on. Memories one
+    /// reply drew on are linked a little more closely (see
+    /// [`crate::use_links`]).
+    pub fn record_outcome(&self, outcome: &InjectionOutcome<'_>) -> MenteResult<(usize, usize)> {
+        let drawn_on = self.drawn_on(outcome);
+        let mut seen = HashSet::new();
+        let shown = outcome.shown.iter().chain(outcome.used);
+        let shown: Vec<MemoryId> = shown.copied().filter(|id| seen.insert(*id)).collect();
+        let reply_embedding = outcome.reply_embedding;
         let cfg = self.cognitive_config.injection_config.clone();
         let mut updated = 0usize;
         let mut used_total = 0usize;
         let now = now_us();
 
-        for id in shown {
+        for id in &shown {
             let pid = {
                 let pm = self.page_map.read();
                 match pm.get(id) {
@@ -986,9 +1047,13 @@ impl MenteDb {
             node.access_count = node.access_count.saturating_add(1);
             node.accessed_at = now;
 
-            let used = reply_embedding
-                .map(|re| cosine_similarity(&node.embedding, re) >= cfg.used_similarity)
-                .unwrap_or(false);
+            if drawn_on.contains(id) {
+                self.note_use(&mut node, &drawn_on, now);
+            }
+            let used = drawn_on.contains(id)
+                || reply_embedding.is_some_and(|re| {
+                    cosine_similarity(&node.embedding, re) >= cfg.used_similarity
+                });
             if used {
                 // The reply actually drew on it: a stronger signal than mere
                 // exposure, so add a salience boost on top of the access refresh.

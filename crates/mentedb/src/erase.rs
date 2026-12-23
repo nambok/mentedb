@@ -450,7 +450,7 @@ impl MenteDb {
 
         let verification = opts
             .verify
-            .then(|| scan_directory(&self.path, &nodes, &opts));
+            .then(|| scan_directory(&self.path, &nodes, &self.situations_kept(&nodes), &opts));
         if let Some(v) = &verification
             && v.residual_found
         {
@@ -611,11 +611,32 @@ impl MenteDb {
         })
     }
 
+    /// The situations of erased memories that a memory still stored has too.
+    /// They are found on disk, rightly.
+    fn situations_kept(&self, nodes: &[&MemoryNode]) -> HashSet<String> {
+        let mut kept = HashSet::new();
+        for n in nodes {
+            let vectors = n.situation_vectors.iter().flat_map(|v| v.vectors());
+            for (text, vector) in n.situations.iter().zip(vectors) {
+                let (near, _) = self.index.situations_near(&vector, 8, Default::default());
+                let holds = |id: MemoryId| {
+                    self.get_memory(id)
+                        .is_ok_and(|other| other.situations.contains(text))
+                };
+                if near.into_iter().any(|(id, _)| holds(id)) {
+                    kept.insert(text.clone());
+                }
+            }
+        }
+        kept
+    }
+
     /// Remove one memory everywhere [`Self::forget`] does, zeroing its
     /// record and its index vectors. Returns the HNSW nodes scrubbed. Same
     /// lock order as forget: each subsystem's lock is taken alone.
     fn erase_one(&self, node: &MemoryNode, erasing: &HashSet<MemoryId>) -> MenteResult<usize> {
         let id = node.id;
+        self.unlink_from_partners(node, erasing)?;
         let scrubbed = self.index.erase_memory(id, node, erasing);
         self.drop_session_line(node);
         if self
@@ -954,10 +975,35 @@ struct Needle {
     finder: memchr::memmem::Finder<'static>,
 }
 
+/// The texts a memory has besides its content, with the vectors it has besides
+/// its own, as the record and as the index hold them. Situations in `kept`
+/// are left out.
+fn parts(n: &MemoryNode, kept: &HashSet<String>) -> (Vec<String>, Vec<(String, Vec<f32>)>) {
+    let pairs = |p: &mentedb_core::Passages| -> Vec<(String, Vec<f32>)> {
+        p.packed().iter().cloned().zip(p.vectors()).collect()
+    };
+    let mut vectors: Vec<_> = n.passages.iter().flat_map(pairs).collect();
+    let own = n.situation_vectors.iter().flat_map(pairs);
+    let gone = |text: &&String| !kept.contains(*text);
+    vectors.extend(
+        n.situations
+            .iter()
+            .zip(own)
+            .filter(|(text, _)| gone(text))
+            .map(|(_, v)| v),
+    );
+    (n.situations.iter().filter(gone).cloned().collect(), vectors)
+}
+
 /// Scan every file under `dir` for the erased memories' content (as stored
 /// raw and as JSON escapes it) and embedding bytes. WAL files are also read
 /// entry by entry, since their payloads are compressed.
-fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Verification {
+fn scan_directory(
+    dir: &Path,
+    nodes: &[&MemoryNode],
+    kept: &HashSet<String>,
+    opts: &EraseOptions,
+) -> Verification {
     let mut v = Verification::default();
     let mut needles = Vec::new();
     for n in nodes {
@@ -990,7 +1036,21 @@ fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Ver
         }
     }
     for n in nodes {
-        for packed in n.passages.iter().flat_map(|p| p.packed()) {
+        let (texts, vectors) = parts(n, kept);
+        for text in &texts {
+            if text.len() < opts.verify_min_content_bytes {
+                continue;
+            }
+            let escaped = serde_json::to_string(text).unwrap_or_default();
+            for form in [text.as_bytes(), escaped.trim_matches('"').as_bytes()] {
+                needles.push(Needle {
+                    memory: n.id,
+                    kind: "content",
+                    finder: memchr::memmem::Finder::new(form).into_owned(),
+                });
+            }
+        }
+        for (packed, _) in &vectors {
             needles.push(Needle {
                 memory: n.id,
                 kind: "embedding",
@@ -998,11 +1058,11 @@ fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Ver
             });
         }
         // The same vectors as the index holds them.
-        for v in n.passages.iter().flat_map(|p| p.vectors()) {
+        for (_, v) in &vectors {
             needles.push(Needle {
                 memory: n.id,
                 kind: "embedding",
-                finder: memchr::memmem::Finder::new(&embedding_bytes(&v)).into_owned(),
+                finder: memchr::memmem::Finder::new(&embedding_bytes(v)).into_owned(),
             });
         }
     }
@@ -1016,14 +1076,12 @@ fn scan_directory(dir: &Path, nodes: &[&MemoryNode], opts: &EraseOptions) -> Ver
     // Passages an earlier edit replaced are no longer in the memory, so no
     // pattern exists for them. Their file is checked by its structure: it may
     // hold no vector that belongs to no memory.
-    let passages = dir.join("indexes").join("passages.bin");
-    if mentedb_index::passages::PassageIndex::leftovers(&passages) > 0 {
-        for n in nodes {
-            hits.insert((
-                "indexes/passages.bin".to_string(),
-                n.id,
-                "unowned passage vectors",
-            ));
+    for name in ["passages.bin", mentedb_index::manager::SITUATIONS_FILE] {
+        let file = dir.join("indexes").join(name);
+        if mentedb_index::passages::PassageIndex::leftovers(&file) > 0 {
+            for n in nodes {
+                hits.insert((format!("indexes/{name}"), n.id, "unowned passage vectors"));
+            }
         }
     }
     for (rel, path) in walk(dir) {

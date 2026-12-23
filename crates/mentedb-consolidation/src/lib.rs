@@ -62,6 +62,9 @@ pub(crate) mod test_helpers {
             provenance: None,
             event_time: None,
             passages: None,
+            situations: Vec::new(),
+            situation_vectors: None,
+            use_links: None,
         }
     }
 }

@@ -82,6 +82,21 @@ impl QueryTerms {
         self.terms.iter().map(|t| t.idf * t.times as f32).sum()
     }
 
+    /// The share of the weight of these words that `text` holds, in `[0, 1]`,
+    /// and how many of them it holds.
+    pub fn held_by(&self, text: &str) -> (f32, usize) {
+        let words: std::collections::HashSet<String> =
+            Bm25Index::tokenize(text).into_iter().collect();
+        let held: Vec<f32> = self
+            .terms
+            .iter()
+            .filter(|t| words.contains(&t.word))
+            .map(|t| t.idf)
+            .collect();
+        let all: f32 = self.terms.iter().map(|t| t.idf).sum();
+        (held.iter().sum::<f32>() / all.max(f32::EPSILON), held.len())
+    }
+
     /// The distinct words of the query that count, in order.
     pub fn words(&self) -> impl Iterator<Item = &str> {
         self.terms.iter().map(|t| t.word.as_str())

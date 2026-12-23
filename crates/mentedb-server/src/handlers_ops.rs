@@ -598,6 +598,9 @@ async fn store_document(
                     context: None,
                     provenance: Some(provenance.clone()),
                     passages: None,
+                    situations: Vec::new(),
+                    situation_vectors: None,
+                    use_links: None,
                 }
             })
             .collect();

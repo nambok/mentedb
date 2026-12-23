@@ -525,6 +525,7 @@ impl MenteDb {
             options: HybridOptions {
                 candidates: expected.as_ref().map(|e| e.memory_ids.as_slice()),
                 may_abstain: self.cognitive_config.abstention.enabled,
+                unasked: true,
                 ..HybridOptions::default()
             },
             ..RecallRequest::new(query_embedding, TURN_CONTEXT_MATCHES + pinned.len())
@@ -541,6 +542,25 @@ impl MenteDb {
                 })
             })
             .collect();
+        // Memories woken by the situation come beside the matches.
+        let mut woken = 0usize;
+        for hit in &recalled.woken {
+            if woken >= self.cognitive_config.situations.max_woken {
+                break;
+            }
+            if pinned.contains(&hit.id) {
+                continue;
+            }
+            let Ok(memory) = self.get_memory(hit.id) else {
+                continue;
+            };
+            woken += 1;
+            context.retain(|m| m.memory.id != hit.id);
+            context.push(ScoredMemory {
+                memory,
+                score: PINNED_CONTEXT_SCORE,
+            });
+        }
         let pinned_ids = selection.pins.iter().map(|n| n.id).collect();
         context.extend(selection.pins.into_iter().map(|memory| ScoredMemory {
             memory,
@@ -550,7 +570,7 @@ impl MenteDb {
             context,
             pinned_ids,
             omitted_pins: selection.omitted,
-            abstained: recalled.abstained,
+            abstained: recalled.abstained && woken == 0,
             cache_hit: expected.is_some(),
         })
     }

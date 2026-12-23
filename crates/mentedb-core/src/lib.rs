@@ -28,6 +28,7 @@ pub mod space;
 pub mod text;
 pub mod tier;
 pub mod types;
+pub mod use_links;
 
 pub use agent::{Agent, AgentRegistry};
 pub use config::MenteConfig;
@@ -43,3 +44,4 @@ pub use passages::Passages;
 pub use provenance::{Provenance, SourceKind};
 pub use space::{MemorySpace, Permission, SpaceManager};
 pub use tier::MemoryTier;
+pub use use_links::{UseLinks, UsePartner};

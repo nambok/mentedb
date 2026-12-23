@@ -260,6 +260,9 @@ impl MemoryService for MemoryServiceImpl {
             context: None,
             provenance: Some(provenance),
             passages: None,
+            situations: Vec::new(),
+            situation_vectors: None,
+            use_links: None,
         };
 
         let db = &*self.state.db;

@@ -128,10 +128,18 @@ pub mod reranker;
 /// and batched access statistics: the primitives a hosting server needs.
 pub mod hosting;
 pub use hosting::{HybridOptions, MemoryPage, MemoryPatch};
+pub use situations::SituationConfig;
+pub use use_links::{InjectionOutcome, UseLinkConfig};
 
 /// Maximal Marginal Relevance: an optional diversity pass over recall results
 /// (off by default; enabled by `CognitiveConfig::mmr_lambda` below 1.0).
 pub(crate) mod mmr;
+
+/// Memories that come up in the situations they are for.
+pub mod situations;
+
+/// Links between memories, learned from replies that used them together.
+pub mod use_links;
 
 /// Top k for `ORDER BY salience DESC LIMIT k` MQL scans without loading
 /// every candidate.
@@ -459,6 +467,10 @@ pub struct CognitiveConfig {
     pub context_boost: ContextBoostConfig,
     /// When a long memory gets a vector per passage.
     pub passages: PassageConfig,
+    /// How memories that say when they matter are woken.
+    pub situations: SituationConfig,
+    /// How memories used together bring each other along.
+    pub use_links: UseLinkConfig,
     /// When injection and turn recall return nothing instead of a weak match.
     pub abstention: AbstentionConfig,
     /// Recall relevance penalty for a memory from a DIFFERENT project than the
@@ -656,6 +668,8 @@ impl Default for CognitiveConfig {
             subject_version_min_apart_us: 1_000_000,
             context_boost: ContextBoostConfig::default(),
             passages: PassageConfig::default(),
+            situations: SituationConfig::default(),
+            use_links: UseLinkConfig::default(),
             abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
             rerank_pool_factor: 4,
@@ -1097,10 +1111,14 @@ impl MenteDb {
         // made again.
         if index.passages_outdated() {
             for page_id in page_map.values() {
-                if let Ok(node) = storage.load_memory(*page_id)
-                    && node.passages.is_some()
-                {
+                let Ok(node) = storage.load_memory(*page_id) else {
+                    continue;
+                };
+                if node.passages.is_some() {
                     index.index_passages(&node);
+                }
+                if node.situation_vectors.is_some() {
+                    index.index_situations(&node);
                 }
             }
         }
@@ -1457,6 +1475,7 @@ impl MenteDb {
             && let Some(of) = self.find_duplicate_standing_rule(&node)
         {
             debug!("scope:always dedup: {id} matches an existing standing rule, skipping insert");
+            self.lend_situations(&node, of)?;
             return Ok(StoreOutcome::Duplicate { of });
         }
 
@@ -1472,6 +1491,7 @@ impl MenteDb {
             && let Some(of) = self.find_paraphrase_duplicate_of(&node)
         {
             debug!("memory dedup: {id} is a paraphrase of an existing memory, skipping insert");
+            self.lend_situations(&node, of)?;
             return Ok(StoreOutcome::Duplicate { of });
         }
 
@@ -1822,8 +1842,8 @@ impl MenteDb {
     }
 
     /// Embed what these nodes still lack: a vector for each that carries text
-    /// and none, and one per passage for each long text (see
-    /// [`PassageConfig`]). Passages of a text that has changed since are
+    /// and none, one per passage for each long text (see [`PassageConfig`]),
+    /// and one per situation. Passages of a text that has changed since are
     /// dropped. Without an embedder nodes stay as they are.
     ///
     /// A memory needs its own vector, so failing to get one is an error. It
@@ -1834,6 +1854,20 @@ impl MenteDb {
         let mut whole: Vec<(usize, String)> = Vec::new();
         let mut long: Vec<(usize, String)> = Vec::new();
         for (i, node) in nodes.iter_mut().enumerate() {
+            if self.cognitive_config.situations.max_per_memory > 0 {
+                situations::tidy(
+                    &mut node.situations,
+                    self.cognitive_config.situations.max_per_memory,
+                );
+            }
+            let when = node.situation_text();
+            if node
+                .situation_vectors
+                .as_ref()
+                .is_some_and(|v| !v.are_of(&when))
+            {
+                node.situation_vectors = None;
+            }
             let text = node.indexed_text().into_owned();
             if node.passages.as_ref().is_some_and(|p| !p.are_of(&text)) {
                 node.passages = None;
@@ -1898,7 +1932,55 @@ impl MenteDb {
                 node.passages = Some(Passages::new(text, own));
             }
         }
+        self.embed_situations(nodes, embedder.as_ref());
         Ok(())
+    }
+
+    /// Embed the situations of these nodes that have no vectors yet. Like
+    /// passages they can be added later, so failing is not an error.
+    fn embed_situations(&self, nodes: &mut [MemoryNode], embedder: &dyn EmbeddingProvider) {
+        let wanting: Vec<usize> = (0..nodes.len())
+            .filter(|i| self.lacks_situation_vectors(&nodes[*i]))
+            .collect();
+        let texts: Vec<&str> = wanting
+            .iter()
+            .flat_map(|i| nodes[*i].situations.iter().map(String::as_str))
+            .collect();
+        let mut vectors = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_CHUNK) {
+            match embed_exactly(embedder, chunk) {
+                Ok(v) => vectors.extend(v),
+                Err(e) => {
+                    warn!(error = %e, "stored without the vectors of some situations");
+                    break;
+                }
+            }
+        }
+        let mut vectors = vectors.into_iter();
+        for i in wanting {
+            let node = &mut nodes[i];
+            let own: Vec<Vec<f32>> = vectors.by_ref().take(node.situations.len()).collect();
+            if own.len() == node.situations.len()
+                && own
+                    .iter()
+                    .all(|v| v.len() == node.embedding.len() && check_vector(v).is_ok())
+            {
+                node.situation_vectors = Some(Passages::new(&node.situation_text(), &own));
+            }
+        }
+    }
+
+    /// A skipped duplicate may say when the memory it repeats matters, where
+    /// that one does not yet.
+    fn lend_situations(&self, duplicate: &MemoryNode, of: MemoryId) -> MenteResult<()> {
+        if duplicate.situations.is_empty() || !self.get_memory(of)?.situations.is_empty() {
+            return Ok(());
+        }
+        let patch = MemoryPatch {
+            situations: Some(duplicate.situations.clone()),
+            ..MemoryPatch::default()
+        };
+        self.update_memory_fields(of, &patch).map(|_| ())
     }
 
     /// Replace the text of a stored memory everywhere: its record, its vector
@@ -2226,10 +2308,15 @@ impl MenteDb {
             // True cosine is the semantic signal; a shared keyword is the
             // lexical one. Absolute cosine thresholds are embedder-coupled, so
             // the keyword path is what carries recall when the vector is weak.
-            let sim = hit.similarity.unwrap_or(0.0);
+            // An action that is a situation the memory is for counts the same.
+            let woken = hit.situation.is_some();
+            let sim = hit
+                .similarity
+                .unwrap_or(0.0)
+                .max(hit.situation.unwrap_or(0.0));
             let keyword = !action_tokens.is_empty()
                 && shares_keyword(&action_tokens, &node.content, cfg.action_keyword_min_len);
-            if sim < cfg.action_min_similarity && !keyword {
+            if sim < cfg.action_min_similarity && !keyword && !woken {
                 continue;
             }
             let relevance = sim
@@ -3714,6 +3801,7 @@ impl MenteDb {
             self.index.remove_vector_only(node.id);
             node.embedding = embedding;
             node.passages = None;
+            node.situation_vectors = None;
             self.embed_nodes(std::slice::from_mut(&mut node))?;
             self.update_node(*pid, &node)?;
             self.index.index_memory(&node);
@@ -3723,7 +3811,8 @@ impl MenteDb {
     }
 
     /// Give long memories stored before passages existed their passage
-    /// vectors (see [`PassageConfig`]). Returns how many were changed. Nothing
+    /// vectors (see [`PassageConfig`]), and memories whose situations could not
+    /// be embedded when they were stored the vectors of those. Returns how many were changed. Nothing
     /// runs this on its own, since it costs embedding calls. Safe to repeat;
     /// feed ids in chunks to bound each call's work, as with
     /// [`Self::reembed_ids`].
@@ -3736,17 +3825,23 @@ impl MenteDb {
             let Ok(mut node) = self.storage.load_memory(page) else {
                 continue;
             };
-            if node.passages.is_some() || node.embedding.is_empty() {
+            let lacks_situations = self.lacks_situation_vectors(&node);
+            if (node.passages.is_some() && !lacks_situations) || node.embedding.is_empty() {
                 continue;
             }
+            let had_passages = node.passages.is_some();
             self.embed_nodes(std::slice::from_mut(&mut node))?;
-            if node.passages.is_some() {
+            let passages = !had_passages && node.passages.is_some();
+            let situations = lacks_situations && node.situation_vectors.is_some();
+            if passages || situations {
                 if changed == 0 {
-                    self.index
-                        .outdate_saved_passages(&self.path.join("indexes"))?;
+                    let saved = self.path.join("indexes");
+                    self.index.outdate_saved_passages(&saved)?;
+                    self.index.outdate_saved_situations(&saved)?;
                 }
                 self.update_node(page, &node)?;
                 self.index.index_passages(&node);
+                self.index.index_situations(&node);
                 changed += 1;
             }
         }

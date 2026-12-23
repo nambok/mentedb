@@ -7,6 +7,7 @@ use crate::passages::Passages;
 use crate::provenance::{Provenance, SourceKind};
 use crate::types::*;
 use crate::types::{AgentId, MemoryId, SpaceId, UserId};
+use crate::use_links::UseLinks;
 
 /// Default `user_id` for memories deserialized from data written before the
 /// `user_id` axis existed: the nil (shared/global) user. This must be an
@@ -106,6 +107,21 @@ pub struct MemoryNode {
     /// them; leave None when building a memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passages: Option<Passages>,
+    /// When this memory would matter, in a few short texts written by whoever
+    /// stores it, such as "someone is about to change a large table that is in
+    /// use". Each is embedded on its own, so a rule comes up in the situations
+    /// it is for even when they share no words with it. They are never part of
+    /// the content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub situations: Vec<String>,
+    /// Vectors of `situations`. The engine makes and maintains them; leave
+    /// None when building a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub situation_vectors: Option<Passages>,
+    /// Which memories this one is used with. The engine learns it from replies
+    /// (see [`UseLinks`]); leave None when building a memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_links: Option<UseLinks>,
 }
 
 impl MemoryNode {
@@ -142,7 +158,25 @@ impl MemoryNode {
             provenance: None,
             event_time: None,
             passages: None,
+            situations: Vec::new(),
+            situation_vectors: None,
+            use_links: None,
         }
+    }
+
+    /// Say when this memory would matter (builder style). See
+    /// [`MemoryNode::situations`].
+    pub fn with_situations<S: Into<String>>(
+        mut self,
+        situations: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.situations = situations.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The situations as one text, which their vectors are kept for.
+    pub fn situation_text(&self) -> String {
+        self.situations.join("\n")
     }
 
     /// Set when what this memory describes happened (builder style). See
