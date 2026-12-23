@@ -274,3 +274,22 @@ We believe in honest benchmarking. Here is what these results do NOT prove:
    with hash embeddings (character n-gram based), not OpenAI or Cohere vectors.
    Real world retrieval quality depends on the embedding model, and these
    benchmarks have not been run with real semantic embeddings.
+
+## Other checks
+
+### Candle and OpenAI embeddings (`candle_vs_openai.py`)
+
+Compares the local embedding model (all-MiniLM-L6-v2, free, nothing to set up)
+with OpenAI's text-embedding-3-small on the same eight questions. The engine's
+own search time is the same for both; what differs is the time to embed a
+question and how often the right memory is found. Needs `OPENAI_API_KEY` for the
+OpenAI side.
+
+### Extraction accuracy by model
+
+How well a given model extracts facts and spots contradictions:
+
+```bash
+LLM_PROVIDER=anthropic LLM_API_KEY=sk-ant-... \
+  cargo test -p mentedb-extraction --test llm_accuracy -- --ignored --nocapture
+```
