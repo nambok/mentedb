@@ -799,7 +799,9 @@ Every memory records where it came from when it is first written: the
 session, the kind of source (`chat`, `file`, `api`, `mcp`, `import`,
 `derived`), a reference into it (a file path, a URL, a message id), the
 writing agent, the write time, and for a derived memory the memories it was
-made from. No later write or update can change it. Session and source are
+made from. It can also say whose word the memory is and whether it was stated,
+planned, suggested, quoted or turned down, so a suggestion can be told from
+something the user said. No later write or update can change it. Session and source are
 indexed, so filtering by them costs O(matches).
 
 ```rust

@@ -120,7 +120,10 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             valid_until: None,
             event_time: None,
             context: None,
-            provenance: Some(provenance.clone()),
+            provenance: Some({
+                let (said_by, status) = memory.origin();
+                provenance.clone().with_origin(said_by, status)
+            }),
             passages: None,
             situations: Vec::new(),
             situation_vectors: None,

@@ -78,6 +78,8 @@ fn provenance_to_py(py: Python<'_>, p: Option<&mentedb::Provenance>) -> PyResult
     dict.set_item("written_at", p.written_at)?;
     let origins: Vec<String> = p.derived_from.iter().map(|id| id.to_string()).collect();
     dict.set_item("derived_from", origins)?;
+    dict.set_item("said_by", p.said_by.as_ref().map(|s| s.as_str()))?;
+    dict.set_item("status", p.status.as_ref().map(|s| s.as_str()))?;
     Ok(dict.into_any().unbind())
 }
 
@@ -303,9 +305,11 @@ impl MenteDB {
     /// is shared: every agent sees it. `event_time` (microseconds) is
     /// when what it says happened or became true; it decides which of two
     /// values of a fact is the current one. `situations` says when the memory
-    /// would matter, in a few short texts.
+    /// would matter, in a few short texts. `said_by` (user, assistant, other)
+    /// is whose word it is and `status` (stated, planned, suggested, quoted,
+    /// rejected) how it was meant; leave out what is not known.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None))]
+    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None, said_by=None, status=None))]
     fn store(
         &self,
         content: &str,
@@ -319,6 +323,8 @@ impl MenteDB {
         source_ref: Option<String>,
         event_time: Option<u64>,
         situations: Option<Vec<String>>,
+        said_by: Option<String>,
+        status: Option<String>,
     ) -> PyResult<String> {
         let db = self
             .db
@@ -331,6 +337,15 @@ impl MenteDB {
         };
 
         let mt = parse_memory_type(memory_type)?;
+        let unknown = |field: &str, v: &str| {
+            pyo3::exceptions::PyValueError::new_err(format!("unknown {field}: {v}"))
+        };
+        let said_by = said_by
+            .map(|v| mentedb::Speaker::parse(&v).ok_or_else(|| unknown("said_by", &v)))
+            .transpose()?;
+        let status = status
+            .map(|v| mentedb::Status::parse(&v).ok_or_else(|| unknown("status", &v)))
+            .transpose()?;
 
         let emb: Embedding = match embedding {
             Some(e) if !e.is_empty() => e,
@@ -361,7 +376,8 @@ impl MenteDB {
         node.provenance = Some(
             mentedb::Provenance::new(kind, aid)
                 .with_session(session_id.unwrap_or_default())
-                .with_source_ref(source_ref.unwrap_or_default()),
+                .with_source_ref(source_ref.unwrap_or_default())
+                .with_origin(said_by, status),
         );
 
         let id = node.id;

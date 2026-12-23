@@ -101,6 +101,8 @@ class MenteDB:
         source_ref: str | None = None,
         event_time: int | None = None,
         situations: list[str] | None = None,
+        said_by: str | None = None,
+        status: str | None = None,
     ) -> str:
         """Store a memory and return its UUID.
 
@@ -126,12 +128,17 @@ class MenteDB:
         need a currency field on invoices this sprint". A rule then comes up in ``recall_for_injection`` in the
         situations it is for, even when they share no words with it, and stays
         out of the way otherwise.
+
+        ``said_by`` (``user``, ``assistant`` or ``other``) is whose word it is
+        and ``status`` (``stated``, ``planned``, ``suggested``, ``quoted`` or
+        ``rejected``) how it was meant. Leave out what is not known.
         """
         if isinstance(memory_type, MemoryType):
             memory_type = memory_type.value
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
             session_id, source, source_ref, event_time, situations,
+            said_by, status,
         )
 
     def record_outcome(
@@ -282,8 +289,8 @@ class MenteDB:
         """Retrieve a single memory by its UUID.
 
         The dict includes ``provenance``: ``session_id``, ``source``,
-        ``source_ref``, ``written_by``, ``written_at`` and ``derived_from``, or
-        None for a memory written before provenance existed.
+        ``source_ref``, ``written_by``, ``written_at``, ``derived_from``,
+        ``said_by`` and ``status``, or None for a memory written before provenance existed.
         """
         return self._db.get_memory(memory_id)
 

@@ -120,6 +120,8 @@ export class MenteDB {
       sourceRef,
       eventTime,
       situations,
+      saidBy,
+      status,
     } = options;
     return this.native.store(
       content,
@@ -132,6 +134,8 @@ export class MenteDB {
       sourceRef ?? null,
       eventTime ?? null,
       situations ?? null,
+      saidBy ?? null,
+      status ?? null,
     );
   }
 

@@ -160,12 +160,28 @@ impl MenteDb {
     }
 
     /// Stamp `node` (about to be written for the first time) as derived from
-    /// `origins`, keeping a source reference it already carries.
+    /// `origins`, keeping a source reference and an origin it already carries.
+    /// Without an origin of its own it gets the one its sources share, if they
+    /// do; the text of a conversation turn still has to be read to know, so
+    /// turns lend none.
     pub(crate) fn stamp_derived(&self, node: &mut MemoryNode, origins: &[MemoryId]) {
-        let source_ref = node.provenance.take().and_then(|p| p.source_ref);
+        let own = node.provenance.take();
         let mut p = self.derived_provenance(node.agent_id, origins);
-        p.source_ref = source_ref;
-        node.provenance = Some(p);
+        let (mut said_by, mut status) = (None, None);
+        if let Some(own) = own {
+            (p.source_ref, said_by, status) = (own.source_ref, own.said_by, own.status);
+        }
+        if said_by.is_none() && status.is_none() {
+            let sources: Vec<MemoryNode> = origins
+                .iter()
+                .filter_map(|id| self.get_memory(*id).ok())
+                .collect();
+            if !sources.iter().any(MemoryNode::is_raw_turn) {
+                (said_by, status) =
+                    Provenance::shared_origin(sources.iter().map(|n| n.provenance.as_ref()));
+            }
+        }
+        node.provenance = Some(p.with_origin(said_by, status));
     }
 
     /// The provenance stored for memory `id` (None for a memory written

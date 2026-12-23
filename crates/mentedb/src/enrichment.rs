@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use mentedb_cognitive::llm::{CognitiveLlmService, LlmJudge};
 use mentedb_core::MemoryNode;
 use mentedb_core::memory::MemoryType;
+use mentedb_core::provenance::{Provenance, SourceKind};
 use mentedb_core::types::{AgentId, UserId};
 use mentedb_embedding::provider::EmbeddingProvider;
 use mentedb_extraction::{ExtractionConfig, ExtractionPipeline, HttpExtractionProvider};
@@ -163,6 +164,11 @@ pub async fn run_enrichment<J: LlmJudge>(
                                     .with_user_id(user);
                                     node.tags = mem.tags.clone();
                                     node.confidence = mem.confidence;
+                                    let (said_by, status) = mem.origin();
+                                    node.provenance = Some(
+                                        Provenance::new(SourceKind::Derived, agent)
+                                            .with_origin(said_by, status),
+                                    );
                                     nodes.push(node);
                                 }
 

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
+use mentedb_core::provenance::{Speaker, Status};
+
 /// Deserialize a HashMap where values may be strings, numbers, or booleans,
 /// coercing everything to String. LLMs sometimes return `"age": 10` instead of `"age": "10"`.
 fn deserialize_string_map<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
@@ -119,12 +121,29 @@ pub struct ExtractedMemory {
     /// Used for categorical retrieval — stored as context: tags on the memory node.
     #[serde(default)]
     pub context: Vec<String>,
+    /// Whose word it is: "user", "assistant" or "other" (someone else, passed
+    /// on). None when the conversation does not show it.
+    #[serde(default)]
+    pub said_by: Option<String>,
+    /// How it was meant: "stated", "planned", "suggested", "quoted" or
+    /// "rejected". None when the conversation does not show it.
+    #[serde(default)]
+    pub status: Option<String>,
     /// Why this memory was extracted (for debugging and auditing).
     #[serde(default)]
     pub reasoning: String,
 }
 
 impl ExtractedMemory {
+    /// Who said it and how it was meant, as the engine records them. A name it
+    /// does not know counts as not given.
+    pub fn origin(&self) -> (Option<Speaker>, Option<Status>) {
+        (
+            self.said_by.as_deref().and_then(Speaker::parse),
+            self.status.as_deref().and_then(Status::parse),
+        )
+    }
+
     /// Build an augmented text string for embedding generation.
     ///
     /// Concatenates the content with entities and tags to create a richer

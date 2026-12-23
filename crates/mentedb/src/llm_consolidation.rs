@@ -214,6 +214,9 @@ impl MenteDb {
                     || cand.is_invalidated()
                     || cand.is_raw_turn()
                     || scope_key(&cand.tags).map(|s| s.to_string()) != new_scope
+                    // A merged text would lose that one of them was only
+                    // suggested, planned or someone else's view.
+                    || !cand.same_origin(&new_node)
                 {
                     continue;
                 }
@@ -506,14 +509,18 @@ impl MenteDb {
                 }),
                 Ok(ContradictionVerdict::Supersedes { winner, .. }) => {
                     let (w, l) = if winner == a.id.to_string() {
-                        (a.id, b.id)
+                        (a, b)
                     } else {
-                        (b.id, a.id)
+                        (b, a)
                     };
-                    acts.push(Act::Supersede {
-                        winner: w,
-                        loser: l,
-                    });
+                    // Both stay when the later one is only a suggestion, a plan
+                    // or someone else's view.
+                    if w.may_replace(l) {
+                        acts.push(Act::Supersede {
+                            winner: w.id,
+                            loser: l.id,
+                        });
+                    }
                 }
                 _ => {} // Compatible, or judge/parse error: nothing.
             }
@@ -985,6 +992,59 @@ mod tests {
         assert!(!db.get_memory(n).unwrap().is_invalidated());
         drop(db);
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn a_suggestion_never_retires_or_merges_with_what_the_user_said() {
+        use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
+        let user = (Speaker::User, Status::Stated);
+        let idea = (Speaker::Assistant, Status::Suggested);
+        for (by, expected) in [(idea, false), (user, true)] {
+            let (db, path) = open_db("origin");
+            let agent = AgentId(uuid::Uuid::new_v4());
+            let put = |content: &str, (said_by, status): (Speaker, Status)| {
+                let emb = db.embed_text(content).unwrap().unwrap();
+                let node = MemoryNode::new(agent, MemoryType::Semantic, content.into(), emb)
+                    .with_provenance(
+                        Provenance::new(SourceKind::Derived, agent)
+                            .with_origin(Some(said_by), Some(status)),
+                    );
+                let id = node.id;
+                db.store(node).unwrap();
+                id
+            };
+            let old = put(
+                "User prefers tabs for indentation",
+                (Speaker::User, Status::Stated),
+            );
+            let new = put("User prefers spaces for indentation", by);
+            let merge = format!(
+                r#"{{"action":"merge","merged_content":"User prefers tabs and spaces for indentation","merged_type":"Semantic","keep_ids":[],"remove_ids":["{old}","{new}"],"reason":"same"}}"#
+            );
+            // The conflict judge runs first: it says the newer one replaced the
+            // older. Then the pair is offered for merging.
+            let verdict = format!(
+                r#"{{"verdict":"supersedes","superseding_id":"{new}","reason":"changed"}}"#
+            );
+            let params = ConflictDetectionParams {
+                check_floor: -1.0,
+                near_identical: 1.0,
+                ..Default::default()
+            };
+            db.detect_conflicts_with_llm(&[new], MockLlmJudge::new(verdict), &params, 8)
+                .await
+                .unwrap();
+            assert_eq!(db.get_memory(old).unwrap().is_invalidated(), expected);
+            if !expected {
+                let merged = db
+                    .consolidate_memories(&[new], MockLlmJudge::new(merge), &loose_floor())
+                    .await
+                    .unwrap();
+                assert_eq!(merged, 0, "kept apart");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 
     #[tokio::test]

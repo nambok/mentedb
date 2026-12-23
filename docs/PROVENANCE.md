@@ -15,6 +15,8 @@ came from, and forget everything a session wrote in one call.
 | `written_by` | The agent that wrote it |
 | `written_at` | When it was first written, microseconds since the Unix epoch. Separate from `created_at`, which a caller may set to another time (an import keeps the original one) |
 | `derived_from` | For a derived memory, the ids of the memories it was made from |
+| `said_by` | Whose word it is: `user` (they said it or clearly agreed), `assistant` (only the assistant said it) or `other` (someone else's, passed on). Absent when not known |
+| `status` | How it was meant: `stated`, `planned`, `suggested`, `quoted` or `rejected`. Absent when not known |
 
 Writers that set it for you:
 
@@ -28,6 +30,36 @@ Writers that set it for you:
 | Facts and entity nodes from enrichment, consolidation (rule based and LLM), community summaries, server side auto extraction | `derived` | the origins' session, when they all share one | |
 | The user profile | `derived` | none (it summarizes everything) | |
 | A store that sets nothing | `unspecified` | | |
+
+## Who said it, and how it was meant
+
+A suggestion the assistant made and the user never answered is not something
+the user decided. `said_by` and `status` keep the two apart. The model that
+extracts facts from a conversation fills them in; a writer that knows may set
+them. Nothing guesses: a memory without them, such as every one written before
+they existed, is treated as before.
+
+What they change:
+
+- `MemoryNode::origin_note` names the speaker for the model that reads the
+  memory, "said by the assistant" or "said by someone else". It is empty for
+  the user's own words and for what is not known. The status is not printed: the
+  text of a memory says that a plan is a plan, and in a
+  reading test printing the status as well did not help. REST reads return the note as `note`, next to `date`, the
+  day the memory speaks of.
+- A suggestion or someone else's view never retires what the user said or
+  plans, and a plan never retires what is so today (`MemoryNode::may_replace`).
+  Both stay, whatever an LLM judge says of the pair.
+- The same words from someone else, or meant otherwise, are another memory. They are not dropped as
+  a duplicate and not merged, so the user's decision is not lost in the
+  suggestion it follows.
+- A memory made from others takes their origin only when they all share it.
+- Only settled memories enter the user profile: what the user said as true, and
+  what nobody recorded an origin for.
+
+`MenteDb::earlier_version` gives the version of a fact that a memory replaced.
+Recall hides a replaced memory, so a client that shows the current one adds
+"until 2026-10-14 it was: ..." from it.
 
 ## It never changes
 
@@ -117,13 +149,15 @@ curl -X POST localhost:6677/v1/search/hybrid -H "Authorization: Bearer $TOKEN" \
 The server sets `written_by` and `written_at`; a request cannot. A memory
 written before provenance existed returns `"provenance": null`.
 
-gRPC: `StoreRequest` carries `session_id`, `source` and `source_ref`;
+gRPC: `StoreRequest` carries `session_id`, `source`, `source_ref`, `said_by`
+and `status`;
 `SearchRequest` takes `session_id` and `source` filters and each
 `SearchResult` carries the memory's `Provenance`; `GetProvenance` returns
 one memory's.
 
-Python and TypeScript SDKs: `store(..., session_id=, source=, source_ref=)`
-(`sessionId`, `source`, `sourceRef` in TypeScript), `get_memory` returns
+Python and TypeScript SDKs: `store(..., session_id=, source=, source_ref=,
+said_by=, status=)` (`sessionId`, `source`, `sourceRef`, `saidBy`, `status` in
+TypeScript), `get_memory` returns
 `provenance`, `search_text(..., session_id=, source=)` (`search(embedding,
 k, { sessionId, source })`), and `memory_ids_in_session`.
 
@@ -201,7 +235,7 @@ self describing, so provenance is one more optional key:
   and checks the record files are byte for byte unchanged after open.
 - A memory with no provenance is written without the key, so its bytes are
   what the previous release wrote.
-- A source kind this build does not know (written by a later release)
+- A source kind, speaker or status this build does not know (written by a later release)
   decodes as that name and is written back unchanged.
 - A previous release reading a record with provenance ignores the key, but
   rewrites the record without it if it updates that memory. Do not move a

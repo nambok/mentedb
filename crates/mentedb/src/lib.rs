@@ -167,7 +167,7 @@ pub mod memory_tool;
 /// later one, deriving it for engine made memories, and finding memories by
 /// session and source through the bitmap index.
 pub mod provenance;
-pub use mentedb_core::provenance::{Provenance, SourceKind};
+pub use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 pub use provenance::ProvenanceFilter;
 
 /// Lease-based elastic sharding: places each account on exactly one node and
@@ -1628,8 +1628,10 @@ impl MenteDb {
                 continue;
             }
             // A conversation turn is a source, never a copy of the fact drawn
-            // from it.
-            if existing.is_raw_turn() {
+            // from it. And the same words are another memory when someone else
+            // said them or meant them otherwise: the user deciding on what the
+            // assistant had only suggested must not be lost in the suggestion.
+            if existing.is_raw_turn() || !existing.same_origin(node) {
                 continue;
             }
             // Scope tags are part of a memory's identity: the same sentence
@@ -2690,6 +2692,31 @@ impl MenteDb {
             current = prev;
         }
         Ok(history)
+    }
+
+    /// The version of a fact that `id` replaced last, for showing it beside
+    /// the current one. Recall hides a replaced memory, so without this "what
+    /// was it before" cannot be answered. None when nothing was replaced, or
+    /// when the older one belongs to another owner, says the same, or was never
+    /// so itself (a suggestion, a plan).
+    pub fn earlier_version(&self, id: MemoryId) -> Option<MemoryNode> {
+        let node = self.get_memory(id).ok()?;
+        self.graph
+            .graph()
+            .outgoing(id)
+            .into_iter()
+            .filter(|(_, edge)| {
+                edge.edge_type == EdgeType::Supersedes && edge.valid_until.is_none()
+            })
+            .filter_map(|(older, _)| self.get_memory(older).ok())
+            .filter(|older| {
+                older.agent_id == node.agent_id
+                    && older.user_id == node.user_id
+                    && !older.is_raw_turn()
+                    && older.is_settled()
+                    && older.content.trim() != node.content.trim()
+            })
+            .max_by_key(MemoryNode::effective_time)
     }
 
     /// Returns all memory IDs currently stored in the database.
@@ -3960,6 +3987,14 @@ impl MenteDb {
         if cluster.iter().any(|m| recall::scope_tags(m) != scope) {
             return Err(MenteError::Query(
                 "consolidation cluster mixes scopes; refusing to merge".into(),
+            ));
+        }
+
+        // One text cannot say that part of it was only suggested.
+        if cluster.iter().any(|m| !m.same_origin(&cluster[0])) {
+            return Err(MenteError::Query(
+                "consolidation cluster mixes who said it or how it was meant; refusing to merge"
+                    .into(),
             ));
         }
 
@@ -5985,6 +6020,11 @@ impl MenteDb {
                 }
                 // Only semantic and procedural memories with decent confidence
                 if mem.confidence < 0.5 {
+                    continue;
+                }
+                // A profile says who the user is, so only what is theirs and so
+                // today belongs in it, never a suggestion or a plan.
+                if !mem.is_settled() {
                     continue;
                 }
                 match mem.memory_type {

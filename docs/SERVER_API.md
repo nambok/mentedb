@@ -67,7 +67,9 @@ Endpoints that return a memory use this shape. Some add fields such as
   "event_time": null,
   "attributes": {},
   "tags": ["preferences"],
-  "situations": []
+  "situations": [],
+  "date": "2025-10-18",
+  "note": null
 }
 ```
 
@@ -653,11 +655,17 @@ erased), `409` when the cascade would pass `max_cascade`. See
 
 `POST /memories` and each item of `POST /memories/batch` accept a
 `provenance` object, `{"session_id": "...", "source": "chat", "source_ref":
-"msg-42"}`, all optional; a top level `session_id` is a shorthand. `source`
-defaults to `api`. It is recorded on the first write and never changed. Every
+"msg-42", "said_by": "assistant", "status": "suggested"}`, all optional; a top
+level `session_id` is a shorthand. `source` defaults to `api`. `said_by` is
+`user`, `assistant` or `other`, `status` is `stated`, `planned`, `suggested`,
+`quoted` or `rejected`; any other value is a `400`. It is recorded on the first write and never changed. Every
 memory read returns `"provenance": {"session_id", "source", "source_ref",
-"written_by", "written_at", "derived_from"}`, or null for a memory written
-before provenance existed. `GET /memories` takes `session_id` and `source`
+"written_by", "written_at", "derived_from", "said_by", "status"}`, or null for a memory written
+before provenance existed. Next to it, `date` is the day the memory speaks of
+(`2026-01-31`) and `note` says who said it when that was not the user
+("said by the assistant", "said by someone else"), else null. In the context of a
+turn, `earlier` is the version of the fact the memory replaced: its `id`,
+`content`, `date` and `until`, the day the newer one took over, else null. `GET /memories` takes `session_id` and `source`
 query parameters, and `POST /search/hybrid` takes `session_id` and `source`
 body fields, both resolved through the index. See [PROVENANCE.md](PROVENANCE.md).
 
@@ -896,7 +904,7 @@ curl -X POST http://localhost:6677/v1/process_turn \
   "ok": true,
   "stored": true,
   "context": [
-    { "id": "...", "content": "...", "memory_type": "semantic", "relevance_score": 0.71, "created_at": 1760745600000000 }
+    { "id": "...", "content": "...", "memory_type": "semantic", "relevance_score": 0.71, "created_at": 1760745600000000, "date": "2025-10-18", "note": null, "earlier": null }
   ],
   "cache_hit": false,
   "stored_ids": ["..."],

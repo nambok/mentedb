@@ -27,7 +27,7 @@ use mentedb_consolidation::FactExtractor;
 use mentedb_context::{DeltaTracker, ScoredMemory};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::MemoryType;
-use mentedb_core::provenance::{Provenance, SourceKind};
+use mentedb_core::provenance::{Provenance, SourceKind, Speaker};
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 use mentedb_core::{MemoryEdge, MemoryNode};
 use tracing::{debug, info, warn};
@@ -649,9 +649,14 @@ impl MenteDb {
     ) -> crate::MenteResult<Vec<MemoryId>> {
         let assistant = input.assistant_response.as_deref().unwrap_or("");
         let mut halves: Vec<MemoryNode> = Vec::with_capacity(2);
-        for (speaker, role, text) in [
-            ("User", "role:user", input.user_message.as_str()),
-            ("Assistant", "role:assistant", assistant),
+        for (speaker, role, said_by, text) in [
+            (
+                "User",
+                "role:user",
+                Speaker::User,
+                input.user_message.as_str(),
+            ),
+            ("Assistant", "role:assistant", Speaker::Assistant, assistant),
         ] {
             if text.trim().is_empty() {
                 continue;
@@ -664,7 +669,9 @@ impl MenteDb {
             if let Some(ctx) = &input.project_context {
                 node.tags.push(format!("scope:project:{ctx}"));
             }
-            let mut provenance = Provenance::new(SourceKind::Chat, agent_id);
+            // Who spoke is known. How it was meant is for whoever reads it.
+            let mut provenance =
+                Provenance::new(SourceKind::Chat, agent_id).with_origin(Some(said_by), None);
             if let Some(session) = &input.session_id {
                 node.tags.push(format!("session:{session}"));
                 provenance = provenance.with_session(session.clone());

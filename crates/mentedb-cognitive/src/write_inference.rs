@@ -375,6 +375,7 @@ impl WriteInferenceEngine {
             let keeps_turns = new_memory.is_raw_turn() || existing.is_raw_turn();
             if !keeps_turns
                 && existing.content == new_memory.content
+                && existing.same_origin(new_memory)
                 && sim > self.config.obsolete_threshold
                 && new_memory.created_at > existing.created_at
             {
@@ -436,6 +437,11 @@ impl WriteInferenceEngine {
                 value_update_handled.push(existing.id);
                 if let Some((winner, loser, loser_confidence)) =
                     value_update_resolution(new_memory, existing)
+                    && if winner == new_memory.id {
+                        new_memory.may_replace(existing)
+                    } else {
+                        existing.may_replace(new_memory)
+                    }
                 {
                     // Invalidate the loser, not just edge it: recall's
                     // validity filter reads valid_until, so a Supersedes edge
@@ -484,6 +490,7 @@ impl WriteInferenceEngine {
                     m.id != new_memory.id
                         && !m.is_raw_turn()
                         && !value_update_handled.contains(&m.id)
+                        && new_memory.may_replace(m)
                 })
                 .max_by(|a, b| {
                     cosine_similarity(&new_memory.embedding, &a.embedding)
@@ -546,6 +553,9 @@ impl WriteInferenceEngine {
                 // LLM invalidation check
                 if let Ok(verdict) = llm.judge_invalidation(&old_summary, &new_summary).await {
                     match verdict {
+                        // A suggestion, a plan or someone else's view leaves what
+                        // was said as it is.
+                        _ if !new_memory.may_replace(existing) => {}
                         InvalidationVerdict::Invalidate { reason } => {
                             // InvalidateMemory sets valid_until and creates the
                             // Supersedes edge; no separate MarkObsolete/CreateEdge.
@@ -561,6 +571,8 @@ impl WriteInferenceEngine {
                             );
                             // Skip contradiction check since we already know the relationship
                             continue;
+                        }
+                        InvalidationVerdict::Update { .. } if !new_memory.same_origin(existing) => {
                         }
                         InvalidationVerdict::Update {
                             merged_content,
@@ -600,6 +612,7 @@ impl WriteInferenceEngine {
                                 (new_memory, existing)
                             };
                             match self.config.contradiction_policy {
+                                ContradictionPolicy::Supersede if !newer.may_replace(loser) => {}
                                 ContradictionPolicy::Supersede => {
                                     actions.push(InferredAction::InvalidateMemory {
                                         memory: loser.id,

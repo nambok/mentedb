@@ -129,6 +129,10 @@ pub struct JsProvenance {
     /// Microseconds since the Unix epoch.
     pub written_at: f64,
     pub derived_from: Vec<String>,
+    /// Whose word it is: user, assistant or other.
+    pub said_by: Option<String>,
+    /// How it was meant: stated, planned, suggested, quoted or rejected.
+    pub status: Option<String>,
 }
 
 /// One stored memory.
@@ -158,6 +162,8 @@ fn provenance_to_js(p: &mentedb::Provenance) -> JsProvenance {
         written_by: p.written_by.to_string(),
         written_at: p.written_at as f64,
         derived_from: p.derived_from.iter().map(|id| id.to_string()).collect(),
+        said_by: p.said_by.clone().map(String::from),
+        status: p.status.clone().map(String::from),
     }
 }
 
@@ -275,7 +281,9 @@ impl MenteDB {
     /// `source_ref` are recorded as its provenance on the first write.
     /// `event_time` (microseconds) is when what it says happened or became
     /// true; of two values of a fact the later one is current. `situations`
-    /// says when the memory would matter, in a few short texts.
+    /// says when the memory would matter, in a few short texts. `said_by`
+    /// (user, assistant, other) is whose word it is and `status` (stated,
+    /// planned, suggested, quoted, rejected) how it was meant.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -290,8 +298,17 @@ impl MenteDB {
         source_ref: Option<String>,
         event_time: Option<i64>,
         situations: Option<Vec<String>>,
+        said_by: Option<String>,
+        status: Option<String>,
     ) -> Result<String> {
         let mt = parse_memory_type(&memory_type)?;
+        let unknown = |field: &str, v: &str| Error::from_reason(format!("unknown {field}: {v}"));
+        let said_by = said_by
+            .map(|v| mentedb::Speaker::parse(&v).ok_or_else(|| unknown("saidBy", &v)))
+            .transpose()?;
+        let status = status
+            .map(|v| mentedb::Status::parse(&v).ok_or_else(|| unknown("status", &v)))
+            .transpose()?;
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
 
         let aid = match agent_id {
@@ -312,7 +329,8 @@ impl MenteDB {
         node.provenance = Some(
             mentedb::Provenance::new(kind, aid)
                 .with_session(session_id.unwrap_or_default())
-                .with_source_ref(source_ref.unwrap_or_default()),
+                .with_source_ref(source_ref.unwrap_or_default())
+                .with_origin(said_by, status),
         );
         let id = node.id;
 

@@ -5,7 +5,9 @@
 //! source it came from (a chat turn, a file, an API call, an MCP tool, an
 //! import, or another memory), an optional reference into that source (a file
 //! path, a URL, a message id), the agent that wrote it, when it was written,
-//! and, for a derived memory, the memories it was derived from.
+//! and, for a derived memory, the memories it was derived from. It can also say
+//! whose word the memory is and how it was meant (see [`Speaker`] and
+//! [`Status`]).
 //!
 //! The engine stamps it on the first write of an id and keeps the stored one
 //! on every later write of the same id, so no update path can change it.
@@ -101,6 +103,83 @@ impl std::str::FromStr for SourceKind {
     }
 }
 
+/// Whose word a memory is.
+///
+/// Stored as a lowercase string, like [`SourceKind`]: a name this build does
+/// not know is kept and written back unchanged, and counts as not known.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Speaker {
+    /// The user said it, or clearly agreed to it.
+    User,
+    /// Only the assistant said it.
+    Assistant,
+    /// Someone else said, thinks or wants it, and it was passed on.
+    Other,
+    /// A name from a later release.
+    Unknown(String),
+}
+
+/// How a memory was meant when it was said.
+///
+/// Stored as a lowercase string; an unknown name is kept, as for [`Speaker`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Status {
+    /// Said as true, or decided or agreed to.
+    Stated,
+    /// Meant for later, not done when it was said.
+    Planned,
+    /// Proposed, and not agreed to.
+    Suggested,
+    /// Someone else's words or view, passed on.
+    Quoted,
+    /// Proposed or considered, and turned down.
+    Rejected,
+    /// A name from a later release.
+    Unknown(String),
+}
+
+/// The string forms of an enum whose last variant keeps unknown names.
+macro_rules! by_name {
+    ($t:ident: $($v:ident = $n:literal),+) => {
+        impl $t {
+            /// The stored name.
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$v => $n,)+
+                    Self::Unknown(s) => s,
+                }
+            }
+
+            /// Read a name, ignoring case and surrounding space. None for a
+            /// name that is empty or not known: an origin is never guessed.
+            pub fn parse(s: &str) -> Option<Self> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    $($n => Some(Self::$v),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<String> for $t {
+            fn from(s: String) -> Self {
+                Self::parse(&s).unwrap_or(Self::Unknown(s))
+            }
+        }
+
+        impl From<$t> for String {
+            fn from(v: $t) -> Self {
+                v.as_str().to_string()
+            }
+        }
+    };
+}
+
+by_name!(Speaker: User = "user", Assistant = "assistant", Other = "other");
+by_name!(Status: Stated = "stated", Planned = "planned", Suggested = "suggested",
+    Quoted = "quoted", Rejected = "rejected");
+
 /// Where a memory came from, recorded when it is first written.
 ///
 /// Optional fields are left out of the stored record when unset, so a record
@@ -130,6 +209,12 @@ pub struct Provenance {
     /// session, and for turns stored before positions existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<u64>,
+    /// Whose word it is. None when the writer did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_by: Option<Speaker>,
+    /// How it was meant. None when the writer did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
 }
 
 fn now_micros() -> Timestamp {
@@ -150,6 +235,69 @@ impl Provenance {
             written_at: now_micros(),
             derived_from: Vec::new(),
             position: None,
+            said_by: None,
+            status: None,
+        }
+    }
+
+    /// Say whose word the memory is and how it was meant (builder style).
+    pub fn with_origin(mut self, said_by: Option<Speaker>, status: Option<Status>) -> Self {
+        self.said_by = said_by;
+        self.status = status;
+        self
+    }
+
+    /// Whose word the memory is, for the model that reads it, when it is not
+    /// the user's. None when the user said it, or nobody recorded who did.
+    pub fn origin_note(&self) -> Option<&'static str> {
+        match (&self.said_by, &self.status) {
+            (Some(Speaker::Assistant), _) => Some("said by the assistant"),
+            (Some(Speaker::Other), _) | (None, Some(Status::Quoted)) => {
+                Some("said by someone else")
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the memory counts as so: the user said it as true, or nothing
+    /// recorded says otherwise. A plan, a suggestion, something turned down and
+    /// anyone else's word are not.
+    pub fn is_settled(&self) -> bool {
+        !matches!(self.said_by, Some(Speaker::Assistant | Speaker::Other))
+            && !matches!(
+                self.status,
+                Some(Status::Planned | Status::Suggested | Status::Quoted | Status::Rejected)
+            )
+    }
+
+    /// The origin all of `sources` share, for a memory made from them: unset
+    /// where they differ or one does not say.
+    pub fn shared_origin<'a>(
+        sources: impl IntoIterator<Item = Option<&'a Provenance>>,
+    ) -> (Option<Speaker>, Option<Status>) {
+        let mut origins = sources
+            .into_iter()
+            .map(|p| p.map_or((None, None), |p| (p.said_by.clone(), p.status.clone())));
+        let Some(first) = origins.next() else {
+            return (None, None);
+        };
+        origins.fold(first, |shared, o| {
+            (
+                shared.0.filter(|s| Some(s) == o.0.as_ref()),
+                shared.1.filter(|s| Some(s) == o.1.as_ref()),
+            )
+        })
+    }
+
+    /// How much a memory settles: 2 for what was said as true, turned down, or
+    /// of unknown status, 1 for a plan, 0 for a suggestion or someone else's
+    /// view.
+    pub(crate) fn firmness(&self) -> u8 {
+        match (&self.said_by, &self.status) {
+            (_, Some(Status::Rejected)) => 2,
+            (Some(Speaker::Other), _) | (_, Some(Status::Quoted | Status::Suggested)) => 0,
+            (_, Some(Status::Planned)) => 1,
+            _ => 2,
         }
     }
 
@@ -251,6 +399,25 @@ mod tests {
     }
 
     #[test]
+    fn origin_names_round_trip_and_unknown_ones_are_kept_but_never_guessed() {
+        let p = Provenance::new(SourceKind::Chat, AgentId::nil())
+            .with_origin(Speaker::parse(" Assistant "), Status::parse("suggested"));
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["said_by"], "assistant");
+        assert_eq!(v["status"], "suggested");
+        assert_eq!(serde_json::from_value::<Provenance>(v).unwrap(), p);
+
+        assert_eq!(Speaker::parse("the team"), None);
+        assert_eq!(Status::parse(""), None);
+        let later = r#"{"source":"chat","written_by":"00000000-0000-0000-0000-000000000000",
+            "written_at":1,"said_by":"tool","status":"measured"}"#;
+        let p: Provenance = serde_json::from_str(later).unwrap();
+        assert_eq!(p.origin_note(), None, "an unknown name warns of nothing");
+        assert!(p.is_settled());
+        assert_eq!(serde_json::to_value(&p).unwrap()["said_by"], "tool");
+    }
+
+    #[test]
     fn unset_fields_are_left_out_of_the_record() {
         let p = Provenance::new(SourceKind::Api, AgentId::nil());
         let v = serde_json::to_value(&p).unwrap();
@@ -258,6 +425,8 @@ mod tests {
         assert!(!obj.contains_key("session_id"));
         assert!(!obj.contains_key("source_ref"));
         assert!(!obj.contains_key("derived_from"));
+        assert!(!obj.contains_key("said_by"));
+        assert!(!obj.contains_key("status"));
         let back: Provenance = serde_json::from_value(v).unwrap();
         assert_eq!(back, p);
     }

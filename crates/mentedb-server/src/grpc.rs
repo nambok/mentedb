@@ -10,7 +10,7 @@ use std::sync::Arc;
 use mentedb_cognitive::stream::{CognitionStream, StreamAlert};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::{AttributeValue, MemoryType};
-use mentedb_core::provenance::{Provenance, SourceKind};
+use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status as Origin};
 use mentedb_core::{MemoryEdge, MemoryNode};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
@@ -237,7 +237,11 @@ impl MemoryService for MemoryServiceImpl {
         };
         let provenance = Provenance::new(source, agent_id)
             .with_session(req.session_id)
-            .with_source_ref(req.source_ref);
+            .with_source_ref(req.source_ref)
+            .with_origin(
+                named(&req.said_by, "said_by", Speaker::parse)?,
+                named(&req.status, "status", Origin::parse)?,
+            );
 
         let node = MemoryNode {
             id,
@@ -614,7 +618,20 @@ fn provenance_to_proto(p: &Provenance) -> pb::Provenance {
         written_at: p.written_at,
         derived_from: p.derived_from.iter().map(|id| id.to_string()).collect(),
         position: p.position,
+        said_by: p.said_by.clone().map(String::from).unwrap_or_default(),
+        status: p.status.clone().map(String::from).unwrap_or_default(),
     }
+}
+
+/// A name from a fixed list; empty means unset, any other name is an error.
+#[allow(clippy::result_large_err)]
+fn named<T>(s: &str, field: &str, parse: fn(&str) -> Option<T>) -> Result<Option<T>, Status> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    parse(s)
+        .map(Some)
+        .ok_or_else(|| Status::invalid_argument(format!("unknown value for '{field}': {s}")))
 }
 
 #[allow(clippy::result_large_err)]

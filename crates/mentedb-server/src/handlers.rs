@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::{AttributeValue, MemoryType};
-use mentedb_core::provenance::{Provenance, SourceKind};
+use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 use mentedb_core::space::Permission;
 use mentedb_core::{MemoryEdge, MemoryNode};
 use mentedb_extraction::{
@@ -506,6 +506,7 @@ pub async fn process_turn(
     };
 
     let db = db.handle.clone();
+    let context_db = db.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let result = if store {
             db.process_turn(&input, &mut tracker).map(TurnOutcome::Full)
@@ -529,7 +530,11 @@ pub async fn process_turn(
     let result = match result {
         TurnOutcome::Full(r) => r,
         TurnOutcome::RecallOnly(r) => {
-            let context: Vec<Value> = r.context.iter().map(turn_context_json).collect();
+            let context: Vec<Value> = r
+                .context
+                .iter()
+                .map(|sm| turn_context_json(&context_db, sm))
+                .collect();
             return Ok((
                 StatusCode::OK,
                 Json(json!({
@@ -550,7 +555,11 @@ pub async fn process_turn(
         }
     };
 
-    let context: Vec<Value> = result.context.iter().map(turn_context_json).collect();
+    let context: Vec<Value> = result
+        .context
+        .iter()
+        .map(|sm| turn_context_json(&context_db, sm))
+        .collect();
 
     Ok((
         StatusCode::OK,
@@ -587,13 +596,21 @@ pub(crate) fn omitted_pins_json(omitted: &[mentedb::injection::OmittedPin]) -> V
         .collect()
 }
 
-fn turn_context_json(sm: &mentedb::context::ScoredMemory) -> Value {
+fn turn_context_json(db: &mentedb::MenteDb, sm: &mentedb::context::ScoredMemory) -> Value {
     json!({
         "id": sm.memory.id.to_string(),
         "content": sm.memory.content,
         "memory_type": format!("{:?}", sm.memory.memory_type).to_lowercase(),
         "relevance_score": sm.score,
         "created_at": sm.memory.created_at,
+        "date": sm.memory.date(),
+        "note": sm.memory.origin_note(),
+        "earlier": db.earlier_version(sm.memory.id).map(|e| json!({
+            "id": e.id.to_string(),
+            "content": e.content,
+            "date": e.date(),
+            "until": sm.memory.date(),
+        })),
     })
 }
 
@@ -654,7 +671,10 @@ async fn run_extraction(
             valid_until: None,
             event_time: None,
             context: None,
-            provenance: Some(provenance.clone()),
+            provenance: Some({
+                let (said_by, status) = memory.origin();
+                provenance.clone().with_origin(said_by, status)
+            }),
             passages: None,
             situations: Vec::new(),
             situation_vectors: None,
@@ -894,6 +914,8 @@ pub(crate) fn memory_node_to_json_with(node: &MemoryNode, include_embedding: boo
         "tags": node.tags,
         "situations": node.situations,
         "provenance": provenance_to_json(node.provenance.as_ref()),
+        "date": node.date(),
+        "note": node.origin_note(),
     });
     if include_embedding && let Value::Object(m) = &mut out {
         m.insert("embedding".into(), json!(node.embedding));
@@ -914,6 +936,8 @@ pub(crate) fn provenance_to_json(p: Option<&Provenance>) -> Value {
             "written_by": p.written_by.to_string(),
             "written_at": p.written_at,
             "derived_from": p.derived_from.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "said_by": p.said_by.as_ref().map(|s| s.as_str()),
+            "status": p.status.as_ref().map(|s| s.as_str()),
         }),
     }
 }
@@ -931,8 +955,8 @@ fn provenance_str(obj: &Value, field: &str, path: &str) -> Result<Option<String>
 
 /// The provenance a write request asks for, written now by `written_by`.
 ///
-/// Read from a `provenance` object (`session_id`, `source`, `source_ref`),
-/// with a top level `session_id` accepted as a shorthand. The writer, the
+/// Read from a `provenance` object (`session_id`, `source`, `source_ref`,
+/// `said_by`, `status`), with a top level `session_id` accepted as a shorthand. The writer, the
 /// write time and derived origins are set by the server, never the caller.
 /// `default_source` applies when the request names none.
 pub(crate) fn parse_provenance(
@@ -965,7 +989,16 @@ pub(crate) fn parse_provenance(
     let mut p = Provenance::new(source, written_by);
     p.session_id = session_id;
     p.source_ref = provenance_str(&obj, "source_ref", "provenance.source_ref")?;
-    Ok(p)
+    let unknown = |field: &str, v: &str| {
+        ApiError::BadRequest(format!("unknown value for 'provenance.{field}': {v}"))
+    };
+    let said_by = provenance_str(&obj, "said_by", "provenance.said_by")?
+        .map(|v| Speaker::parse(&v).ok_or_else(|| unknown("said_by", &v)))
+        .transpose()?;
+    let status = provenance_str(&obj, "status", "provenance.status")?
+        .map(|v| Status::parse(&v).ok_or_else(|| unknown("status", &v)))
+        .transpose()?;
+    Ok(p.with_origin(said_by, status))
 }
 
 /// A provenance filter from optional `session_id` and `source` values.

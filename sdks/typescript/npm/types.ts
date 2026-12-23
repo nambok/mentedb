@@ -65,6 +65,10 @@ export interface StoreOptions {
   source?: string;
   /** A file path, URL or message id within the source. */
   sourceRef?: string;
+  /** Whose word it is. Leave out when not known. */
+  saidBy?: 'user' | 'assistant' | 'other';
+  /** How it was meant. Leave out when not known. */
+  status?: 'stated' | 'planned' | 'suggested' | 'quoted' | 'rejected';
   /**
    * When what the memory says happened or became true, in microseconds. Of
    * two values of a fact, the one with the later event time is current.
@@ -107,6 +111,10 @@ export interface Provenance {
   writtenAt: number;
   /** For a derived memory, the memories it was made from. */
   derivedFrom: string[];
+  /** Whose word it is: user, assistant or other. */
+  saidBy?: string | null;
+  /** How it was meant: stated, planned, suggested, quoted or rejected. */
+  status?: string | null;
 }
 
 /** One stored memory, as `getMemory` returns it. */

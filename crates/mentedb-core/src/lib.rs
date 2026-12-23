@@ -41,7 +41,7 @@ pub use memory::MemoryNode;
 pub use metrics::Metrics;
 pub use mvcc::{Version, VersionStore};
 pub use passages::Passages;
-pub use provenance::{Provenance, SourceKind};
+pub use provenance::{Provenance, SourceKind, Speaker, Status};
 pub use space::{MemorySpace, Permission, SpaceManager};
 pub use tier::MemoryTier;
 pub use use_links::{UseLinks, UsePartner};

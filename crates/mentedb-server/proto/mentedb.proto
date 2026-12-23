@@ -105,6 +105,11 @@ message Provenance {
     repeated string derived_from = 6;
     // Position of a conversation turn within its session, from 0.
     optional uint64 position = 7;
+    // Whose word it is: user, assistant or other. Empty when not known.
+    string said_by = 8;
+    // How it was meant: stated, planned, suggested, quoted or rejected.
+    // Empty when not known.
+    string status = 9;
 }
 
 // Store
@@ -132,6 +137,10 @@ message StoreRequest {
     // When the memory would matter, a few short texts. A memory of how to act
     // comes up in the situations it is for.
     repeated string situations = 16;
+    // Whose word it is (user, assistant, other) and how it was meant (stated,
+    // planned, suggested, quoted, rejected). Empty when not known.
+    string said_by = 17;
+    string status = 18;
 }
 
 message StoreResponse {
