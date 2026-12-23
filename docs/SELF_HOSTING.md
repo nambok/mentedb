@@ -497,7 +497,8 @@ server at startup. To pass the key inline (for example from a secret store),
 set `MENTEDB_JWT_PUBLIC_KEY` to the PEM text, or to the base64 of the DER
 encoded public key (`openssl pkey -in signing.pem -pubout -outform DER | base64`),
 instead of `MENTEDB_JWT_PUBLIC_KEY_FILE`; setting both is a startup error. `MENTEDB_JWT_ISSUER` and `MENTEDB_JWT_AUDIENCE` apply to
-shared secret tokens too; when unset, `iss` and `aud` are not checked.
+shared secret tokens too, and a token without the claim is refused. Tokens from
+`/v1/auth/token` carry both. When unset, `iss` and `aud` are not checked.
 
 Minting a scoped token, here in Python with PyJWT (`pip install pyjwt cryptography`):
 

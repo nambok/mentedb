@@ -193,6 +193,12 @@ pub struct Claims {
     /// Token id; keys the rate limit when there is no `sub`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
+    /// Written to tokens this server issues. Incoming ones are checked by the
+    /// verifier, where `aud` may also be a list.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
 }
 
 impl Claims {
@@ -273,6 +279,8 @@ pub struct TokenVerifier {
     key: DecodingKey,
     validation: Validation,
     policy: TokenPolicy,
+    issuer: Option<String>,
+    audience: Option<String>,
 }
 
 impl TokenVerifier {
@@ -282,6 +290,8 @@ impl TokenVerifier {
             key: DecodingKey::from_secret(secret.as_bytes()),
             validation: Validation::default(),
             policy: TokenPolicy::default(),
+            issuer: None,
+            audience: None,
         }
     }
 
@@ -337,22 +347,33 @@ impl TokenVerifier {
             key,
             validation: Validation::new(alg),
             policy: TokenPolicy::default(),
+            issuer: None,
+            audience: None,
         })
     }
 
-    /// Also require these `iss` / `aud` values when set.
+    /// Also require these `iss` / `aud` values when set. A token without the
+    /// claim is refused like one with another value.
     pub fn with_issuer_audience(
         mut self,
         issuer: Option<String>,
         audience: Option<String>,
     ) -> Self {
-        if let Some(iss) = issuer {
+        let mut required = vec!["exp"];
+        if let Some(iss) = &issuer {
             self.validation.set_issuer(&[iss]);
+            required.push("iss");
         }
-        match audience {
-            Some(aud) => self.validation.set_audience(&[aud]),
+        match &audience {
+            Some(aud) => {
+                self.validation.set_audience(&[aud]);
+                required.push("aud");
+            }
             None => self.validation.validate_aud = false,
         }
+        self.validation.set_required_spec_claims(&required);
+        self.issuer = issuer;
+        self.audience = audience;
         self
     }
 
@@ -403,6 +424,8 @@ pub struct TokenOptions {
     pub scope: Option<Scope>,
     pub sub: Option<String>,
     pub jti: Option<String>,
+    pub iss: Option<String>,
+    pub aud: Option<String>,
 }
 
 fn default_expiry_hours() -> u64 {
@@ -454,6 +477,8 @@ pub fn create_token_with(
         scope: opts.scope.map(|s| s.as_str().to_string()),
         sub: opts.sub,
         jti: opts.jti,
+        iss: opts.iss,
+        aud: opts.aud,
     };
     // HS256 encoding of plain claims has no failure mode short of a broken
     // serializer; an empty token is refused by every verifier.
@@ -549,6 +574,12 @@ pub async fn generate_token(
         .map(Scope::parse)
         .transpose()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    // A server that asks for an issuer and audience must accept its own tokens.
+    let (iss, aud) = state
+        .verifier
+        .as_ref()
+        .map(|v| (v.issuer.clone(), v.audience.clone()))
+        .unwrap_or_default();
     let token = create_token_with(
         secret,
         &req.agent_id,
@@ -560,6 +591,8 @@ pub async fn generate_token(
             scope,
             sub: req.sub.clone(),
             jti: Some(uuid::Uuid::new_v4().to_string()),
+            iss,
+            aud,
         },
     );
     Ok(Json(json!({
@@ -789,6 +822,8 @@ mod scope_tests {
             scope: Some("owner".into()),
             sub: None,
             jti: None,
+            iss: None,
+            aud: None,
         };
         let t = encode(
             &Header::default(),
@@ -871,6 +906,37 @@ mod scope_tests {
             }))
             .unwrap();
         assert_eq!(b.rate_key().as_deref(), Some("j"));
+    }
+
+    #[test]
+    fn a_token_must_carry_the_issuer_and_audience_asked_for() {
+        let some = |s: &str| Some(s.to_string());
+        let v = TokenVerifier::shared_secret("s").with_issuer_audience(some("me"), some("db"));
+        let ok = |iss: Option<&str>, aud: Option<serde_json::Value>| {
+            let exp = jsonwebtoken::get_current_timestamp() + 60;
+            let mut claims = json!({ "agent_id": "", "admin": false, "exp": exp });
+            if let Some(iss) = iss {
+                claims["iss"] = json!(iss);
+            }
+            if let Some(aud) = aud {
+                claims["aud"] = aud;
+            }
+            let key = EncodingKey::from_secret(b"s");
+            v.verify(&encode(&Header::default(), &claims, &key).unwrap())
+                .is_ok()
+        };
+        assert!(ok(Some("me"), Some(json!("db"))));
+        assert!(ok(Some("me"), Some(json!(["other", "db"]))));
+        assert!(!ok(Some("me"), Some(json!("other"))));
+        assert!(!ok(Some("me"), None), "no audience");
+        assert!(!ok(None, Some(json!("db"))), "no issuer");
+
+        let own = TokenOptions {
+            iss: some("me"),
+            aud: some("db"),
+            ..TokenOptions::default()
+        };
+        assert!(v.verify(&create_token_with("s", "", false, 1, own)).is_ok());
     }
 
     #[test]
