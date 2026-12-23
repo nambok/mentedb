@@ -15,7 +15,6 @@ mentedb-core = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 parking_lot = { workspace = true }
-crossbeam = { workspace = true }
 crc32fast = { workspace = true }
 lz4_flex = { workspace = true }
 tracing = { workspace = true }
@@ -24,7 +23,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 fs2 = { workspace = true }
-bincode = "1"
 
 # Cross-host single-writer lock (fcntl byte-range locks are enforced across
 # hosts on NFSv4/EFS, unlike flock). Unix only; Windows keeps fs2/flock, which

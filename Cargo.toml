@@ -43,8 +43,6 @@ tokio = { version = "1", features = ["full"] }
 roaring = "0.12"
 ahash = "0.8"
 parking_lot = "0.13"
-crossbeam = "0.8"
-crossbeam-utils = "0.8"
 smallvec = "1"
 
 # Compression

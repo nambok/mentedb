@@ -16,7 +16,6 @@ roaring = { workspace = true }
 ahash = { workspace = true }
 bytemuck = { workspace = true }
 parking_lot = { workspace = true }
-tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

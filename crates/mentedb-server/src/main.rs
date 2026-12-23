@@ -801,6 +801,11 @@ fn build_verifier(jwt_secret: &Option<String>) -> Result<Option<auth::TokenVerif
                     .map_err(|e| format!("MENTEDB_JWT_PUBLIC_KEY_FILE {path}: {e}"))?,
             )
         }
+        (None, None) if jwt_secret.as_deref().is_some_and(str::is_empty) => {
+            return Err(
+                "the token secret (--jwt-secret or MENTEDB_JWT_SECRET) is empty".to_string(),
+            );
+        }
         (None, None) => jwt_secret
             .as_deref()
             .map(auth::TokenVerifier::shared_secret),

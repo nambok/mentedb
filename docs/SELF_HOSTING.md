@@ -743,7 +743,7 @@ Command line flags, where they exist, win over the variable, except for
 | | `--port` | `6677` | REST port |
 | | `--grpc-port` | `6678` | gRPC port; `0` turns gRPC off |
 | `MENTEDB_GRPC` | | on | `off` (or `0`, `false`, `no`, `disabled`) turns the gRPC listener off |
-| `MENTEDB_JWT_SECRET` | `--jwt-secret` | unset | HS256 secret; turns auth on and enables `/v1/auth/token` |
+| `MENTEDB_JWT_SECRET` | `--jwt-secret` | unset | HS256 secret, not empty; turns auth on and enables `/v1/auth/token` |
 | `MENTEDB_JWT_PUBLIC_KEY` | | unset | Public key inline, as PEM or base64 DER; same role as the file variable (set one, not both) |
 | `MENTEDB_JWT_PUBLIC_KEY_FILE` | | unset | PEM public key (RSA, EC P-256 or Ed25519); turns auth on and replaces the secret for verification |
 | `MENTEDB_ALLOW_UNSCOPED_TOKENS` | | off | With a public key, accept non admin tokens without `dbs` (meaning every database) |
