@@ -130,10 +130,13 @@ A memory contradicts an older one when it is stored with the `correction` type,
 or when an LLM has read both and says that one replaces the other. Two facts
 that only share their wording ("my friend Ana works at the hospital", then the
 same about Ben) can both be true, so both stay, and recall puts the newer one
-first. `MENTEDB_CONTRADICTION_POLICY` picks what a contradiction does:
+first. When two memories cannot both be true, the LLM also says which one to
+believe, and the other one is closed. Contradictions an earlier release left
+open are settled the same way by the maintenance sweep.
+`MENTEDB_CONTRADICTION_POLICY` picks what a contradiction does:
 
-- `supersede` (default): the older memory is closed. Its `valid_until` is set,
-  a `supersedes` edge links the two, and recall serves only the newer one.
+- `supersede` (default): the memory that no longer stands is closed. Its `valid_until` is set,
+  a `supersedes` edge links the two, and recall serves only the other one.
 - `flag`: both memories stay valid and recallable, and a `contradicts` edge
   links them, also when only their wording matches. Use this when your application wants to show the conflict to a
   person or an agent and let it decide.

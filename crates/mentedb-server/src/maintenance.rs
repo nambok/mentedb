@@ -115,8 +115,24 @@ pub async fn canonicalize_topics(db: &MenteDb, config: &Option<ExtractionConfig>
     n
 }
 
-/// Detect genuine contradictions and supersessions among stored memories via the
-/// configured LLM, recording them as the typed edges the Conflicts view shows.
+/// Settle the contradictions earlier releases left open, so that nobody has to
+/// choose between two memories by hand.
+async fn settle_conflicts<J: mentedb::cognitive::llm::LlmJudge>(db: &MenteDb, judge: J) {
+    match db
+        .settle_conflicts_with_llm(judge, CONFLICT_CHECK_LIMIT)
+        .await
+    {
+        Ok((0, _)) => {}
+        Ok((settled, failed)) => match db.save_rechecked() {
+            Ok(()) => info!(settled, failed, "maintenance: contradictions settled"),
+            Err(e) => warn!("maintenance: saving settled contradictions failed: {e}"),
+        },
+        Err(e) => warn!("maintenance: settling contradictions failed: {e}"),
+    }
+}
+
+/// Find memories that contradict or replace each other via the configured LLM
+/// and close the ones that no longer stand.
 /// Unlike the old cosine-similarity heuristic (removed for ~0% precision), the
 /// judge reads both texts. No-op when no LLM is configured. Async because the
 /// LLM calls are; call it outside the sweep's blocking pool.
@@ -132,7 +148,8 @@ pub async fn detect_conflicts(db: &MenteDb, config: &Option<ExtractionConfig>) -
             return 0;
         }
     };
-    let judge = ExtractionLlmJudge::new(provider);
+    let judge = Arc::new(ExtractionLlmJudge::new(provider));
+    settle_conflicts(db, Arc::clone(&judge)).await;
     let candidates = db.memory_ids();
     let params = mentedb::llm_consolidation::ConflictDetectionParams::default();
     match db

@@ -352,6 +352,15 @@ impl CsrGraph {
         else {
             return;
         };
+        let gone = self
+            .outgoing_by_idx(src_idx)
+            .into_iter()
+            .filter(|(id, _)| *id == target);
+        for (_, edge) in gone {
+            if let Some(count) = self.edge_type_counts.get_mut(&edge.edge_type) {
+                *count = count.saturating_sub(1);
+            }
+        }
         self.removed_edges.insert((src_idx, tgt_idx));
         if self.delta_from(src_idx).any(|e| e.target_idx == tgt_idx) {
             self.retain_delta(|e| !(e.source_idx == src_idx && e.target_idx == tgt_idx));
@@ -850,6 +859,17 @@ mod tests {
 
         // A new edge after compaction lands in the delta log again.
         g.add_edge(&make_edge(a, d, EdgeType::Supersedes));
+        assert_eq!(g.conflict_edge_counts(), (1, 2));
+
+        // Removing one type between a pair leaves the other types counted, in
+        // compacted storage and in the delta log, and once only.
+        g.add_edge(&make_edge(c, d, EdgeType::Contradicts));
+        g.remove_edge_of_type(c, d, EdgeType::Contradicts);
+        g.remove_edge_of_type(c, d, EdgeType::Contradicts);
+        assert_eq!(g.conflict_edge_counts(), (1, 2));
+        g.remove_edge_of_type(a, b, EdgeType::Contradicts);
+        assert_eq!(g.conflict_edge_counts(), (0, 2));
+        g.add_edge(&make_edge(a, b, EdgeType::Contradicts));
         assert_eq!(g.conflict_edge_counts(), (1, 2));
 
         // Removing a node drops its edges from the counts: a->b (contradicts,
