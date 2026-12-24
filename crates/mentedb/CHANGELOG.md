@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.0](https://github.com/nambok/mentedb/compare/mentedb-v0.50.2...mentedb-v0.51.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] a new conversation picks up where the last one ended ([#588](https://github.com/nambok/mentedb/pull/588))
+
 ## [0.50.2](https://github.com/nambok/mentedb/compare/mentedb-v0.50.1...mentedb-v0.50.2) - 2026-12-23
 
 ### Fixed
