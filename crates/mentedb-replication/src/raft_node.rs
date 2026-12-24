@@ -3,7 +3,8 @@
 use std::fmt;
 
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::{BasicNode, Raft};
+use openraft::errors::RaftError;
+use openraft::{BasicNode, ConfigError, Raft};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ReplicationConfig;
@@ -102,7 +103,7 @@ impl MenteRaftNode {
         log_store: LogStore,
         state_machine: StateMachine,
         network: MenteNetworkFactory,
-    ) -> Result<Self, openraft::error::Fatal<TypeConfig>> {
+    ) -> Result<Self, RaftError<TypeConfig, ConfigError>> {
         let raft_config = openraft::Config {
             heartbeat_interval: config.heartbeat_interval_ms,
             election_timeout_min: config.election_timeout_min_ms,

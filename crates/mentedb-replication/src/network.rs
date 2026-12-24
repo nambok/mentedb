@@ -10,7 +10,7 @@ use std::io::Cursor;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse, VoteRequest,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
     VoteResponse,
 };
 use openraft::{BasicNode, OptionalSend};
@@ -96,13 +96,10 @@ impl RaftNetworkV2<TypeConfig> for MenteNetwork {
         req: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, MenteRPCError> {
-        // The wire format stays `AppendEntriesResponse`; the leader turns it back
-        // into an `AppendResult` using the log ids of the request it sent.
-        let prev_log_id = req.prev_log_id;
-        let last_log_id = req.last_log_id();
-        let resp: AppendEntriesResponse<TypeConfig> =
-            self.post("/raft/append-entries", &req).await?;
-        Ok(resp.into_append_result(prev_log_id, last_log_id))
+        // `AppendResult` cannot be serialized, so a follower answers with a
+        // `StreamAppendResult`, made with `result.map_err(Into::into)`.
+        let resp: StreamAppendResult<TypeConfig> = self.post("/raft/append-entries", &req).await?;
+        Ok(resp.map_err(Into::into))
     }
 
     async fn full_snapshot(
