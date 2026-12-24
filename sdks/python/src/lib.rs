@@ -957,6 +957,15 @@ impl MenteDB {
             // Being from the right time outweighs matching two other searches.
             search.add(query, k.max(30), 3.0, Some(range))?;
         }
+        // What was found may name what the question did not: "my cat" leads to
+        // Pixel, and the latest about Pixel need not say that she is a cat.
+        if !plan.complete {
+            for (node, _) in search.best(FOLLOWED) {
+                let content = &node.content;
+                let text = content[..content.floor_char_boundary(300)].to_string();
+                search.add(&text, k, 0.7, None)?;
+            }
+        }
         if plan.complete {
             for item in &plan.items {
                 search.add(item, 15, 1.0, None)?;
@@ -2898,6 +2907,9 @@ fn or_log<T, E: std::fmt::Display>(step: &str, result: Result<T, E>) -> Option<T
 fn is_entity(node: &MemoryNode) -> bool {
     node.tags.iter().any(|t| t.starts_with("entity_name:"))
 }
+
+/// How many of the best matches are searched for in turn.
+const FOLLOWED: usize = 3;
 
 /// Several recalls whose rankings are fused by reciprocal rank.
 struct FusedSearch<'a> {
