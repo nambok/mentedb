@@ -618,11 +618,11 @@ that lets an agent resume a conversation after interruption.
 `predict_next_topics` guesses what the agent will ask about next.
 
 **Phantom Memory Detection** (`phantom.rs`):
-Detects references to knowledge the database does not hold: quoted terms,
-capitalized multi-word entities, and technical terms (containing hyphens,
-dots, or ALL_CAPS patterns). These "phantom memories" are logged with a
-priority level so the agent can decide whether to acquire the missing
-knowledge.
+Finds registered names a text mentions while the memories at hand say nothing
+about them. Which words of a text are names is not guessed: a caller, or the
+model it asks, registers them or passes them to `detect_gaps_explicit`. These
+"phantom memories" carry a priority so the agent can decide whether to acquire
+the missing knowledge.
 
 **Pain Signals** (`pain.rs`):
 Records negative experiences (failed actions, user corrections, repeated

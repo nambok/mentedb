@@ -141,7 +141,7 @@ See [the memory tool guide](../../docs/MEMORY_TOOL.md) and
 | `search(embedding, k, filter?)` | Vector similarity search, narrowed by `sessionId`, `source`, `agentId` and `userId`. Returns `SearchResult[]`, each with its cosine as `score` and `similarity`. |
 | `searchHybrid(embedding, k, options?)` | Vector and keyword search ranked by relevance. `score` orders the results, `similarity` is the cosine. |
 | `relate(source, target, edgeType?, weight?)` | Create a typed edge between two memories. |
-| `processTurn(userMessage, assistantResponse?, turnId?, projectContext?, agentId?, sessionId?, userId?)` | **Primary API.** Process a conversation turn through the full cognitive pipeline. Returns `ProcessTurnResult` (context, stored ids, actions, sentiment, predictions, and more). |
+| `processTurn(userMessage, assistantResponse?, turnId?, projectContext?, agentId?, sessionId?, userId?)` | **Primary API.** Process a conversation turn through the full cognitive pipeline. Returns `ProcessTurnResult` (context, stored ids, predictions, and more). A new `sessionId` opens with the latest work and what matters most about the user. |
 | `forget(memoryId)` | Remove a memory by ID. |
 | `ingest(conversation, provider?, agentId?, userId?)` | **Deprecated** — use `processTurn` instead. Extract and store memories from a conversation via LLM. |
 | `close()` | Flush and close the database. |

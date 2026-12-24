@@ -68,10 +68,10 @@ class MenteDB:
         """Process a conversation turn through the full cognitive pipeline.
 
         The primary API. One call embeds the message, runs hybrid recall, stores
-        the turn, extracts facts, detects contradictions, and returns
-        attention-ordered context plus what was learned. Returns an object with
-        ``context`` (memories for your prompt), ``facts_extracted``,
-        ``contradiction_count``, and more.
+        the turn and links it to what is related, and returns attention-ordered
+        context. A new ``session_id`` opens with the latest work and what matters
+        most about the user. Returns an object with
+        ``context`` (memories for your prompt), ``contradiction_count``, and more.
 
         ``agent_id`` and ``user_id`` are orthogonal owner scopes: the turn's
         memories are owned by that (user_id, agent_id), and recall for one owner

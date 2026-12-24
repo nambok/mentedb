@@ -43,10 +43,10 @@ with MenteDB("./agent-memory") as db:
         turn_id=0,
     )
     # result.context — relevant memories for your prompt
-    # result.facts_extracted — what was learned this turn
     # result.contradiction_count — conflicting beliefs detected
-    # Optional kwargs: project_context, agent_id, session_id (tags stored
-    # turns so injection recall can exclude the requesting session), user_id
+    # Optional kwargs: project_context, agent_id, session_id (one per
+    # conversation: a new one opens with the latest work and what matters most
+    # about the user), user_id
     # (agent_id and user_id must be UUID strings)
 
     # Enrichment (LLM fact extraction, entity linking, community summaries,

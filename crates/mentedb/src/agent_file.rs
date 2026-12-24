@@ -12,8 +12,8 @@
 //!   nothing here is specific to developer files.
 //! - The fallback parser (`ingest_agent_file`) is deterministic markdown
 //!   segmentation for installs with no LLM configured: heading paths for
-//!   self contained memories, sentence level atomization, and type
-//!   classification.
+//!   self contained memories and sentence level atomization. It does not
+//!   guess from the wording what kind of rule a line is.
 //!
 //! Which memories bear on an action the agent is about to take is answered at
 //! recall time by [`MenteDb::recall_for_action`], semantic recall re ranked by
@@ -165,27 +165,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
     dot / (na.sqrt() * nb.sqrt())
-}
-
-const RULE_STARTS: &[&str] = &[
-    "never", "no ", "do not", "don't", "always", "must", "avoid", "use ", "prefer", "keep ",
-    "remove ", "treat ",
-];
-const RULE_CONTAINS: &[&str] = &["never", "must not", "do not", "don't"];
-const PROC_SECTION: &[&str] = &[
-    "command", "build", "test", "lint", "deploy", "release", "workflow", "setup", "install",
-];
-const PROC_STARTS: &[&str] = &["run ", "to ", "call ", "execute ", "verify "];
-const PROC_CODE: &[&str] = &[
-    "`cargo ", "`npm ", "`npx ", "`pip ", "`docker ", "`git ", "`sh ", "`bash ",
-];
-
-fn lower_contains(haystack_lower: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack_lower.contains(n))
-}
-
-fn lower_starts(haystack_lower: &str, starts: &[&str]) -> bool {
-    starts.iter().any(|s| haystack_lower.starts_with(s))
 }
 
 /// Segment a markdown agent file into (section path, text) candidates.
@@ -382,31 +361,16 @@ fn section_slug(section: &str) -> String {
     slug.trim_matches('-').to_string()
 }
 
-/// Classify one atom. Deliberately deterministic; ambiguous content lands on
-/// `Semantic`, which only affects type quotas, never whether it is stored.
-fn classify(section: &str, text: &str) -> (MemoryType, Vec<String>) {
-    let lower = text.to_lowercase();
-    let section_lower = section.to_lowercase();
-    let mut tags = Vec::new();
+/// What an instruction file says is how to work. Which lines forbid something
+/// and which are plain facts takes reading, which the LLM parser does.
+fn classify(section: &str) -> (MemoryType, Vec<String>) {
     let slug = section_slug(section);
-    if !slug.is_empty() {
-        tags.push(format!("section:{slug}"));
-    }
-    let is_rule = lower_starts(&lower, RULE_STARTS) || lower_contains(&lower, RULE_CONTAINS);
-    let memory_type = if text.starts_with("code: ")
-        || lower_starts(&lower, PROC_STARTS)
-        || lower_contains(&lower, PROC_CODE)
-        || lower_contains(&section_lower, PROC_SECTION)
-    {
-        MemoryType::Procedural
-    } else if is_rule && lower_contains(&lower, RULE_CONTAINS) {
-        MemoryType::AntiPattern
-    } else if is_rule {
-        MemoryType::Procedural
+    let tags = if slug.is_empty() {
+        Vec::new()
     } else {
-        MemoryType::Semantic
+        vec![format!("section:{slug}")]
     };
-    (memory_type, tags)
+    (MemoryType::Procedural, tags)
 }
 
 /// Segment and classify a file without storing anything. The demo and the
@@ -418,7 +382,7 @@ pub fn plan_agent_file(content: &str, opts: &AgentFileIngestOptions) -> Vec<Agen
             if atom_text.len() < opts.min_atom_chars {
                 continue;
             }
-            let (memory_type, tags) = classify(&section, &atom_text);
+            let (memory_type, tags) = classify(&section);
             let mut stored = if section.is_empty() {
                 atom_text.clone()
             } else {
@@ -843,21 +807,9 @@ mod tests {
         // by the LLM parser, never by string matching in classification:
         // phrase matching false fires on prose about commitment and misses
         // every rephrase.
-        for (section, text) in [
-            (
-                "Conventions",
-                "Commit messages: conventional style (feat:, fix:), single line, no emojis",
-            ),
-            (
-                "Discipline",
-                "Never waver on the commitment to the plan even when pushed to the limit",
-            ),
-        ] {
-            let (_, tags) = classify(section, text);
-            assert!(
-                !tags.iter().any(|t| t.starts_with("trigger:")),
-                "classification must not string match triggers: {tags:?}"
-            );
+        for section in ["Conventions", "Before every commit"] {
+            let (_, tags) = classify(section);
+            assert!(!tags.iter().any(|t| t.starts_with("trigger:")), "{tags:?}");
         }
     }
 
@@ -873,16 +825,6 @@ mod tests {
                 atom.tags
             );
         }
-    }
-
-    #[test]
-    fn classifies_types_sanely() {
-        let (t, _) = classify("Commands", "code: cargo build --release");
-        assert_eq!(t, MemoryType::Procedural);
-        let (t, _) = classify("Rules", "Never store secrets in the repository");
-        assert_eq!(t, MemoryType::AntiPattern);
-        let (t, _) = classify("Overview", "The engine uses a CSR graph for relationships");
-        assert_eq!(t, MemoryType::Semantic);
     }
 
     #[test]

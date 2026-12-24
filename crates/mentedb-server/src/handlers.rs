@@ -578,7 +578,6 @@ pub async fn process_turn(
             "stored_ids": result.stored_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
             "episodic_id": result.episodic_id.map(|id| id.to_string()),
             "contradictions": result.contradiction_count,
-            "facts_extracted": result.facts_extracted,
             "edges_created": result.edges_created,
             "inference_actions": result.inference_actions,
             "pain_warnings": result.pain_warnings.len(),

@@ -69,7 +69,7 @@ already keeps memory healthy with nothing extra to schedule.
 preferences, corrections) as separate memories. It powers `POST /v1/ingest`,
 `--auto-extract` on stored memories, and topic labels in the maintenance sweep.
 Without it you still get the whole `process_turn` pipeline (storage, hybrid
-recall, rule based fact extraction, embedding based contradiction detection),
+recall, links to related memories),
 just no LLM extraction.
 
 ```bash
@@ -163,7 +163,7 @@ curl -X POST http://localhost:6677/v1/process_turn \
 
 The response carries `context` (a list of `{id, content, memory_type,
 relevance_score, created_at}`), `stored_ids`, `contradictions`,
-`facts_extracted`, `pain_warnings` (a count), `predicted_topics`, and the delta
+`pain_warnings` (a count), `predicted_topics`, and the delta
 fields `delta_added` / `delta_removed`. (`POST /v1/ingest` is a different call:
 it takes a whole `conversation` string plus an `agent_id` and needs an LLM
 configured.)
@@ -174,7 +174,7 @@ configured.)
 from mentedb import MenteDB
 db = MenteDB("./data")
 result = db.process_turn(user_message="...", assistant_response="...", turn_id=0)
-# result.context -> memories for your prompt; result.facts_extracted -> what was learned
+# result.context -> memories for your prompt
 ```
 
 For the full turn-by-turn agent loop in Python, Node, and Rust, see

@@ -1,17 +1,17 @@
-//! Questions about the memories themselves: what was done last, what is known
-//! about the one who asks.
+//! What a new session opens with: the latest work, and what matters most about
+//! the one who writes. Also who may see what in a turn.
 
 use mentedb::context::DeltaTracker;
 use mentedb::injection::{InjectionQuery, SelectionReason};
 use mentedb::prelude::*;
 use mentedb::process_turn::ProcessTurnInput;
 use mentedb::recall::RecallRequest;
-use mentedb::{Asked, Provenance, SourceKind, Speaker};
+use mentedb::{Provenance, SourceKind, Speaker};
 use mentedb_embedding::provider::EmbeddingProvider;
 
 const DIMS: usize = 256;
-const LAST: &str = "What was the last thing I worked on?";
-const ME: &str = "What do you know about me?";
+/// Shares no word with any memory below.
+const HELLO: &str = "bonjour";
 
 /// Bag of words.
 struct Words;
@@ -137,18 +137,27 @@ fn the_last_work_comes_from_the_latest_sessions() {
             "Assistant: the seating chart generator is finished",
             4_001,
         ),
-        ("now", "User: good morning to you, friend", 5_000),
     ] {
         db.store(turn(session, text, at, nobody)).unwrap();
     }
-    let got = answers(&db, LAST, "now", nobody);
+    let got = answers(&db, HELLO, "now", nobody);
     assert_eq!(got[0], "Assistant: the seating chart generator is finished");
     assert_eq!(got[1], "User: design the seating chart generator");
     assert!(got.contains(&"User: move the footer to the left".to_string()));
-    // Too little to tell anything, too old, or said in this very session.
+    // Too little to tell anything, or too old.
     assert!(!got.iter().any(|t| t.contains("go on")));
     assert!(!got.iter().any(|t| t.contains("invoices folder")));
-    assert!(!got.iter().any(|t| t.contains("good morning")));
+
+    // Once the session has begun, its first message has brought all of it.
+    db.store(turn(
+        "now",
+        "User: good morning to you, friend",
+        5_000,
+        nobody,
+    ))
+    .unwrap();
+    assert!(answers(&db, HELLO, "now", nobody).is_empty());
+    assert!(answers(&db, "what did we do last?", "now", nobody).is_empty());
 }
 
 #[test]
@@ -162,16 +171,19 @@ fn what_is_known_of_a_user_is_theirs_and_the_weightiest_first() {
     db.store(fact("Ben restores wooden boats", 0.9, ben))
         .unwrap();
     assert_eq!(
-        answers(&db, ME, "s", ana),
+        answers(&db, HELLO, "s", ana),
         vec!["Ana cannot eat walnuts", "Ana keeps bees on a rooftop"]
     );
     assert_eq!(
-        answers(&db, ME, "s", ben),
+        answers(&db, HELLO, "s", ben),
         vec!["Ben restores wooden boats"]
     );
 
     // The same in a turn, which would otherwise come back empty.
-    let input = said(ana, ME, 1);
+    let input = ProcessTurnInput {
+        session_id: Some("s".into()),
+        ..said(ana, HELLO, 1)
+    };
     let turn = db
         .recall_turn_context(&input, &mut DeltaTracker::new())
         .unwrap();
@@ -183,18 +195,6 @@ fn what_is_known_of_a_user_is_theirs_and_the_weightiest_first() {
         .collect();
     assert!(texts.contains(&"Ana cannot eat walnuts"));
     assert!(!texts.contains(&"Ben restores wooden boats"));
-}
-
-#[test]
-fn a_message_about_something_asks_neither() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path());
-    let asked = |m: &str| db.asked(m, &embed(m));
-    assert_eq!(asked(LAST), Some(Asked::LastWork));
-    assert_eq!(asked(ME), Some(Asked::AboutMe));
-    assert_eq!(asked("Continue."), None);
-    assert_eq!(asked("What are you working on?"), None);
-    assert_eq!(asked("rename the last column in the orders table"), None);
 }
 
 #[test]

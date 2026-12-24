@@ -122,10 +122,10 @@ for pair in &pairs {
 
 ## Phantom Tracking
 
-Detect referenced-but-missing knowledge gaps:
+Find registered names that a text mentions and the known ones lack:
 
 ```rust
-db.register_entities(&["PostgreSQL", "Redis"]);
+db.register_entities(&["PostgreSQL", "Kubernetes"]);
 let phantoms = db.detect_phantoms("Deploy to Kubernetes", &known, turn_id);
 ```
 
@@ -150,7 +150,7 @@ let resolved = db.resolve_entity("JS").canonical; // "javascript"
 
 ## Memory Compression
 
-Compress verbose memories for token efficiency:
+Keep the sentences closest in meaning to the whole memory:
 
 ```rust
 let compressed = db.compress_memory(&memory);

@@ -14,8 +14,8 @@ use mentedb_cognitive::{
     WriteInferenceEngine,
 };
 use mentedb_consolidation::{
-    ArchivalConfig, ArchivalDecision, ArchivalPipeline, DecayConfig, DecayEngine, FactExtractor,
-    ForgetEngine, ForgetRequest, MemoryCompressor,
+    ArchivalConfig, ArchivalDecision, ArchivalPipeline, DecayConfig, DecayEngine, ForgetEngine,
+    ForgetRequest, MemoryCompressor,
 };
 use mentedb_context::{AssemblyConfig, ContextAssembler, DeltaTracker, OutputFormat, ScoredMemory};
 use mentedb_core::{
@@ -463,26 +463,13 @@ fn test_knowledge_lifecycle() {
         memories[9].salience
     );
 
-    // Extract facts
-    let extractor = FactExtractor::new();
-    let all_facts: Vec<_> = memories
-        .iter()
-        .flat_map(|m| extractor.extract_facts(m))
-        .collect();
-    assert!(
-        !all_facts.is_empty(),
-        "FactExtractor should extract at least one fact"
-    );
-
     // Compress verbose memories
     let compressor = MemoryCompressor::new();
-    let compressed = compressor.compress_batch(&memories);
-    assert_eq!(compressed.len(), memories.len());
-    for c in &compressed {
+    for m in &memories {
+        let ratio = compressor.compress(m, &[]).compression_ratio;
         assert!(
-            c.compression_ratio <= 1.0,
-            "Compression ratio should be ≤ 1.0, got {}",
-            c.compression_ratio
+            ratio <= 1.0,
+            "Compression ratio should be at most 1.0, got {ratio}"
         );
     }
 
@@ -616,7 +603,8 @@ fn test_cognitive_safety_net() {
     // ── Phantom Tracker ────────────────────────────────────────────────────
     let mut phantom_tracker = PhantomTracker::new(PhantomConfig::default());
 
-    // Scan text with unknown entities
+    // Known names the context says nothing about
+    phantom_tracker.register_entities(&["Kubernetes", "Terraform"]);
     let phantoms = phantom_tracker.detect_gaps(
         "Deploy to Kubernetes cluster on AWS ECS with Terraform",
         &[], // no known entities
@@ -624,7 +612,7 @@ fn test_cognitive_safety_net() {
     );
     assert!(
         !phantoms.is_empty(),
-        "Should detect phantom memories for unknown entities like Kubernetes, ECS, Terraform"
+        "Registered names missing from the context are gaps"
     );
 
     let active = phantom_tracker.get_active_phantoms();
