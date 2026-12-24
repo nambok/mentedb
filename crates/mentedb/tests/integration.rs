@@ -1171,8 +1171,8 @@ fn test_trajectory_predict_topics() {
 // Cognition Stream Tests
 // -----------------------------------------------------------------------
 
-#[test]
-fn test_stream_feed_and_check() {
+#[tokio::test]
+async fn test_stream_feed_and_check() {
     let dir = tempfile::tempdir().unwrap();
     let db = MenteDb::open(dir.path()).unwrap();
 
@@ -1185,16 +1185,11 @@ fn test_stream_feed_and_check() {
         MemoryId::new(),
         "The user uses MySQL for their database".into(),
     )];
-    let alerts = db.check_stream_alerts(&known_facts);
-    // Stream may or may not detect contradiction depending on keyword overlap
-    // The important thing is it doesn't panic
-    let _ = alerts;
+    let judge = mentedb_cognitive::MockLlmJudge::new(r#"{"contradicts": [1]}"#);
+    let alerts = db.check_stream_alerts(&known_facts, judge).await.unwrap();
+    assert_eq!(alerts.len(), 1);
 
-    let buffer = db.drain_stream_buffer();
-    assert!(
-        buffer.contains("PostgreSQL"),
-        "Buffer should contain fed tokens"
-    );
+    assert_eq!(db.drain_stream_buffer(), "The user prefers PostgreSQL");
 }
 
 // -----------------------------------------------------------------------

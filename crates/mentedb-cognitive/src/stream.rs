@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use mentedb_core::types::MemoryId;
 use parking_lot::Mutex;
 
+use crate::llm::{CognitiveLlmService, LlmJudge, LlmJudgeError};
+
 #[derive(Debug, Clone)]
 pub enum TokenEvent {
     Token(String),
@@ -32,24 +34,16 @@ pub enum StreamAlert {
     },
 }
 
-/// Configuration for stream-based cognition alerts.
+/// Configuration of a [`CognitionStream`].
 #[derive(Debug, Clone)]
 pub struct StreamConfig {
-    /// Keyword overlap ratio above which a potential contradiction is flagged (default: 0.5).
-    pub contradiction_keyword_ratio: f32,
-    /// Keyword overlap ratio above which a reinforcement alert is emitted (default: 0.8).
-    pub reinforcement_threshold: f32,
     /// Maximum number of tokens held in the ring buffer (default: 1000).
     pub buffer_size: usize,
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self {
-            contradiction_keyword_ratio: 0.5,
-            reinforcement_threshold: 0.8,
-            buffer_size: 1000,
-        }
+        Self { buffer_size: 1000 }
     }
 }
 
@@ -61,15 +55,11 @@ struct StreamState {
 
 pub struct CognitionStream {
     state: Mutex<StreamState>,
-    config: StreamConfig,
 }
 
 impl CognitionStream {
     pub fn new(buffer_size: usize) -> Self {
-        Self::with_config(StreamConfig {
-            buffer_size,
-            ..StreamConfig::default()
-        })
+        Self::with_config(StreamConfig { buffer_size })
     }
 
     pub fn with_config(config: StreamConfig) -> Self {
@@ -79,7 +69,6 @@ impl CognitionStream {
                 accumulated: String::new(),
                 buffer_size: config.buffer_size,
             }),
-            config,
         }
     }
 
@@ -94,63 +83,57 @@ impl CognitionStream {
         state.buffer.push_back(token.to_string());
     }
 
-    pub fn check_alerts(&self, known_facts: &[(MemoryId, String)]) -> Vec<StreamAlert> {
-        let state = self.state.lock();
-        let mut full_text = state.accumulated.clone();
-        for t in &state.buffer {
-            full_text.push_str(t);
+    /// Ask `judge` which of the known facts the text fed so far contradicts
+    /// and which it restates: one call for all facts, none when there is no
+    /// text or no fact. The buffer is kept.
+    ///
+    /// A reply that cannot be read gives no alerts. An error of the provider
+    /// is returned.
+    pub async fn check_alerts<J: LlmJudge>(
+        &self,
+        known_facts: &[(MemoryId, String)],
+        judge: J,
+    ) -> Result<Vec<StreamAlert>, LlmJudgeError> {
+        let text = {
+            let state = self.state.lock();
+            let mut text = state.accumulated.clone();
+            text.extend(state.buffer.iter().map(String::as_str));
+            text
+        };
+        if known_facts.is_empty() || text.trim().is_empty() {
+            return Ok(Vec::new());
         }
-        let full_lower = full_text.to_lowercase();
 
-        let mut alerts = Vec::new();
-        for (memory_id, fact) in known_facts {
-            let fact_lower = fact.to_lowercase();
-            // Extract significant keywords (3+ chars) from the stored fact
-            let keywords: Vec<&str> = fact_lower
-                .split_whitespace()
-                .filter(|w| w.len() >= 3)
-                .collect();
+        let facts: Vec<&str> = known_facts.iter().map(|(_, f)| f.as_str()).collect();
+        let found = match CognitiveLlmService::new(judge)
+            .check_facts(&text, &facts)
+            .await
+        {
+            Ok(found) => found,
+            Err(e @ LlmJudgeError::ProviderError(_)) => return Err(e),
+            Err(_) => return Ok(Vec::new()),
+        };
 
-            if keywords.is_empty() {
-                continue;
-            }
-
-            let matched = keywords
-                .iter()
-                .filter(|kw| full_lower.contains(*kw))
-                .count();
-            let ratio = matched as f32 / keywords.len() as f32;
-
-            // High keyword overlap but not identical text = potential contradiction
-            if ratio > self.config.contradiction_keyword_ratio && !full_lower.contains(&fact_lower)
-            {
-                // Check for negation patterns that suggest contradiction
-                let has_negation = full_lower.contains("not ")
-                    || full_lower.contains("never ")
-                    || full_lower.contains("don't ")
-                    || full_lower.contains("doesn't ")
-                    || full_lower.contains("isn't ")
-                    || full_lower.contains("actually ")
-                    || full_lower.contains("instead ");
-
-                if has_negation {
-                    alerts.push(StreamAlert::Contradiction {
+        Ok(known_facts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (memory_id, fact))| {
+                let number = i + 1;
+                if found.contradicts.contains(&number) {
+                    Some(StreamAlert::Contradiction {
                         memory_id: *memory_id,
-                        ai_said: full_text.clone(),
+                        ai_said: text.clone(),
                         stored: fact.clone(),
-                    });
-                } else if ratio > self.config.reinforcement_threshold {
-                    alerts.push(StreamAlert::Reinforcement {
+                    })
+                } else if found.restates.contains(&number) {
+                    Some(StreamAlert::Reinforcement {
                         memory_id: *memory_id,
-                    });
+                    })
+                } else {
+                    None
                 }
-            } else if ratio > self.config.reinforcement_threshold {
-                alerts.push(StreamAlert::Reinforcement {
-                    memory_id: *memory_id,
-                });
-            }
-        }
-        alerts
+            })
+            .collect())
     }
 
     pub fn drain_buffer(&self) -> String {
@@ -166,6 +149,8 @@ impl CognitionStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::{CapturingJudge, MockLlmJudge};
+    use std::sync::Arc;
 
     #[test]
     fn test_feed_and_drain() {
@@ -186,20 +171,97 @@ mod tests {
         assert_eq!(result, "abc");
     }
 
-    #[test]
-    fn test_contradiction_alert() {
-        let stream = CognitionStream::new(100);
-        let mid = MemoryId::new();
-        stream.feed_token("The system does not use PostgreSQL, actually it uses MySQL");
+    fn facts(texts: &[&str]) -> Vec<(MemoryId, String)> {
+        texts
+            .iter()
+            .map(|t| (MemoryId::new(), t.to_string()))
+            .collect()
+    }
 
-        let facts = vec![(mid, "The system uses PostgreSQL for storage".to_string())];
-        let alerts = stream.check_alerts(&facts);
+    #[tokio::test]
+    async fn alerts_follow_the_judge_in_one_call() {
+        let stream = CognitionStream::new(2);
+        for token in ["Your ", "store ", "runs ", "on MySQL"] {
+            stream.feed_token(token);
+        }
+        let known = facts(&[
+            "Orders are kept in PostgreSQL",
+            "Ana likes tea",
+            "MySQL it is",
+        ]);
+        let judge = Arc::new(CapturingJudge::new(
+            r#"{"contradicts": [1, 9, 0], "restates": [3, 1]}"#,
+        ));
+
+        let alerts = stream.check_alerts(&known, judge.clone()).await.unwrap();
+
+        assert_eq!(alerts.len(), 2, "{alerts:?}");
+        assert!(matches!(
+            &alerts[0],
+            StreamAlert::Contradiction { memory_id, ai_said, stored }
+                if *memory_id == known[0].0
+                    && ai_said == "Your store runs on MySQL"
+                    && *stored == known[0].1
+        ));
+        assert!(matches!(
+            &alerts[1],
+            StreamAlert::Reinforcement { memory_id } if *memory_id == known[2].0
+        ));
+        let calls = judge.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].1.contains("2. Ana likes tea"));
+        assert!(calls[0].1.contains("Your store runs on MySQL"));
+        assert_eq!(stream.drain_buffer(), "Your store runs on MySQL");
+    }
+
+    #[tokio::test]
+    async fn words_alone_raise_nothing() {
+        let stream = CognitionStream::new(100);
+        stream.feed_token("Actually the system does not use PostgreSQL, never did");
+        let known = facts(&["The system does use PostgreSQL"]);
+        let judge = MockLlmJudge::new(r#"{"contradicts": [], "restates": []}"#);
+        assert!(stream.check_alerts(&known, judge).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_gives_no_alerts() {
+        let stream = CognitionStream::new(100);
+        stream.feed_token("text");
+        for reply in ["", "none", "[1]", r#"{"contradicts": "1"}"#, "{}"] {
+            let alerts = stream
+                .check_alerts(&facts(&["a fact"]), MockLlmJudge::new(reply))
+                .await
+                .unwrap();
+            assert!(alerts.is_empty(), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_is_returned() {
+        struct Down;
+        impl LlmJudge for Down {
+            async fn complete(&self, _: &str, _: &str) -> Result<String, LlmJudgeError> {
+                Err(LlmJudgeError::ProviderError("down".into()))
+            }
+        }
+        let stream = CognitionStream::new(100);
+        stream.feed_token("text");
         assert!(
-            alerts
-                .iter()
-                .any(|a| matches!(a, StreamAlert::Contradiction { .. })),
-            "Expected contradiction alert, got: {:?}",
-            alerts
+            stream
+                .check_alerts(&facts(&["a fact"]), Down)
+                .await
+                .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_to_compare_asks_nobody() {
+        let judge = Arc::new(CapturingJudge::new("{}"));
+        let stream = CognitionStream::new(100);
+        let known = facts(&["a fact"]);
+        assert!(stream.check_alerts(&known, judge.clone()).await.is_ok());
+        stream.feed_token("text");
+        assert!(stream.check_alerts(&[], judge.clone()).await.is_ok());
+        assert!(judge.calls().is_empty());
     }
 }

@@ -580,13 +580,12 @@ run at write time and read time, giving the database a form of awareness
 about the knowledge it holds.
 
 **Stream Cognition** (`stream.rs`):
-Monitors the LLM's output token stream in real time. As tokens arrive,
-they are buffered and compared against known facts. Detects:
+Buffers the LLM's output as its tokens arrive. When asked, a judge (any
+`LlmJudge`) reads the text so far and the known facts in one call and says
+which facts it touches:
 
-- Contradictions (the LLM says something that conflicts with stored memory)
-- Forgotten facts (the LLM omits something it should know)
-- Corrections (the LLM revises a previous statement)
-- Reinforcements (the LLM confirms a stored fact)
+- Contradictions (the text cannot be true together with a stored fact)
+- Reinforcements (the text says a stored fact too)
 
 Alerts are returned as `StreamAlert` variants so the host application
 can decide how to intervene.
@@ -986,11 +985,11 @@ everything configurable lets operators tune without forking the engine.
 ### 1. Stream Cognition
 
 Traditional RAG is fire and forget: retrieve context, generate, done.
-Stream cognition monitors the LLM's output in real time, comparing each
-token against stored knowledge. If the model starts contradicting known
-facts, the system raises an alert before the response completes. This
-enables mid-generation intervention, something no retrieval only system
-can do.
+Stream cognition buffers the LLM's output while it is written and, whenever
+the application asks, has a second model compare the text so far with stored
+knowledge. If it contradicts known facts, the application gets an alert and
+can step in before the response completes, something no retrieval only system
+can do. Without a configured LLM there are no alerts.
 
 ### 2. Write Time Inference
 

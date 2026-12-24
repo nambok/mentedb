@@ -47,9 +47,9 @@ with a different script; see "Published result" below.
    as metadata. Sessions are ingested chronologically, simulating a real conversation history.
    Extraction runs in parallel (10 threads per question) with the GIL released during HTTP calls.
 
-2. **Retrieve**: For each question, MenteDB's `search_expanded()` decomposes the query into
-   sub-queries, then runs BM25 + vector hybrid search with RRF merging for broad recall.
-   Time-aware filtering ensures only memories from before the question date are returned.
+2. **Retrieve**: For each question, MenteDB's `search_expanded()` asks the LLM once what to search
+   for, runs those searches as BM25 + vector hybrid recall with RRF merging, and puts an answer
+   written from the best memories first. The question date is used to resolve relative times.
 
 3. **Answer**: Retrieved memories plus the question are sent to an LLM (GPT-4o or Claude)
    using the official LongMemEval reader prompt. No gold answers or answer session labels are read.

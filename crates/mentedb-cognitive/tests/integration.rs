@@ -7,31 +7,26 @@ fn make_memory(content: &str, embedding: Vec<f32>, mem_type: MemoryType) -> Memo
     MemoryNode::new(AgentId::new(), mem_type, content.to_string(), embedding)
 }
 
-#[test]
-fn test_stream_cognition_contradiction() {
+#[tokio::test]
+async fn test_stream_cognition_contradiction() {
     let stream = CognitionStream::new(256);
     let mid = MemoryId::new();
-
-    // Feed a sentence that contradicts a known fact
-    stream.feed_token("The system actually uses MySQL instead of PostgreSQL now");
+    stream.feed_token("Your data lives in MySQL");
 
     let facts = vec![(
         mid,
         "The system uses PostgreSQL for data storage".to_string(),
     )];
-    let alerts = stream.check_alerts(&facts);
+    let judge = MockLlmJudge::new(r#"{"contradicts": [1], "restates": []}"#);
+    let alerts = stream.check_alerts(&facts, judge).await.unwrap();
 
     assert!(
-        alerts
-            .iter()
-            .any(|a| matches!(a, StreamAlert::Contradiction { .. })),
-        "Expected contradiction alert when AI contradicts stored fact. Got: {:?}",
-        alerts
+        matches!(&alerts[..], [StreamAlert::Contradiction { memory_id, .. }] if *memory_id == mid),
+        "{alerts:?}"
     );
 
     // Drain should return all text
-    let drained = stream.drain_buffer();
-    assert!(drained.contains("PostgreSQL"));
+    assert_eq!(stream.drain_buffer(), "Your data lives in MySQL");
 }
 
 #[test]

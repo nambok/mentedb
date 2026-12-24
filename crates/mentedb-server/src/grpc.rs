@@ -13,10 +13,11 @@ use mentedb_core::error::MenteError;
 use mentedb_core::memory::{AttributeValue, MemoryType};
 use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status as Origin};
 use mentedb_core::{MemoryEdge, MemoryNode};
+use mentedb_extraction::{ExtractionLlmJudge, HttpExtractionProvider};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::auth::AuthenticatedAgent;
@@ -40,7 +41,6 @@ use pb::memory_service_server::MemoryService;
 
 /// gRPC service implementation for cognitive memory operations.
 pub struct CognitionServiceImpl {
-    #[allow(dead_code)]
     pub state: Arc<AppState>,
 }
 
@@ -58,23 +58,23 @@ impl CognitionService for CognitionServiceImpl {
         authenticate_grpc_streaming(&self.state, request.metadata(), false)?;
         info!("gRPC cognition stream opened");
 
-        let stream_engine = Arc::new(CognitionStream::new(1000));
-        let known_facts: Arc<std::sync::Mutex<Vec<(MemoryId, String)>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-
+        let judge = self.judge();
         let (tx, rx) = mpsc::channel(128);
         let mut inbound = request.into_inner();
 
-        let engine = stream_engine.clone();
-        let facts = known_facts.clone();
-
         tokio::spawn(async move {
+            let engine = CognitionStream::new(1000);
+            let mut facts: Vec<(MemoryId, String)> = Vec::new();
+            // Whether text arrived since the last check, so the end of a turn
+            // and a flush right after it cost one LLM call, not two.
+            let mut unchecked = false;
+
             while let Some(result) = inbound.next().await {
                 let req = match result {
                     Ok(r) => r,
                     Err(e) => {
                         error!("cognition stream receive error: {e}");
-                        break;
+                        return;
                     }
                 };
 
@@ -86,34 +86,28 @@ impl CognitionService for CognitionServiceImpl {
                 match payload {
                     pb::cognition_request::Payload::Token(t) => {
                         engine.feed_token(&t.text);
-
-                        let current_facts = facts.lock().unwrap().clone();
-                        let alerts = engine.check_alerts(&current_facts);
-                        for alert in alerts {
-                            let proto_alert = stream_alert_to_proto(alert);
-                            if tx.send(Ok(proto_alert)).await.is_err() {
-                                return;
-                            }
-                        }
+                        unchecked = true;
                     }
                     pb::cognition_request::Payload::KnownFact(kf) => {
                         let mid = kf
                             .memory_id
                             .parse::<MemoryId>()
                             .unwrap_or_else(|_| MemoryId::nil());
-                        facts.lock().unwrap().push((mid, kf.content));
+                        facts.push((mid, kf.content));
                     }
                     pb::cognition_request::Payload::EndOfTurn(_) => {
-                        let current_facts = facts.lock().unwrap().clone();
-                        let alerts = engine.check_alerts(&current_facts);
-                        for alert in alerts {
-                            let proto_alert = stream_alert_to_proto(alert);
-                            if tx.send(Ok(proto_alert)).await.is_err() {
-                                return;
-                            }
+                        if std::mem::take(&mut unchecked)
+                            && !send_alerts(&engine, &facts, &judge, &tx).await
+                        {
+                            return;
                         }
                     }
                     pb::cognition_request::Payload::Flush(_) => {
+                        if std::mem::take(&mut unchecked)
+                            && !send_alerts(&engine, &facts, &judge, &tx).await
+                        {
+                            return;
+                        }
                         let text = engine.drain_buffer();
                         let alert = pb::CognitionAlert {
                             alert: Some(pb::cognition_alert::Alert::BufferFlushed(
@@ -128,12 +122,55 @@ impl CognitionService for CognitionServiceImpl {
                     }
                 }
             }
+            if unchecked {
+                send_alerts(&engine, &facts, &judge, &tx).await;
+            }
             info!("gRPC cognition stream closed");
         });
 
         let output = ReceiverStream::new(rx);
         Ok(Response::new(Box::pin(output)))
     }
+}
+
+impl CognitionServiceImpl {
+    /// The configured LLM as a judge of streamed text, None without one.
+    fn judge(&self) -> Option<Arc<ExtractionLlmJudge>> {
+        let config = self.state.extraction_config.as_ref()?;
+        // Judging reads stored memories, so it runs on the reader model.
+        match HttpExtractionProvider::new(config.reader_config()) {
+            Ok(provider) => Some(Arc::new(ExtractionLlmJudge::new(provider))),
+            Err(e) => {
+                warn!("cognition stream has no alerts, provider build failed: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// Check the streamed text with one LLM call and send what it finds. False
+/// when the client is gone. Without a judge there are no alerts, and a failed
+/// call is logged and leaves the stream open.
+async fn send_alerts(
+    engine: &CognitionStream,
+    facts: &[(MemoryId, String)],
+    judge: &Option<Arc<ExtractionLlmJudge>>,
+    tx: &mpsc::Sender<Result<pb::CognitionAlert, Status>>,
+) -> bool {
+    let Some(judge) = judge else {
+        return true;
+    };
+    match engine.check_alerts(facts, judge.clone()).await {
+        Ok(alerts) => {
+            for alert in alerts {
+                if tx.send(Ok(stream_alert_to_proto(alert))).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        Err(e) => warn!("cognition stream check failed: {e}"),
+    }
+    true
 }
 
 fn stream_alert_to_proto(alert: StreamAlert) -> pb::CognitionAlert {
@@ -1011,98 +1048,155 @@ mod tests {
         assert_eq!(relate_resp.into_inner().status, "created");
     }
 
-    #[tokio::test]
-    async fn test_grpc_cognition_stream() {
+    type CognitionRequests = mpsc::Sender<pb::CognitionRequest>;
+
+    /// Open a cognition stream against a server with this extraction config.
+    async fn open_cognition_stream(
+        extraction_config: Option<mentedb_extraction::ExtractionConfig>,
+    ) -> (CognitionRequests, Streaming<pb::CognitionAlert>, TempDir) {
         use pb::cognition_service_server::CognitionServiceServer;
-        use tokio::net::TcpListener;
         use tonic::transport::{Channel, Server};
 
-        let (state, _tmp) = make_test_state();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let svc = CognitionServiceServer::new(CognitionServiceImpl {
-            state: state.clone(),
+        let (state, tmp) = make_test_state();
+        let state = Arc::new(AppState {
+            extraction_config,
+            ..(*state).clone()
         });
-
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
             Server::builder()
-                .add_service(svc)
-                .serve_with_incoming(incoming)
+                .add_service(CognitionServiceServer::new(CognitionServiceImpl { state }))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
         });
-
-        // Small delay to let the server start
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let channel = Channel::from_shared(format!("http://{addr}"))
             .unwrap()
             .connect()
             .await
             .unwrap();
-
         let mut client = pb::cognition_service_client::CognitionServiceClient::new(channel);
-
         let (tx, rx) = mpsc::channel(32);
-        let outbound = ReceiverStream::new(rx);
+        let response = client
+            .stream_cognition(ReceiverStream::new(rx))
+            .await
+            .unwrap();
+        (tx, response.into_inner(), tmp)
+    }
 
-        let response = client.stream_cognition(outbound).await.unwrap();
-        let mut inbound = response.into_inner();
-
-        // Register a known fact
-        let mid = MemoryId::new();
+    async fn send(tx: &CognitionRequests, payload: pb::cognition_request::Payload) {
         tx.send(pb::CognitionRequest {
-            payload: Some(pb::cognition_request::Payload::KnownFact(pb::KnownFact {
-                memory_id: mid.to_string(),
-                content: "The system uses PostgreSQL for storage".into(),
-            })),
+            payload: Some(payload),
         })
         .await
         .unwrap();
+    }
 
-        // Feed tokens that contradict the known fact
-        tx.send(pb::CognitionRequest {
-            payload: Some(pb::cognition_request::Payload::Token(pb::TokenPayload {
-                text: "The system does not use PostgreSQL, actually it uses MySQL".into(),
-            })),
-        })
-        .await
-        .unwrap();
+    /// A local stand in for an LLM: always gives `reply` and counts its calls.
+    async fn stub_llm(
+        reply: &'static str,
+    ) -> (
+        mentedb_extraction::ExtractionConfig,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // We should get a contradiction alert
-        if let Some(Ok(alert)) = inbound.next().await {
-            match alert.alert {
-                Some(pb::cognition_alert::Alert::Contradiction(c)) => {
-                    assert_eq!(c.memory_id, mid.to_string());
-                    assert!(!c.ai_said.is_empty());
-                    assert!(!c.stored.is_empty());
-                }
-                other => panic!("expected contradiction alert, got: {:?}", other),
-            }
-        } else {
-            panic!("expected an alert from the cognition stream");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().route(
+            "/chat",
+            axum::routing::post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move { axum::Json(serde_json::json!({"message": {"content": reply}})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = mentedb_extraction::ExtractionConfig::ollama();
+        config.api_url = format!("http://{}/chat", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (config, calls)
+    }
+
+    #[tokio::test]
+    async fn cognition_stream_asks_the_llm_once_per_turn() {
+        use pb::cognition_alert::Alert;
+        use pb::cognition_request::Payload;
+        use std::sync::atomic::Ordering;
+
+        let (config, calls) = stub_llm(r#"{"contradicts": [1], "restates": [2]}"#).await;
+        let (tx, mut inbound, _tmp) = open_cognition_stream(Some(config)).await;
+        let ids = [MemoryId::new(), MemoryId::new()];
+        for (id, content) in ids.iter().zip(["Orders are in PostgreSQL", "It is a shop"]) {
+            send(
+                &tx,
+                Payload::KnownFact(pb::KnownFact {
+                    memory_id: id.to_string(),
+                    content: content.into(),
+                }),
+            )
+            .await;
         }
-
-        // Test flush
-        tx.send(pb::CognitionRequest {
-            payload: Some(pb::cognition_request::Payload::Flush(pb::FlushBuffer {})),
-        })
-        .await
-        .unwrap();
-
-        if let Some(Ok(alert)) = inbound.next().await {
-            match alert.alert {
-                Some(pb::cognition_alert::Alert::BufferFlushed(f)) => {
-                    assert!(!f.accumulated_text.is_empty());
-                }
-                other => panic!("expected buffer_flushed alert, got: {:?}", other),
-            }
+        for text in ["Your ", "shop ", "runs ", "on MySQL"] {
+            send(&tx, Payload::Token(pb::TokenPayload { text: text.into() })).await;
         }
+        send(&tx, Payload::EndOfTurn(pb::EndOfTurn {})).await;
+        send(&tx, Payload::Flush(pb::FlushBuffer {})).await;
 
+        let mut alerts = Vec::new();
+        for _ in 0..3 {
+            alerts.push(inbound.next().await.unwrap().unwrap().alert.unwrap());
+        }
+        assert!(matches!(
+            &alerts[0],
+            Alert::Contradiction(c)
+                if c.memory_id == ids[0].to_string() && c.ai_said == "Your shop runs on MySQL"
+        ));
+        assert!(matches!(&alerts[1], Alert::Reinforcement(r) if r.memory_id == ids[1].to_string()));
+        assert!(matches!(
+            &alerts[2],
+            Alert::BufferFlushed(f) if f.accumulated_text == "Your shop runs on MySQL"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Text still unchecked when the client closes is checked then.
+        send(
+            &tx,
+            Payload::Token(pb::TokenPayload {
+                text: "More".into(),
+            }),
+        )
+        .await;
         drop(tx);
+        let rest: Vec<_> = inbound.collect().await;
+        assert_eq!(rest.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cognition_stream_without_an_llm_only_buffers() {
+        use pb::cognition_request::Payload;
+
+        let (tx, mut inbound, _tmp) = open_cognition_stream(None).await;
+        send(
+            &tx,
+            Payload::KnownFact(pb::KnownFact {
+                memory_id: MemoryId::new().to_string(),
+                content: "The system uses PostgreSQL".into(),
+            }),
+        )
+        .await;
+        let text = "The system does not use PostgreSQL, actually it uses MySQL";
+        send(&tx, Payload::Token(pb::TokenPayload { text: text.into() })).await;
+        send(&tx, Payload::EndOfTurn(pb::EndOfTurn {})).await;
+        send(&tx, Payload::Flush(pb::FlushBuffer {})).await;
+
+        let first = inbound.next().await.unwrap().unwrap().alert;
+        assert!(
+            matches!(&first, Some(pb::cognition_alert::Alert::BufferFlushed(f)) if f.accumulated_text == text),
+            "{first:?}"
+        );
     }
 
     #[tokio::test]

@@ -21,7 +21,6 @@
 //! here — they are client-specific and should be layered on top of the
 //! `ProcessTurnResult` by the caller.
 
-use mentedb_cognitive::stream::StreamAlert;
 use mentedb_cognitive::trajectory::{DecisionState, TrajectoryNode};
 use mentedb_consolidation::FactExtractor;
 use mentedb_context::{DeltaTracker, ScoredMemory};
@@ -1034,7 +1033,7 @@ impl MenteDb {
     fn detect_phantoms_and_check_stream(
         &self,
         conversation: &str,
-        assistant_resp: &str,
+        _assistant_resp: &str,
         context: &[ScoredMemory],
         turn_id: u64,
     ) -> (usize, usize) {
@@ -1051,23 +1050,7 @@ impl MenteDb {
         let phantoms = self.detect_phantoms(conversation, &known, turn_id);
         let phantom_count = phantoms.len();
 
-        // Stream contradiction check
-        let known_facts: Vec<(MemoryId, String)> = context
-            .iter()
-            .map(|sm| (sm.memory.id, sm.memory.content.clone()))
-            .collect();
-        let contradiction_count = if !known_facts.is_empty() {
-            self.feed_stream_token(assistant_resp);
-            let alerts = self.check_stream_alerts(&known_facts);
-            alerts
-                .iter()
-                .filter(|a| matches!(a, StreamAlert::Contradiction { .. }))
-                .count()
-        } else {
-            0
-        };
-
-        (phantom_count, contradiction_count)
+        (phantom_count, 0)
     }
 
     fn update_trajectory(

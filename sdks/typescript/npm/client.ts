@@ -294,8 +294,8 @@ export class MenteDB {
 }
 
 /**
- * Monitors an LLM token stream for contradictions, forgotten facts,
- * corrections, and reinforcements.
+ * Buffers an LLM token stream. Comparing it with stored facts is available
+ * in the Python SDK.
  */
 export class CognitionStream {
   private native: any;

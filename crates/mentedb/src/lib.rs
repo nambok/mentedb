@@ -5212,18 +5212,20 @@ impl MenteDb {
 
     /// Feed a token to the cognition stream for real-time monitoring.
     ///
-    /// Tokens are buffered and analyzed for contradictions with known facts
-    /// when `check_stream_alerts()` is called.
+    /// Tokens are buffered and compared with known facts when
+    /// `check_stream_alerts()` is called.
     pub fn feed_stream_token(&self, token: &str) {
         self.stream.feed_token(token);
     }
 
-    /// Check for stream alerts against known facts.
-    ///
-    /// Compares the buffered token stream against the provided known facts
-    /// to detect contradictions, corrections, and reinforcements.
-    pub fn check_stream_alerts(&self, known_facts: &[(MemoryId, String)]) -> Vec<StreamAlert> {
-        self.stream.check_alerts(known_facts)
+    /// Ask `judge`, in one call, which of the known facts the buffered text
+    /// contradicts and which it restates. See [`CognitionStream::check_alerts`].
+    pub async fn check_stream_alerts<J: mentedb_cognitive::llm::LlmJudge>(
+        &self,
+        known_facts: &[(MemoryId, String)],
+        judge: J,
+    ) -> Result<Vec<StreamAlert>, mentedb_cognitive::llm::LlmJudgeError> {
+        self.stream.check_alerts(known_facts, judge).await
     }
 
     /// Drain the token buffer, returning accumulated text.

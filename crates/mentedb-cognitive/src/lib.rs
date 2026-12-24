@@ -26,9 +26,8 @@
 //!   based on conversation trajectory. Uses cosine similarity on embeddings with
 //!   keyword overlap as fallback.
 //!
-//! - [`stream`]: Monitors the LLM's output token stream in real time, comparing
-//!   against stored facts to detect contradictions, forgotten knowledge, corrections,
-//!   and reinforcements mid-generation.
+//! - [`stream`]: Buffers the LLM's output token stream and asks a judge which stored
+//!   facts the text so far contradicts or restates.
 //!
 //! - [`trajectory`]: Tracks the reasoning arc of a conversation as a sequence of
 //!   decision states. Learns topic transition patterns via a Markov chain frequency
@@ -63,8 +62,8 @@ pub use entity::{EntityResolver, ResolutionSource, ResolvedEntity};
 pub use interference::{InterferenceDetector, InterferencePair};
 pub use llm::{
     ClusterMember, CognitiveLlmService, ConsolidationDecision, ContradictionVerdict,
-    EntityCandidate, EntityMergeGroup, InvalidationVerdict, LlmJudge, LlmJudgeError, MemorySummary,
-    MockLlmJudge, TopicLabel,
+    EntityCandidate, EntityMergeGroup, FactCheck, InvalidationVerdict, LlmJudge, LlmJudgeError,
+    MemorySummary, MockLlmJudge, TopicLabel,
 };
 pub use pain::{PainRegistry, PainSignal};
 pub use phantom::{EntityRegistry, PhantomConfig, PhantomMemory, PhantomPriority, PhantomTracker};

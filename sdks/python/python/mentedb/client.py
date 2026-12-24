@@ -332,11 +332,16 @@ class MenteDB:
     def search_expanded(self, query: str, k: int = 10, provider: str | None = None,
                         tags: list[str] | None = None, tags_or: bool = False,
                         before: int | None = None):
-        """Expanded search with engine-native query decomposition.
+        """Search for everything a question needs, and answer it.
 
-        Uses the engine's LLM to decompose the query into sub-queries,
-        then runs multi-query RRF search for broader recall.
-        Optionally filters by tags and/or time (before timestamp in microseconds).
+        One LLM call reads the question: what to search for, the time it is
+        about, and whether every matching memory is needed. The memories
+        found are ranked together, and an answer written from them comes
+        first in the results, stored as a memory tagged ``synthesis:true``.
+        When the LLM fails, the result is a plain recall.
+
+        ``before`` (microseconds) is when the question was asked, so that
+        "last week" can be resolved; now by default. It filters nothing.
         When tags_or=True, matches memories with ANY of the given tags (OR mode).
         """
         return self._db.search_expanded(query, k, provider, tags, tags_or, before)

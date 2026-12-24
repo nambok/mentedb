@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -23,8 +24,8 @@ use mentedb_embedding::http_provider::HttpEmbeddingConfig;
 use mentedb_embedding::http_provider::HttpEmbeddingProvider;
 use mentedb_embedding::provider::EmbeddingProvider;
 use mentedb_extraction::{
-    ExtractionConfig, ExtractionPipeline, HttpExtractionProvider, LlmProvider,
-    map_extraction_type_to_memory_type,
+    ExtractionConfig, ExtractionLlmJudge, ExtractionPipeline, HttpExtractionProvider, LlmProvider,
+    map_extraction_type_to_memory_type, question,
 };
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -881,21 +882,22 @@ impl MenteDB {
             .collect())
     }
 
-    /// Expanded search: uses the engine's LLM to decompose a query into
-    /// sub-queries, then runs adaptive multi-pass retrieval with escalating K.
+    /// Search for everything a question needs and answer it from what is found.
     ///
-    /// Pass 1 (K=10): LLM query expansion + hybrid vector/BM25 search
-    /// Pass 2 (K=30): Direct text search with original query for keyword coverage
-    /// Pass 3 (K=50): LLM-extracted key nouns for incidental mention recall
-    /// Pass 4 (K=100, counting only): Exhaustive BM25 sweep with LLM-generated
-    ///   category synonyms — catches long-tail mentions that similarity misses
+    /// One LLM call reads the question (see `mentedb_extraction::question`):
+    /// what to search for, the days it is about, and whether every matching
+    /// memory is needed. Each search is a hybrid recall, and their rankings are
+    /// fused. When everything is needed, a second call names what may still be
+    /// missing. A last call answers from the best memories; the answer is
+    /// stored as an ephemeral memory and comes first in the results.
     ///
-    /// All passes merge via RRF (Reciprocal Rank Fusion), so results that
-    /// appear in multiple strategies rank highest. This mirrors human memory:
-    /// instant recall → active search → deep dig → exhaustive category scan.
+    /// `before` (microseconds) is the time the question was asked, now when
+    /// left out. When the LLM fails, the result is a plain recall.
     #[pyo3(signature = (query, k=10, provider=None, tags=None, tags_or=None, before=None))]
+    #[allow(clippy::too_many_arguments)]
     fn search_expanded(
         &self,
+        py: Python<'_>,
         query: &str,
         k: usize,
         provider: Option<&str>,
@@ -909,2821 +911,126 @@ impl MenteDB {
             .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
 
         let config = build_extraction_config_from_env(provider)?;
-        let http_provider = HttpExtractionProvider::new(config.clone()).map_err(to_pyerr)?;
-
-        // Synthesis model — configurable via MENTEDB_SYNTHESIS_MODEL, defaults to same as extraction
-        let synth_model =
-            std::env::var("MENTEDB_SYNTHESIS_MODEL").unwrap_or_else(|_| config.model.clone());
-        let mut synth_config = config.clone();
-        synth_config.model = synth_model.clone();
-        let synth_provider = HttpExtractionProvider::new(synth_config).map_err(to_pyerr)?;
-
-        let rt = tokio::runtime::Runtime::new().map_err(to_pyerr)?;
-
-        let debug = std::env::var("MENTEDB_DEBUG").is_ok();
-        if debug {
-            eprintln!("[search_expanded] synthesis model: {}", synth_model);
+        // The answer may come from another model than the rest.
+        let mut answer_config = config.clone();
+        if let Ok(model) = std::env::var("MENTEDB_SYNTHESIS_MODEL") {
+            answer_config.model = model;
         }
+        let llm = HttpExtractionProvider::new(config).map_err(to_pyerr)?;
+        let answer_llm = HttpExtractionProvider::new(answer_config).map_err(to_pyerr)?;
+        let rt = tokio::runtime::Runtime::new().map_err(to_pyerr)?;
+        let asked_at = before.unwrap_or_else(now_us);
 
-        let use_tags_or = tags_or.unwrap_or(false);
+        let plan = or_log(
+            "reading the question",
+            py.detach(|| rt.block_on(question::expand_query(&llm, query, asked_at))),
+        );
 
-        // Adaptive K values for escalating retrieval depth
-        // With pre-filtered tag search, higher k is cheap — let it flow through
-        let k1 = k; // instant recall (multi-query fusion)
-        let k2 = k * 2; // active search (BM25 + vector)
-        let k3 = k * 3; // deep dig (noun-based)
-
-        let tag_strs: Option<Vec<&str>> = tags
+        let tags: Option<Vec<&str>> = tags
             .as_ref()
             .map(|t| t.iter().map(|s| s.as_str()).collect());
-        let tag_refs: Option<&[&str]> = tag_strs.as_deref();
-        // Don't use `before` as a hard time filter for search — memory timestamps
-        // may reflect extraction time, not original conversation time.
-        // `before` is used ONLY as temporal reference for date math computations.
-        let time_range: Option<(u64, u64)> = None;
-        let temporal_reference = before;
-
-        // --- Pass 1: LLM query expansion + hybrid search (instant recall) ---
-        let sub_queries = rt
-            .block_on(http_provider.expand_query(query))
-            .unwrap_or_default();
-
-        let mut all_queries = vec![query.to_string()];
-        // Detect counting intent and extract category keywords (two-tier)
-        let mut item_keywords: Option<String> = None;
-        let mut broad_keywords: Option<String> = None;
-        let mut is_counting = false;
-        let query_lower = query.to_lowercase();
-        let is_temporal = query_lower.contains("when")
-            || query_lower.contains("how long")
-            || query_lower.contains("before")
-            || query_lower.contains("after")
-            || query_lower.contains("first")
-            || query_lower.contains("most recent")
-            || query_lower.contains("days")
-            || query_lower.contains("weeks")
-            || query_lower.contains("months ago")
-            || query_lower.contains("order")
-            || query_lower.contains("ago")
-            || query_lower.contains("last saturday")
-            || query_lower.contains("last sunday")
-            || query_lower.contains("last monday")
-            || query_lower.contains("last tuesday")
-            || query_lower.contains("last wednesday")
-            || query_lower.contains("last thursday")
-            || query_lower.contains("last friday")
-            || (query_lower.contains("last")
-                && (query_lower.contains("week") || query_lower.contains("month")));
-        let is_temporal_ordering = is_temporal
-            && (query_lower.contains("order")
-                || query_lower.contains("earliest")
-                || query_lower.contains("latest")
-                || query_lower.contains("first")
-                || query_lower.contains("most recent"));
-        let is_preference = query_lower.contains("suggest")
-            || query_lower.contains("recommend")
-            || query_lower.contains("any tips")
-            || query_lower.contains("any advice")
-            || query_lower.contains("what should")
-            || query_lower.contains("do you think")
-            || query_lower.contains("can you help me find");
-        // Knowledge-update detection (moved early for recency boosting)
-        let is_knowledge_update = query_lower.contains("current")
-            || query_lower.contains("latest")
-            || query_lower.contains("now")
-            || query_lower.contains("updated")
-            || query_lower.contains("changed")
-            || query_lower.contains("still")
-            || query_lower.contains("most recent")
-            || query_lower.contains("switch")
-            || query_lower.contains("previously")
-            || query_lower.contains("how often")
-            || query_lower.contains("how many followers")
-            || query_lower.contains("new");
-        for sq in &sub_queries {
-            if sq.starts_with("ITEM_KEYWORDS:") {
-                item_keywords = Some(sq.trim_start_matches("ITEM_KEYWORDS:").trim().to_string());
-            } else if sq.starts_with("BROAD_KEYWORDS:") {
-                broad_keywords = Some(sq.trim_start_matches("BROAD_KEYWORDS:").trim().to_string());
-            } else if sq.starts_with("KEYWORDS:") {
-                // Legacy fallback — treat all as item keywords
-                item_keywords = Some(sq.trim_start_matches("KEYWORDS:").trim().to_string());
-            } else if sq.eq_ignore_ascii_case("COUNTING") {
-                is_counting = true;
-            } else {
-                all_queries.push(sq.clone());
-            }
-        }
-        if debug {
-            eprintln!(
-                "[search_expanded] is_counting={}, item_kw={:?}, broad_kw={:?}",
-                is_counting, item_keywords, broad_keywords
-            );
-        }
-
-        let mut embeddings = Vec::with_capacity(all_queries.len());
-        for q in &all_queries {
-            let emb = if let Some(ref embedder) = self.embedder {
-                embedder.embed(q).map_err(to_pyerr)?
-            } else {
-                hash_embedding(q, 384)
-            };
-            embeddings.push(emb);
-        }
-
-        let pass1_hits = db
-            .recall_hybrid_multi_mode(
-                &embeddings,
-                Some(&all_queries),
-                k1,
-                tag_refs,
-                use_tags_or,
-                time_range,
-            )
-            .map_err(to_pyerr)?;
-
-        // --- Pass 2: Direct text search with original query (active search) ---
-        // BM25 keyword matching catches literal terms that semantic search misses
-        let query_emb = if let Some(ref embedder) = self.embedder {
-            embedder.embed(query).map_err(to_pyerr)?
-        } else {
-            hash_embedding(query, 384)
+        let mut search = FusedSearch {
+            owner: self,
+            db,
+            tags: tags.as_deref(),
+            tags_or: tags_or.unwrap_or(false),
+            scores: HashMap::new(),
         };
-        let pass2_hits = db
-            .recall_hybrid_at_mode(
-                &query_emb,
-                Some(query),
-                k2,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64,
-                tag_refs,
-                use_tags_or,
-                time_range,
-                None,
-            )
-            .map_err(to_pyerr)?;
-
-        // --- Pass 3: LLM-extracted key nouns for incidental mentions (deep dig) ---
-        let key_nouns_prompt = format!(
-            "Extract the 2-3 most important nouns from this question. \
-             Return ONLY the nouns separated by spaces, nothing else.\n\
-             Question: {}",
-            query
-        );
-        let noun_system =
-            "You extract key nouns from questions. Return only nouns, space-separated.";
-        let nouns = rt
-            .block_on(http_provider.call_text_with_retry(&key_nouns_prompt, noun_system))
-            .unwrap_or_default();
-
-        let pass3_hits = if !nouns.trim().is_empty() {
-            let noun_emb = if let Some(ref embedder) = self.embedder {
-                embedder.embed(nouns.trim()).map_err(to_pyerr)?
-            } else {
-                hash_embedding(nouns.trim(), 384)
-            };
-            db.recall_hybrid_at_mode(
-                &noun_emb,
-                Some(nouns.trim()),
-                k3,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64,
-                tag_refs,
-                use_tags_or,
-                time_range,
-                None,
-            )
-            .map_err(to_pyerr)?
-        } else {
-            Vec::new()
+        search.add(query, k * 2, 1.0, None)?;
+        let Some(plan) = plan else {
+            return Ok(search
+                .best(k)
+                .iter()
+                .map(SearchResult::from_scored)
+                .collect());
         };
 
-        // --- Pass 4: Counting sweep (only for counting/aggregation queries) ---
-        // Two-tier individual keyword search. Each keyword gets its own hybrid search
-        // to avoid signal dilution. Item keywords (specific subtypes) get full RRF weight;
-        // broad keywords (category terms) get reduced weight to prevent noise boosting.
-        let mut pass4_item_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-        let mut pass4_broad_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-
-        if is_counting {
-            let k4_per = 15; // results per keyword (increased for exhaustive retrieval)
-
-            // Search each item keyword individually (specific subtypes)
-            if let Some(ref kw_str) = item_keywords {
-                let terms: Vec<&str> = kw_str
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if debug {
-                    eprintln!(
-                        "[pass4] Searching {} item keywords individually",
-                        terms.len()
-                    );
-                }
-                for term in &terms {
-                    let kw_emb = if let Some(ref embedder) = self.embedder {
-                        embedder.embed(term).map_err(to_pyerr)?
-                    } else {
-                        hash_embedding(term, 384)
-                    };
-                    let hits = db
-                        .recall_hybrid_at_mode(
-                            &kw_emb,
-                            Some(term),
-                            k4_per,
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_micros() as u64,
-                            tag_refs,
-                            use_tags_or,
-                            time_range,
-                            None,
-                        )
-                        .map_err(to_pyerr)?;
-                    pass4_item_hits.extend(hits);
-                }
+        // What a person likes is rarely close to the wording of the question.
+        let depth = if plan.advice { k * 3 } else { k };
+        for text in &plan.queries {
+            search.add(text, depth, 1.0, None)?;
+        }
+        if !plan.nouns.is_empty() {
+            search.add(&plan.nouns.join(" "), k * 3, 1.0, None)?;
+        }
+        if let Some(range) = plan.span.as_ref().and_then(|s| s.range()) {
+            // Being from the right time outweighs matching two other searches.
+            search.add(query, k.max(30), 3.0, Some(range))?;
+        }
+        if plan.complete {
+            for item in &plan.items {
+                search.add(item, 15, 1.0, None)?;
             }
-
-            // Search each broad keyword individually (category terms)
-            if let Some(ref kw_str) = broad_keywords {
-                let terms: Vec<&str> = kw_str
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if debug {
-                    eprintln!(
-                        "[pass4] Searching {} broad keywords individually",
-                        terms.len()
-                    );
-                }
-                for term in &terms {
-                    let kw_emb = if let Some(ref embedder) = self.embedder {
-                        embedder.embed(term).map_err(to_pyerr)?
-                    } else {
-                        hash_embedding(term, 384)
-                    };
-                    let hits = db
-                        .recall_hybrid_at_mode(
-                            &kw_emb,
-                            Some(term),
-                            k4_per,
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_micros() as u64,
-                            tag_refs,
-                            use_tags_or,
-                            time_range,
-                            None,
-                        )
-                        .map_err(to_pyerr)?;
-                    pass4_broad_hits.extend(hits);
-                }
+            // Wider terms also match much that does not count.
+            for category in &plan.categories {
+                search.add(category, 15, 0.4, None)?;
             }
         }
 
-        // --- Pass 4.5: Categorical retrieval (counting queries) ---
-        // Like a human activating a mental category: "health devices" → find everything
-        // tagged context:health_device. Searches both entity nodes (by category attribute)
-        // and facts (by context: tags propagated from entities).
-        let mut categorical_hits: Vec<(MemoryId, f32)> = Vec::new();
-        if is_counting {
-            // Normalize broad keywords into category-style terms
-            let mut category_terms: Vec<String> = Vec::new();
-            if let Some(ref kw_str) = broad_keywords {
-                for term in kw_str
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let normalized = term
-                        .to_lowercase()
-                        .replace(' ', "_")
-                        .trim_end_matches('s')
-                        .to_string();
-                    category_terms.push(normalized);
-                    category_terms.push(term.to_lowercase().replace(' ', "_"));
-                }
-            }
-            if let Some(ref kw_str) = item_keywords {
-                for term in kw_str
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let normalized = term
-                        .to_lowercase()
-                        .replace(' ', "_")
-                        .trim_end_matches('s')
-                        .to_string();
-                    category_terms.push(normalized);
-                }
-            }
-            category_terms.sort();
-            category_terms.dedup();
-
-            if !category_terms.is_empty() {
-                // Search ALL memories (not just graph nodes) for context tags
-                let all_mem_ids: Vec<MemoryId> = db.memory_ids().to_vec();
-                let before_us_filter = time_range.map(|(_, b)| b);
-                let mut found_entities = 0;
-                let mut found_facts = 0;
-                for mid in &all_mem_ids {
-                    if let Ok(node) = db.get_memory(*mid) {
-                        // Time filter: skip memories created after question date
-                        if let Some(before) = before_us_filter
-                            && node.created_at > before
-                        {
-                            continue;
-                        }
-                        // Check entity nodes by category attribute
-                        if node.tags.iter().any(|t| t.starts_with("entity_name:")) {
-                            if let Some(mentedb_core::memory::AttributeValue::String(cat)) =
-                                node.attributes.get("category")
-                            {
-                                let cat_lower = cat.to_lowercase();
-                                let cat_parts: Vec<&str> =
-                                    cat_lower.split(',').map(|s| s.trim()).collect();
-                                for ct in &category_terms {
-                                    if cat_parts.contains(&ct.as_str()) {
-                                        categorical_hits.push((*mid, 1.0));
-                                        found_entities += 1;
-                                        break;
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        // Check facts by context: tags
-                        for ct in &category_terms {
-                            let ctx_tag = format!("context:{}", ct);
-                            if node.tags.contains(&ctx_tag) {
-                                categorical_hits.push((*mid, 1.2)); // Higher weight for direct fact match
-                                found_facts += 1;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if debug {
-                    eprintln!(
-                        "[pass4.5-categorical] Found {} entities + {} facts matching categories {:?}",
-                        found_entities, found_facts, category_terms
-                    );
-                }
-            }
-        }
-
-        // --- Spreading activation: BFS from seed entities ---
-        // Find entity nodes matching query concepts, BFS depth 2, decay 0.85/hop
-        let mut activation_hits: Vec<(MemoryId, f32)> = Vec::new();
-        {
-            let seed_embedding = if let Some(ref embedder) = self.embedder {
-                embedder.embed(query).ok()
-            } else {
-                None
-            };
-            if let Some(ref seed_emb) = seed_embedding {
-                // Find top entity nodes by embedding similarity
-                let all_node_ids: Vec<MemoryId> = db.graph().graph().node_ids().to_vec();
-                let mut entity_sims: Vec<(MemoryId, f32)> = Vec::new();
-                for nid in &all_node_ids {
-                    if let Ok(node) = db.get_memory(*nid) {
-                        // Time filter: skip nodes created after question date
-                        if let Some(ref tr) = time_range
-                            && node.created_at > tr.1
-                        {
-                            continue;
-                        }
-                        if node.tags.iter().any(|t| t.starts_with("entity_name:")) {
-                            let sim = cosine_similarity(seed_emb, &node.embedding);
-                            if sim > 0.3 {
-                                entity_sims.push((*nid, sim));
-                            }
-                        }
-                    }
-                }
-                entity_sims
-                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                entity_sims.truncate(5); // Top 5 seed entities
-
-                // BFS depth 2 with activation decay
-                let decay = 0.85f32;
-                let threshold = 0.3f32;
-                let mut visited: std::collections::HashSet<MemoryId> =
-                    std::collections::HashSet::new();
-                let mut frontier: Vec<(MemoryId, f32)> =
-                    entity_sims.iter().map(|(id, sim)| (*id, *sim)).collect();
-
-                for _depth in 0..2 {
-                    let mut next_frontier: Vec<(MemoryId, f32)> = Vec::new();
-                    for (nid, activation) in &frontier {
-                        if !visited.insert(*nid) {
-                            continue;
-                        }
-                        let propagated = activation * decay;
-                        if propagated < threshold {
-                            continue;
-                        }
-                        activation_hits.push((*nid, *activation));
-
-                        let neighbors = db.graph().graph().outgoing(*nid);
-                        for (target, _data) in neighbors {
-                            if !visited.contains(&target) {
-                                next_frontier.push((target, propagated));
-                            }
-                        }
-                        let in_neighbors = db.graph().graph().incoming(*nid);
-                        for (source, _data) in in_neighbors {
-                            if !visited.contains(&source) {
-                                next_frontier.push((source, propagated));
-                            }
-                        }
-                    }
-                    frontier = next_frontier;
-                }
-
-                if debug && !activation_hits.is_empty() {
-                    eprintln!(
-                        "[search] Spreading activation found {} nodes",
-                        activation_hits.len()
-                    );
-                }
-            }
-        }
-
-        // --- Pass 6: Temporal window retrieval (for temporal queries only) ---
-        // For queries with relative time references ("X days/weeks ago", "last Saturday"),
-        // search a narrow time window around the target date to find the right event.
-        let mut temporal_window_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-        let mut temporal_target_us: Option<u64> = None; // Target date in microseconds
-
-        if is_temporal {
-            let before_us = temporal_reference.unwrap_or(0);
-
-            if before_us > 0 {
-                // Parse temporal offset from query using regex-like matching
-                let day_us: u64 = 86_400_000_000; // 1 day in microseconds
-                let week_us: u64 = 7 * day_us;
-
-                // Extract "X days/weeks/months ago" patterns
-                let mut offset_us: Option<u64> = None;
-                let words: Vec<&str> = query_lower.split_whitespace().collect();
-                for i in 0..words.len() {
-                    if let Ok(n) = words[i].parse::<u64>()
-                        && i + 1 < words.len()
-                    {
-                        let unit = words[i + 1].trim_end_matches('?');
-                        if unit.starts_with("day") {
-                            offset_us = Some(n * day_us);
-                        } else if unit.starts_with("week") {
-                            offset_us = Some(n * week_us);
-                        } else if unit.starts_with("month") {
-                            offset_us = Some(n * 30 * day_us);
-                        }
-                    }
-                }
-
-                // "last Saturday/Sunday/etc." → compute exact weekday offset from before_us
-                if offset_us.is_none() && query_lower.contains("last") {
-                    // Compute weekday of before_us (question date)
-                    // Unix epoch (1970-01-01) was a Thursday (weekday 3, where Mon=0)
-                    let question_day_num = (before_us / day_us) as i64; // days since epoch
-                    let question_weekday = ((question_day_num + 3) % 7) as u64; // Mon=0..Sun=6
-
-                    let day_targets: &[(&str, u64)] = &[
-                        ("saturday", 5),
-                        ("sunday", 6),
-                        ("monday", 0),
-                        ("tuesday", 1),
-                        ("wednesday", 2),
-                        ("thursday", 3),
-                        ("friday", 4),
-                    ];
-                    for (day_name, target_weekday) in day_targets {
-                        if query_lower.contains(day_name) {
-                            let mut days_back = (question_weekday as i64 - *target_weekday as i64)
-                                .rem_euclid(7)
-                                as u64;
-                            if days_back == 0 {
-                                days_back = 7;
-                            }
-                            offset_us = Some(days_back * day_us);
-                            if debug {
-                                eprintln!(
-                                    "[temporal] 'last {}': question_weekday={}, target={}, days_back={}",
-                                    day_name, question_weekday, target_weekday, days_back
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                // Comprehensive relative time expressions
-                if offset_us.is_none() {
-                    let time_patterns: &[(&str, u64)] = &[
-                        ("a week ago", week_us),
-                        ("one week ago", week_us),
-                        ("two weeks ago", 2 * week_us),
-                        ("three weeks ago", 3 * week_us),
-                        ("four weeks ago", 4 * week_us),
-                        ("a month ago", 30 * day_us),
-                        ("one month ago", 30 * day_us),
-                        ("two months ago", 60 * day_us),
-                        ("three months ago", 90 * day_us),
-                        ("four months ago", 120 * day_us),
-                        ("six months ago", 180 * day_us),
-                        ("a year ago", 365 * day_us),
-                        ("last week", week_us),
-                        ("last month", 30 * day_us),
-                    ];
-                    for (pattern, offset) in time_patterns {
-                        if query_lower.contains(pattern) {
-                            offset_us = Some(*offset);
-                            break;
-                        }
-                    }
-                }
-
-                // Numeric N weeks/months/days ago pattern: "5 weeks ago", "3 months ago"
-                if offset_us.is_none() {
-                    let words: Vec<&str> = query_lower.split_whitespace().collect();
-                    for i in 0..words.len().saturating_sub(2) {
-                        if words.get(i + 2) == Some(&"ago") {
-                            let unit = words[i + 1];
-                            let num: Option<u64> =
-                                words[i].parse().ok().or_else(|| match words[i] {
-                                    "one" => Some(1),
-                                    "two" => Some(2),
-                                    "three" => Some(3),
-                                    "four" => Some(4),
-                                    "five" => Some(5),
-                                    "six" => Some(6),
-                                    "seven" => Some(7),
-                                    "eight" => Some(8),
-                                    "nine" => Some(9),
-                                    "ten" => Some(10),
-                                    _ => None,
-                                });
-                            if let Some(n) = num {
-                                let multiplier = if unit.starts_with("week") {
-                                    Some(week_us)
-                                } else if unit.starts_with("month") {
-                                    Some(30 * day_us)
-                                } else if unit.starts_with("day") {
-                                    Some(day_us)
-                                } else if unit.starts_with("year") {
-                                    Some(365 * day_us)
-                                } else {
-                                    None
-                                };
-                                if let Some(mult) = multiplier {
-                                    offset_us = Some(n * mult);
-                                    if debug {
-                                        eprintln!(
-                                            "[temporal] Parsed '{} {} ago' = {} days",
-                                            n,
-                                            unit,
-                                            n * mult / day_us
-                                        );
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(off) = offset_us {
-                    let target = before_us.saturating_sub(off);
-                    temporal_target_us = Some(target);
-                    // Use tighter window (±2 days) for exact day-of-week calculations,
-                    // wider (±5 days) for approximate offsets like "3 months ago"
-                    let is_exact_day = off <= 7 * day_us; // Week or less = exact weekday math
-                    let window_margin = if is_exact_day { 2 * day_us } else { 5 * day_us };
-                    let window_start = target.saturating_sub(window_margin);
-                    let window_end = std::cmp::min(target + window_margin, before_us);
-                    let window_range = Some((window_start, window_end));
-
-                    if debug {
-                        eprintln!(
-                            "[temporal_window] target={}, window=±{} days (exact={})",
-                            target,
-                            if is_exact_day { 2 } else { 5 },
-                            is_exact_day
-                        );
-                    }
-
-                    // Semantic search within the time window
-                    let window_emb = if let Some(ref embedder) = self.embedder {
-                        embedder.embed(query).map_err(to_pyerr)?
-                    } else {
-                        hash_embedding(query, 384)
-                    };
-                    let window_hits = db
-                        .recall_hybrid_at_mode(
-                            &window_emb,
-                            Some(query),
-                            20,
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_micros() as u64,
-                            tag_refs,
-                            use_tags_or,
-                            window_range,
-                            None,
-                        )
-                        .map_err(to_pyerr)?;
-                    temporal_window_hits = window_hits;
-                    if debug {
-                        eprintln!(
-                            "[temporal_window] Found {} memories in window",
-                            temporal_window_hits.len()
-                        );
-                    }
-                }
-
-                // For ordering queries with "past X months" pattern, do a wide window search
-                if is_temporal_ordering && temporal_target_us.is_none() {
-                    // Try to extract time range for ordering ("past three months", "past two months")
-                    let mut range_months: Option<u64> = None;
-                    for i in 0..words.len() {
-                        if (words[i] == "past" || words[i] == "last") && i + 2 < words.len() {
-                            let num_word = words[i + 1];
-                            let n = match num_word {
-                                "two" | "2" => Some(2u64),
-                                "three" | "3" => Some(3),
-                                "four" | "4" => Some(4),
-                                "five" | "5" => Some(5),
-                                "six" | "6" => Some(6),
-                                _ => num_word.parse().ok(),
-                            };
-                            if let Some(months) = n
-                                && words[i + 2].starts_with("month")
-                            {
-                                range_months = Some(months);
-                            }
-                        }
-                    }
-
-                    if let Some(months) = range_months {
-                        let wide_start = before_us.saturating_sub(months * 30 * day_us);
-                        let wide_range = Some((wide_start, before_us));
-                        let wide_emb = if let Some(ref embedder) = self.embedder {
-                            embedder.embed(query).map_err(to_pyerr)?
-                        } else {
-                            hash_embedding(query, 384)
-                        };
-                        let wide_hits = db
-                            .recall_hybrid_at_mode(
-                                &wide_emb,
-                                Some(query),
-                                30,
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_micros() as u64,
-                                tag_refs,
-                                use_tags_or,
-                                wide_range,
-                                None,
-                            )
-                            .map_err(to_pyerr)?;
-                        temporal_window_hits.extend(wide_hits);
-                        if debug {
-                            eprintln!(
-                                "[temporal_window] Ordering wide search: {} months, {} hits",
-                                months,
-                                temporal_window_hits.len()
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // --- Temporal target date injection ---
-        // If we computed a temporal target (e.g., "10 days ago" → specific date),
-        // convert it to human-readable date strings and add as additional search queries.
-        // This helps BM25 find memories that mention the target date explicitly.
-        let mut temporal_date_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-        if let Some(target_us) = temporal_target_us {
-            // Convert microseconds to date components
-            let target_secs = (target_us / 1_000_000) as i64;
-            let days_since_epoch = target_secs / 86400;
-            // Simple date calculation from days since unix epoch
-            let (year, month, day) = {
-                let mut y = 1970i32;
-                let mut remaining = days_since_epoch;
-                loop {
-                    let days_in_year = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-                        366
-                    } else {
-                        365
-                    };
-                    if remaining < days_in_year {
-                        break;
-                    }
-                    remaining -= days_in_year;
-                    y += 1;
-                }
-                let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-                let days_in_months = [
-                    31,
-                    if leap { 29 } else { 28 },
-                    31,
-                    30,
-                    31,
-                    30,
-                    31,
-                    31,
-                    30,
-                    31,
-                    30,
-                    31,
-                ];
-                let mut m = 0u32;
-                for dm in days_in_months.iter() {
-                    if remaining < *dm {
-                        break;
-                    }
-                    remaining -= dm;
-                    m += 1;
-                }
-                (y, m + 1, remaining as u32 + 1)
-            };
-            let month_names = [
-                "",
-                "January",
-                "February",
-                "March",
-                "April",
-                "May",
-                "June",
-                "July",
-                "August",
-                "September",
-                "October",
-                "November",
-                "December",
-            ];
-            let month_name = month_names[month as usize];
-            // Search for memories mentioning this date in various formats
-            let date_queries = vec![
-                format!("{} {}, {}", month_name, day, year),
-                format!("{} {}", month_name, day),
-                format!("{}/{:02}/{:02}", year, month, day),
-            ];
-            if debug {
-                eprintln!(
-                    "[temporal_date_inject] Target date: {} {}, {} — searching",
-                    month_name, day, year
-                );
-            }
-            for dq in &date_queries {
-                let date_emb = if let Some(ref embedder) = self.embedder {
-                    embedder.embed(dq).map_err(to_pyerr)?
-                } else {
-                    hash_embedding(dq, 384)
-                };
-                let date_hits = db
-                    .recall_hybrid_at_mode(
-                        &date_emb,
-                        Some(dq),
-                        15,
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_micros() as u64,
-                        tag_refs,
-                        use_tags_or,
-                        None,
-                        None,
-                    )
-                    .map_err(to_pyerr)?;
-                temporal_date_hits.extend(date_hits);
-            }
-            if debug {
-                eprintln!(
-                    "[temporal_date_inject] Found {} hits for target date",
-                    temporal_date_hits.len()
-                );
-            }
-        }
-
-        // --- Pass 7: Contextual inference (multi-hop follow-up) ---
-        // For questions requiring cross-memory reasoning (who/where/what about an event),
-        // extract key entities from top results and do follow-up searches.
-        let mut contextual_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-        let is_contextual = query_lower.contains("who did")
-            || query_lower.contains("who was")
-            || query_lower.contains("who accompanied")
-            || query_lower.contains("who joined")
-            || query_lower.contains("who came")
-            || query_lower.contains("where did we")
-            || query_lower.contains("what happened")
-            || query_lower.contains("what did we do")
-            || query_lower.contains("who else")
-            || query_lower.contains("who went");
-
-        if is_contextual && !pass1_hits.is_empty() {
-            // Extract key content snippets from top-5 primary results
-            let mut context_keywords: Vec<String> = Vec::new();
-            let top_n = std::cmp::min(pass1_hits.len(), 5);
-            for (mid, _) in pass1_hits.iter().take(top_n) {
-                if let Ok(node) = db.get_memory(*mid) {
-                    // Extract proper nouns and key phrases (simple heuristic: capitalized words > 3 chars)
-                    for word in node.content.split_whitespace() {
-                        let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
-                        if clean.len() > 3
-                            && clean.chars().next().is_some_and(|c| c.is_uppercase())
-                            && ![
-                                "The", "This", "That", "With", "From", "About", "When", "What",
-                                "Where", "Which", "User", "They", "Their", "Have", "Been", "Will",
-                                "Would", "Could", "Should",
-                            ]
-                            .contains(&clean)
-                        {
-                            context_keywords.push(clean.to_string());
-                        }
-                    }
-                }
-            }
-
-            // Deduplicate and limit
-            context_keywords.sort();
-            context_keywords.dedup();
-            context_keywords.truncate(10);
-
-            if debug && !context_keywords.is_empty() {
-                eprintln!(
-                    "[contextual] Extracted keywords from top results: {:?}",
-                    context_keywords
-                );
-            }
-
-            // Build a combined follow-up query from extracted keywords
-            if !context_keywords.is_empty() {
-                let followup_query = context_keywords.join(" ");
-                let followup_emb = if let Some(ref embedder) = self.embedder {
-                    embedder.embed(&followup_query).map_err(to_pyerr)?
-                } else {
-                    hash_embedding(&followup_query, 384)
-                };
-                let followup_hits = db
-                    .recall_hybrid_at_mode(
-                        &followup_emb,
-                        Some(&followup_query),
-                        20,
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_micros() as u64,
-                        tag_refs,
-                        use_tags_or,
-                        time_range,
-                        None,
-                    )
-                    .map_err(to_pyerr)?;
-                contextual_hits = followup_hits;
-                if debug {
-                    eprintln!(
-                        "[contextual] Follow-up search found {} hits",
-                        contextual_hits.len()
-                    );
-                }
-            }
-        }
-
-        // --- Pass 8: Preference retrieval (broader search for preference queries) ---
-        // Preference questions fail when relevant memories don't match semantically.
-        // Search with preference-specific terms to find scattered preference signals.
-        let mut preference_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-        if is_preference {
-            // Extract topic from query for targeted preference mining
-            let topic_words: Vec<&str> = query_lower
-                .split_whitespace()
-                .filter(|w| {
-                    ![
-                        "can",
-                        "you",
-                        "suggest",
-                        "recommend",
-                        "a",
-                        "an",
-                        "the",
-                        "for",
-                        "my",
-                        "me",
-                        "i",
-                        "do",
-                        "any",
-                        "some",
-                        "good",
-                        "best",
-                        "upcoming",
-                        "trip",
-                        "to",
-                        "hotel",
-                        "what",
-                        "should",
-                    ]
-                    .contains(w)
-                })
-                .collect();
-            let topic = topic_words.join(" ");
-            let pref_queries = [
-                format!("{} preferences interests likes", query),
-                format!("user prefers likes enjoys {}", topic),
-                format!("user {} favorite", topic),
-                "user likes enjoys prefers favorite hobby interests".to_string(),
-            ];
-            for pq in &pref_queries {
-                let pref_emb = if let Some(ref embedder) = self.embedder {
-                    embedder.embed(pq).map_err(to_pyerr)?
-                } else {
-                    hash_embedding(pq, 384)
-                };
-                let hits = db
-                    .recall_hybrid_at_mode(
-                        &pref_emb,
-                        Some(pq),
-                        40,
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_micros() as u64,
-                        tag_refs,
-                        use_tags_or,
-                        time_range,
-                        None,
-                    )
-                    .map_err(to_pyerr)?;
-                preference_hits.extend(hits);
-            }
-            if debug {
-                eprintln!(
-                    "[preference] Broad preference search found {} hits",
-                    preference_hits.len()
-                );
-            }
-        }
-
-        // --- Pass 9: Knowledge recency retrieval (for knowledge-update queries) ---
-        // For "what is my current X", "do I still Y", "what's my latest Z" type questions,
-        // search specifically for the most recent memories about the topic.
-        let mut recency_hits: Vec<(mentedb_core::types::MemoryId, f32)> = Vec::new();
-        if is_knowledge_update {
-            // Search with the query but bias heavily towards recency
-            let recency_emb = if let Some(ref embedder) = self.embedder {
-                embedder.embed(query).map_err(to_pyerr)?
-            } else {
-                hash_embedding(query, 384)
-            };
-            // Get a large pool and then we'll sort by recency in post-processing
-            let hits = db
-                .recall_hybrid_at_mode(
-                    &recency_emb,
-                    Some(query),
-                    40,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros() as u64,
-                    tag_refs,
-                    use_tags_or,
-                    time_range,
-                    None,
-                )
-                .map_err(to_pyerr)?;
-            // Sort by created_at descending (most recent first)
-            let mut hits_with_ts: Vec<(mentedb_core::types::MemoryId, u64)> = Vec::new();
-            for (mid, _score) in &hits {
-                if let Ok(node) = db.get_memory(*mid) {
-                    hits_with_ts.push((*mid, node.created_at));
-                }
-            }
-            hits_with_ts.sort_by(|a, b| b.1.cmp(&a.1));
-            // Take top 15 most recent as high-priority results
-            for (mid, _ts) in hits_with_ts.iter().take(15) {
-                recency_hits.push((*mid, 1.0));
-            }
-            if debug {
-                eprintln!(
-                    "[knowledge-recency] Found {} recent memories for knowledge-update",
-                    recency_hits.len()
-                );
-            }
-        }
-
-        use std::collections::HashMap;
-        let rrf_k: f32 = 60.0;
-        let mut rrf_scores: HashMap<String, f32> = HashMap::new();
-
-        for (rank, (id, _)) in pass1_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.0 / (rrf_k + rank as f32);
-        }
-        for (rank, (id, _)) in pass2_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.0 / (rrf_k + rank as f32);
-        }
-        for (rank, (id, _)) in pass3_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.0 / (rrf_k + rank as f32);
-        }
-        // Pass 4 item keywords: full weight (specific countable subtypes)
-        for (rank, (id, _)) in pass4_item_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.0 / (rrf_k + rank as f32);
-        }
-        // Pass 4 broad keywords: reduced weight (noisy category terms)
-        for (rank, (id, _)) in pass4_broad_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 0.4 / (rrf_k + rank as f32);
-        }
-        // Spreading activation: graph-discovered nodes weighted by activation level
-        for (rank, (id, _activation)) in activation_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 0.6 / (rrf_k + rank as f32);
-        }
-        // Pass 4.5 categorical: high weight — direct category match bypasses embedding
-        for (rank, (id, _)) in categorical_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.5 / (rrf_k + rank as f32);
-        }
-        // Pass 6 temporal window: high weight — time-targeted retrieval
-        for (rank, (id, _)) in temporal_window_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.8 / (rrf_k + rank as f32);
-        }
-        // Pass 7 contextual inference: follow-up search for cross-memory reasoning
-        for (rank, (id, _)) in contextual_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.2 / (rrf_k + rank as f32);
-        }
-        // Pass 8 preference: broader preference-specific retrieval (boosted weight)
-        for (rank, (id, _)) in preference_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 1.5 / (rrf_k + rank as f32);
-        }
-        // Pass 9 knowledge recency: very high weight — most recent memories for knowledge-update
-        for (rank, (id, _)) in recency_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 2.0 / (rrf_k + rank as f32);
-        }
-        // Temporal date injection: high weight — BM25 matches on computed target date
-        for (rank, (id, _)) in temporal_date_hits.iter().enumerate() {
-            *rrf_scores.entry(id.to_string()).or_insert(0.0) += 2.0 / (rrf_k + rank as f32);
-        }
-
-        let mut merged: Vec<(String, f32)> = rrf_scores.into_iter().collect();
-        merged.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        // --- Recency/proximity boost for knowledge-update and temporal queries ---
-        if is_knowledge_update || is_temporal {
-            let before_us = time_range.map(|(_, b)| b).unwrap_or(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64,
-            );
-
-            for (id_str, score) in merged.iter_mut() {
-                if let Ok(mem_id) = parse_memory_id(id_str)
-                    && let Ok(node) = db.get_memory(mem_id)
-                {
-                    if is_knowledge_update {
-                        // Knowledge-update: strongly prefer most recent version of a fact
-                        // Recency score: linear from 0 (oldest) to 1 (newest)
-                        let recency = if before_us > 0 {
-                            (node.created_at as f64 / before_us as f64).min(1.0) as f32
-                        } else {
-                            0.0
-                        };
-                        // Strong boost: recency can contribute up to 0.10 to RRF score
-                        // This ensures the most recent memory about a topic outranks older ones
-                        *score += recency * 0.10;
-                    }
-
-                    // Temporal proximity: if we have a target date, boost memories near it
-                    if let Some(target) = temporal_target_us {
-                        let dist = node.created_at.abs_diff(target);
-                        let day_us: u64 = 86_400_000_000;
-                        let days_away = dist as f64 / day_us as f64;
-                        // Gaussian-like proximity: max boost at 0 days, decays to ~0 at 7 days
-                        let proximity = (-days_away * days_away / 25.0).exp() as f32;
-                        *score += proximity * 0.04;
-                    }
-                }
-            }
-            // Re-sort after boost
-            merged.sort_unstable_by(|a, b| {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            if debug {
-                eprintln!(
-                    "[proximity] Applied temporal proximity boost (target={:?})",
-                    temporal_target_us
-                );
-            }
-        }
-
-        // Counting and temporal queries need more results to ensure completeness
-        let final_k = if is_counting || is_temporal {
-            std::cmp::max(k, 120)
+        // One missing memory makes a count or an order wrong.
+        let limit = if plan.complete || plan.ordering {
+            k.max(120)
         } else {
             k
         };
-        merged.truncate(final_k);
-
-        // --- Entity graph expansion ---
-        // For entity nodes in the results, traverse PartOf edges to include
-        // related attribute memories (e.g., entity MAX → breed: Golden Retriever)
-        let mut expanded: Vec<(String, f32)> = Vec::with_capacity(merged.len() * 2);
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (id_str, score) in &merged {
-            if seen.contains(id_str) {
-                continue;
-            }
-            seen.insert(id_str.clone());
-            expanded.push((id_str.clone(), *score));
-
-            // Check if this is an entity node — if so, traverse graph
-            if let Ok(mem_id) = parse_memory_id(id_str)
-                && let Ok(node) = db.get_memory(mem_id)
-            {
-                let is_entity = node.tags.iter().any(|t| t.starts_with("entity_name:"));
-                if is_entity {
-                    // Get subgraph (depth 1) to find PartOf neighbors
-                    let (neighbor_ids, edges) = db.graph().get_context_subgraph(mem_id, 1);
-                    // Hebbian learning: strengthen traversed edges
-                    for edge in &edges {
-                        db.graph().strengthen_edge(edge.source, edge.target, 0.02);
-                    }
-                    for nid in neighbor_ids {
-                        let nid_str = nid.to_string();
-                        if !seen.contains(&nid_str) {
-                            // Time filter: skip neighbors created after question date
-                            if let Some(ref tr) = time_range
-                                && let Ok(nnode) = db.get_memory(nid)
-                                && nnode.created_at > tr.1
-                            {
-                                continue;
-                            }
-                            seen.insert(nid_str.clone());
-                            // Entity neighbors get a slightly lower score
-                            expanded.push((nid_str, score * 0.9));
-                        }
-                    }
+        search.add_entity_neighbors(limit);
+        let mut found = search.best(limit);
+        if plan.complete && !found.is_empty() {
+            let contents: Vec<String> = found
+                .iter()
+                .take(30)
+                .map(|(node, _)| {
+                    let content = &node.content;
+                    content[..content.floor_char_boundary(200)].to_string()
+                })
+                .collect();
+            let missing = or_log(
+                "looking for gaps",
+                py.detach(|| rt.block_on(question::missing_items(&llm, query, &contents))),
+            )
+            .unwrap_or_default();
+            if !missing.is_empty() {
+                for item in &missing {
+                    search.add(item, 8, 1.0, None)?;
                 }
-            }
-        }
-        // Re-sort after expansion and truncate
-        expanded
-            .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        expanded.truncate(final_k);
-
-        // --- Pass 5: Iterative gap analysis (counting queries only) ---
-        // Inspired by Iter-RetGen (2023) and IRCoT (ACL 2023): use Round 1 results
-        // to inform a targeted Round 2 retrieval. The LLM examines what was found
-        // and generates specific keywords for items that might be missing.
-        if (is_counting || is_temporal) && !expanded.is_empty() {
-            // Collect top-20 memory contents for the LLM to analyze
-            let gap_limit = std::cmp::min(expanded.len(), 30);
-            let mut found_items: Vec<String> = Vec::new();
-            for (id_str, _) in expanded.iter().take(gap_limit) {
-                if let Ok(mem_id) = parse_memory_id(id_str)
-                    && let Ok(node) = db.get_memory(mem_id)
-                {
-                    let is_entity = node.tags.iter().any(|t| t.starts_with("entity_name:"));
-                    let is_community = node.tags.iter().any(|t| t == "community_summary");
-                    if is_entity || is_community {
-                        continue;
-                    }
-                    found_items.push(node.content.clone());
-                }
-            }
-
-            if !found_items.is_empty() {
-                let items_text = found_items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        let snip = &c[..c.floor_char_boundary(std::cmp::min(c.len(), 200))];
-                        format!("[{}] {}", i, snip)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                let gap_prompt = format!(
-                    "Question: {}\n\n\
-                     Here are the top memories found so far:\n{}\n\n\
-                     Based on these results, what specific items or instances might be MISSING \
-                     that would be needed for a complete answer?\n\
-                     Return a JSON object with:\n\
-                     - \"found\": brief list of distinct items already found\n\
-                     - \"gap_keywords\": comma-separated specific search terms for items that \
-                       might exist but weren't found yet (be specific — use actual item names/types, \
-                       not categories)\n\n\
-                     If the results look complete, return empty gap_keywords.\n\
-                     Example: {{\"found\": [\"emerald earrings\", \"engagement ring\"], \
-                     \"gap_keywords\": \"necklace, bracelet, pendant, brooch, anklet\"}}",
-                    query, items_text
-                );
-                let gap_system = "You analyze search results for completeness. Identify what specific items might be missing. Return JSON only.";
-
-                match rt.block_on(http_provider.call_with_retry(&gap_prompt, gap_system)) {
-                    Ok(response) => {
-                        let cleaned = response
-                            .trim()
-                            .trim_start_matches("```json")
-                            .trim_end_matches("```")
-                            .trim();
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(cleaned) {
-                            if let Some(gap_kw) = json.get("gap_keywords").and_then(|v| v.as_str())
-                            {
-                                let gap_terms: Vec<&str> = gap_kw
-                                    .split(',')
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                                if debug {
-                                    let found = json
-                                        .get("found")
-                                        .map(|v| v.to_string())
-                                        .unwrap_or_default();
-                                    eprintln!("[pass5-gap] Found: {}", found);
-                                    eprintln!("[pass5-gap] Gap keywords: {:?}", gap_terms);
-                                }
-
-                                if !gap_terms.is_empty() {
-                                    // Round 2: search each gap keyword individually
-                                    let mut pass5_hits: Vec<(String, f32)> = Vec::new();
-                                    let k5_per = 8;
-                                    for term in &gap_terms {
-                                        let kw_emb = if let Some(ref embedder) = self.embedder {
-                                            embedder.embed(term).map_err(to_pyerr)?
-                                        } else {
-                                            hash_embedding(term, 384)
-                                        };
-                                        let hits = db
-                                            .recall_hybrid_at_mode(
-                                                &kw_emb,
-                                                Some(term),
-                                                k5_per,
-                                                std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .unwrap_or_default()
-                                                    .as_micros()
-                                                    as u64,
-                                                tag_refs,
-                                                use_tags_or,
-                                                time_range,
-                                                None,
-                                            )
-                                            .map_err(to_pyerr)?;
-                                        for (id, score) in hits {
-                                            let id_str = id.to_string();
-                                            pass5_hits.push((id_str, score));
-                                        }
-                                    }
-
-                                    if debug {
-                                        eprintln!(
-                                            "[pass5-gap] Round 2 retrieved {} hits from {} gap keywords",
-                                            pass5_hits.len(),
-                                            gap_terms.len()
-                                        );
-                                    }
-
-                                    // Merge Round 2 into expanded results with full RRF weight
-                                    // (these are targeted, high-signal searches)
-                                    let mut existing_scores: HashMap<String, f32> =
-                                        expanded.iter().map(|(id, s)| (id.clone(), *s)).collect();
-                                    for (rank, (id_str, _)) in pass5_hits.iter().enumerate() {
-                                        let rrf_contrib = 1.0 / (rrf_k + rank as f32);
-                                        *existing_scores.entry(id_str.clone()).or_insert(0.0) +=
-                                            rrf_contrib;
-                                    }
-
-                                    // Rebuild expanded from merged scores
-                                    expanded = existing_scores.into_iter().collect();
-                                    expanded.sort_unstable_by(|a, b| {
-                                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                                    });
-                                    expanded.truncate(final_k);
-                                }
-                            }
-                        } else if debug {
-                            eprintln!(
-                                "[pass5-gap] Failed to parse gap analysis response: {}",
-                                cleaned
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if debug {
-                            eprintln!("[pass5-gap] LLM call failed: {e}");
-                        }
-                    }
-                }
+                found = search.best(limit);
             }
         }
 
-        // Track the current synthesis ID to avoid filtering it out later
-        let mut current_synth_id: Option<String> = None;
-
-        // --- Cognitive re-ranking + reconstructive synthesis for counting queries ---
-        // Two-phase approach inspired by RankGPT (EMNLP 2023) and Chain-of-Noting:
-        //
-        // Phase 1 (Re-ranking): Score memories for relevance. DOES NOT modify retrieval
-        //   scores — only used to select what goes into synthesis. This avoids the
-        //   "coin flip" problem where LLM non-determinism buries relevant results.
-        //
-        // Phase 2 (Synthesis): Feed a UNION of re-ranker picks + retrieval top-K to
-        //   a synthesis LLM that produces a structured summary. This summary becomes
-        //   position [0] in the results — the reader's primary evidence.
-        //
-        // The original retrieval order is preserved for positions [1..N].
-        if !expanded.is_empty() {
-            // --- Phase 1: Score memories for synthesis selection ---
-            if debug {
-                eprintln!(
-                    "[rerank] Starting cognitive re-ranking for {} results",
-                    expanded.len()
-                );
-            }
-            let rerank_limit = std::cmp::min(expanded.len(), 30);
-            let mut memory_contents: Vec<(String, String)> = Vec::new(); // (id, content)
-            for (id_str, _score) in expanded.iter().take(rerank_limit) {
-                if let Ok(mem_id) = parse_memory_id(id_str)
-                    && let Ok(node) = db.get_memory(mem_id)
-                {
-                    // Skip entity/community/old-synthesis nodes from reranker
-                    let is_entity = node.tags.iter().any(|t| t.starts_with("entity_name:"));
-                    let is_community = node.tags.iter().any(|t| t == "community_summary");
-                    let is_old_synth = node.tags.iter().any(|t| t == "synthesis:true");
-                    if is_entity || is_community || is_old_synth {
-                        continue;
-                    }
-                    memory_contents.push((id_str.clone(), node.content.clone()));
-                }
-            }
-
-            // Collect IDs that the re-ranker considers relevant (score >= 1)
-            let mut reranker_picks: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-
-            if !memory_contents.is_empty() {
-                let mut memories_text = String::new();
-                for (i, (_id, content)) in memory_contents.iter().enumerate() {
-                    memories_text.push_str(&format!("[{}] {}\n", i, content));
-                }
-
-                let rerank_prompt = if is_counting {
-                    format!(
-                        "Question: {}\n\n\
-                         Memories:\n{}\n\
-                         This is a COUNTING question. Score each memory 0-10:\n\
-                         - 10 = directly mentions a specific item/instance that should be counted\n\
-                         - 7 = mentions a class, activity, item, or event in the relevant category\n\
-                         - 3 = tangentially related but not a countable instance\n\
-                         - 0 = clearly unrelated\n\n\
-                         IMPORTANT: Score {} memories. Any memory mentioning a specific named item \
-                         in the category being counted MUST score >= 7.\n\n\
-                         Return ONLY a JSON array of {} integer scores, e.g. [8, 2, 10, 0, ...]",
-                        query,
-                        memories_text,
-                        memory_contents.len(),
-                        memory_contents.len()
-                    )
-                } else {
-                    format!(
-                        "Question: {}\n\n\
-                         Memories:\n{}\n\
-                         Score each memory 0-10 for how relevant it is to answering the question.\n\
-                         - 10 = directly answers or provides key evidence\n\
-                         - 5 = provides useful supporting context\n\
-                         - 0 = clearly unrelated\n\n\
-                         Return ONLY a JSON array of {} integer scores, e.g. [8, 2, 10, 0, ...]",
-                        query,
-                        memories_text,
-                        memory_contents.len()
-                    )
-                };
-                let rerank_system = "You are a relevance scorer. Return ONLY a JSON array of integer scores 0-10, one score per memory in order. No explanation, no text outside the array.";
-
-                match rt.block_on(http_provider.call_text_with_retry(&rerank_prompt, rerank_system))
-                {
-                    Ok(response) => {
-                        if debug {
-                            eprintln!("[rerank] LLM response: {}", response.trim());
-                        }
-                        let trimmed = response.trim();
-                        let array_str = if let Some(start) = trimmed.find('[') {
-                            if let Some(end) = trimmed.rfind(']') {
-                                &trimmed[start..=end]
-                            } else {
-                                trimmed
-                            }
-                        } else {
-                            trimmed
-                        };
-
-                        match serde_json::from_str::<Vec<f32>>(array_str) {
-                            Ok(mut scores) => {
-                                // Pad or truncate to match memory count
-                                scores.resize(memory_contents.len(), 0.0);
-                                if debug {
-                                    eprintln!(
-                                        "[rerank] Parsed {} scores (adjusted to {}): {:?}",
-                                        scores.len(),
-                                        memory_contents.len(),
-                                        scores
-                                    );
-                                }
-                                for (i, (id, content)) in memory_contents.iter().enumerate() {
-                                    let relevance = scores.get(i).copied().unwrap_or(0.0);
-                                    let snip = {
-                                        let max = std::cmp::min(content.len(), 80);
-                                        let end = content.floor_char_boundary(max);
-                                        &content[..end]
-                                    };
-                                    if debug {
-                                        eprintln!(
-                                            "[rerank]   [{}] score={} | {}",
-                                            i, relevance, snip
-                                        );
-                                    }
-                                    if relevance >= 1.0 {
-                                        reranker_picks.insert(id.clone());
-                                    }
-                                }
-                                if debug {
-                                    eprintln!(
-                                        "[rerank] Selected {} memories for synthesis",
-                                        reranker_picks.len()
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                if debug {
-                                    eprintln!("[rerank] Failed to parse scores: {e}");
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if debug {
-                            eprintln!("[rerank] LLM call failed: {e}");
-                        }
-                    }
-                }
-            }
-
-            // --- Phase 2: Reconstructive synthesis ---
-            // Feed UNION of: (a) re-ranker picks + (b) top-K by original retrieval score.
-            // This ensures nothing is lost even if the re-ranker misscores items.
-            let retrieval_top_k = if is_temporal {
-                std::cmp::min(expanded.len(), 50)
-            } else if is_counting {
-                std::cmp::min(expanded.len(), 40)
-            } else if is_preference {
-                std::cmp::min(expanded.len(), 35)
-            } else if is_knowledge_update {
-                std::cmp::min(expanded.len(), 30)
-            } else {
-                std::cmp::min(expanded.len(), 20)
-            };
-            let mut synth_ids: Vec<String> = Vec::new();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-            // First: add all re-ranker picks (scored >= 1)
-            for (id_str, _score) in expanded.iter() {
-                if reranker_picks.contains(id_str) && seen.insert(id_str.clone()) {
-                    synth_ids.push(id_str.clone());
-                }
-            }
-            // Then: add top-K by retrieval score as safety net
-            for (id_str, _score) in expanded.iter().take(retrieval_top_k) {
-                if seen.insert(id_str.clone()) {
-                    synth_ids.push(id_str.clone());
-                }
-            }
-
-            if debug {
-                eprintln!(
-                    "[synthesis] Feeding {} memories ({} from reranker + {} from retrieval top-{})",
-                    synth_ids.len(),
-                    reranker_picks.len(),
-                    synth_ids.len() - reranker_picks.len(),
-                    retrieval_top_k
-                );
-            }
-
-            // --- Detect multi-session and question category ---
-            let mut session_set: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            for id_str in &synth_ids {
-                if let Ok(mem_id) = parse_memory_id(id_str)
-                    && let Ok(node) = db.get_memory(mem_id)
-                {
-                    for t in &node.tags {
-                        if let Some(s) = t.strip_prefix("session:") {
-                            session_set.insert(s.to_string());
-                        }
-                    }
-                }
-            }
-            let is_multi_session = session_set.len() > 3;
-
-            // Per-category evidence budget (max items to feed to reader)
-            let evidence_budget: usize = if is_multi_session {
-                40
-            } else if is_temporal {
-                50
-            } else if is_preference {
-                35
-            } else if is_knowledge_update {
-                25
-            } else {
-                20
-            };
-
-            if debug {
-                eprintln!(
-                    "[synthesis] multi_session={}, temporal={}, ku={}, budget={}",
-                    is_multi_session, is_temporal, is_knowledge_update, evidence_budget
-                );
-            }
-
-            // Build evidence with session date labels and assistant filtering
-            #[allow(dead_code)]
-            struct EvidenceItem {
-                session: String,
-                date: String,
-                content: String,
-                is_assistant_turn: bool,
-            }
-            let mut evidence_items: Vec<EvidenceItem> = Vec::new();
-            for id_str in &synth_ids {
-                if let Ok(mem_id) = parse_memory_id(id_str)
-                    && let Ok(node) = db.get_memory(mem_id)
-                {
-                    let is_entity = node.tags.iter().any(|t| t.starts_with("entity_name:"));
-                    let is_community = node.tags.iter().any(|t| t == "community_summary");
-                    if is_entity || is_community {
-                        continue;
-                    }
-
-                    let is_assistant_turn = node.tags.iter().any(|t| t == "turn:assistant");
-
-                    // For multi-session: filter out assistant turns (they drown out user facts)
-                    if is_multi_session && is_assistant_turn {
-                        continue;
-                    }
-
-                    // Time filter: skip memories created after the question date
-                    if let Some(ref tr) = time_range
-                        && node.created_at > tr.1
-                        && !node.tags.iter().any(|t| t.starts_with("date:"))
-                    {
-                        continue;
-                    }
-
-                    let session = node
-                        .tags
-                        .iter()
-                        .find_map(|t| t.strip_prefix("session:").map(|s| s.to_string()))
-                        .unwrap_or_default();
-                    let raw_date = node
-                        .tags
-                        .iter()
-                        .find_map(|t| t.strip_prefix("date:").map(|s| s.to_string()))
-                        .or_else(|| format_timestamp_date(node.created_at))
-                        .unwrap_or_default();
-                    // Suppress dates that are obviously wrong (after question date)
-                    let date = if let Some(ref tr) = time_range {
-                        if node.created_at > tr.1
-                            && !node.tags.iter().any(|t| t.starts_with("date:"))
-                        {
-                            String::new() // Don't show phantom future dates
-                        } else {
-                            raw_date
-                        }
-                    } else {
-                        raw_date
-                    };
-
-                    evidence_items.push(EvidenceItem {
-                        session,
-                        date,
-                        content: node.content.clone(),
-                        is_assistant_turn,
-                    });
-                }
-            }
-
-            // Sort chronologically for temporal/KU queries so the LLM sees events in time order
-            if is_temporal || is_knowledge_update {
-                evidence_items.sort_by(|a, b| a.date.cmp(&b.date));
-            }
-
-            // Deduplicate near-identical content (saves token budget)
-            // Two memories with >90% character overlap are likely duplicates from extraction
-            let mut deduped_items: Vec<EvidenceItem> = Vec::new();
-            for item in evidence_items {
-                let dominated = deduped_items.iter().any(|existing| {
-                    // Quick length check first
-                    let len_a = existing.content.len();
-                    let len_b = item.content.len();
-                    if len_a.abs_diff(len_b) * 10 > std::cmp::max(len_a, len_b) {
-                        return false; // Length differs by >10%, not a dupe
-                    }
-                    // Compare first 100 chars
-                    let prefix_a = &existing.content[..existing
-                        .content
-                        .floor_char_boundary(std::cmp::min(100, len_a))];
-                    let prefix_b = &item.content
-                        [..item.content.floor_char_boundary(std::cmp::min(100, len_b))];
-                    prefix_a == prefix_b
-                });
-                if !dominated {
-                    deduped_items.push(item);
-                }
-            }
-            let evidence_items = deduped_items;
-
-            if debug && evidence_items.len() < evidence_budget {
-                eprintln!(
-                    "[synthesis] Deduped to {} items (budget={})",
-                    evidence_items.len(),
-                    evidence_budget
-                );
-            }
-
-            // Apply evidence budget
-            let evidence_items: Vec<EvidenceItem> =
-                evidence_items.into_iter().take(evidence_budget).collect();
-
-            // Group by session and inject session date headers
-            let mut synth_contents: Vec<String> = Vec::new();
-            let mut current_session = String::new();
-            for item in &evidence_items {
-                if !item.session.is_empty() && item.session != current_session {
-                    current_session = item.session.clone();
-                    if !item.date.is_empty() {
-                        synth_contents.push(format!("--- [Session: {}] ---", item.date));
-                    }
-                }
-                let prefix = if !item.date.is_empty() {
-                    format!("[{}] ", item.date)
-                } else {
-                    String::new()
-                };
-                synth_contents.push(format!("{}{}", prefix, item.content));
-            }
-
-            if !synth_contents.is_empty() {
-                let evidence = synth_contents
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| format!("[{}] {}", i, c))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                // --- Graph-informed synthesis for counting queries ---
-                // Query entity nodes to build structured context: entity names, relationships, categories.
-                // If graph has entities with category/relationship data, use structured context.
-                // Otherwise fall back to flat evidence.
-                let mut graph_entities: Vec<(String, String, String)> = Vec::new(); // (name, relationship, details)
-                let mut graph_count: Option<usize> = None;
-
-                if is_counting {
-                    // Scan entity nodes in our result set for structured attributes
-                    for id_str in &synth_ids {
-                        if let Ok(mem_id) = parse_memory_id(id_str)
-                            && let Ok(node) = db.get_memory(mem_id)
-                        {
-                            let is_entity = node.tags.iter().any(|t| t.starts_with("entity_name:"));
-                            if !is_entity {
-                                continue;
-                            }
-
-                            let name = node
-                                .attributes
-                                .get("entity_name")
-                                .and_then(|v| match v {
-                                    mentedb_core::memory::AttributeValue::String(s) => {
-                                        Some(s.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or_default();
-                            let relationship = node
-                                .attributes
-                                .get("relationship")
-                                .and_then(|v| match v {
-                                    mentedb_core::memory::AttributeValue::String(s) => {
-                                        Some(s.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or_else(|| "unknown".to_string());
-                            let etype = node
-                                .attributes
-                                .get("entity_type")
-                                .and_then(|v| match v {
-                                    mentedb_core::memory::AttributeValue::String(s) => {
-                                        Some(s.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or_default();
-
-                            // Build details from other attributes
-                            let mut details = Vec::new();
-                            for (k, v) in &node.attributes {
-                                if k == "entity_name"
-                                    || k == "entity_type"
-                                    || k == "relationship"
-                                    || k == "category"
-                                    || k == "relationship_owner"
-                                {
-                                    continue;
-                                }
-                                if let mentedb_core::memory::AttributeValue::String(s) = v {
-                                    details.push(format!("{}: {}", k, s));
-                                }
-                            }
-                            let owner_info =
-                                node.attributes
-                                    .get("relationship_owner")
-                                    .and_then(|v| match v {
-                                        mentedb_core::memory::AttributeValue::String(s) => {
-                                            Some(s.clone())
-                                        }
-                                        _ => None,
-                                    });
-
-                            let detail_str = if details.is_empty() {
-                                etype
-                            } else {
-                                format!("{}, {}", etype, details.join(", "))
-                            };
-                            let rel_str = if let Some(owner) = owner_info {
-                                format!("{} ({})", relationship, owner)
-                            } else {
-                                relationship.clone()
-                            };
-
-                            if !name.is_empty() {
-                                graph_entities.push((name, rel_str, detail_str));
-                            }
-                        }
-                    }
-
-                    // Also scan the full graph for entity nodes we might have missed
-                    // by looking at entity nodes connected to found memories via PartOf edges
-                    let already_found: std::collections::HashSet<String> = graph_entities
-                        .iter()
-                        .map(|(n, _, _)| n.to_lowercase())
-                        .collect();
-                    for id_str in &synth_ids {
-                        if let Ok(mem_id) = parse_memory_id(id_str) {
-                            // Check outgoing edges for PartOf connections to entity nodes
-                            let neighbors = db.graph().graph().outgoing(mem_id);
-                            for (neighbor_id, stored_edge) in neighbors {
-                                if stored_edge.edge_type != EdgeType::PartOf {
-                                    continue;
-                                }
-                                if let Ok(neighbor_node) = db.get_memory(neighbor_id) {
-                                    let is_entity = neighbor_node
-                                        .tags
-                                        .iter()
-                                        .any(|t| t.starts_with("entity_name:"));
-                                    if !is_entity {
-                                        continue;
-                                    }
-                                    let name = neighbor_node
-                                        .attributes
-                                        .get("entity_name")
-                                        .and_then(|v| match v {
-                                            mentedb_core::memory::AttributeValue::String(s) => {
-                                                Some(s.clone())
-                                            }
-                                            _ => None,
-                                        })
-                                        .unwrap_or_default();
-                                    if name.is_empty()
-                                        || already_found.contains(&name.to_lowercase())
-                                    {
-                                        continue;
-                                    }
-                                    let relationship = neighbor_node
-                                        .attributes
-                                        .get("relationship")
-                                        .and_then(|v| match v {
-                                            mentedb_core::memory::AttributeValue::String(s) => {
-                                                Some(s.clone())
-                                            }
-                                            _ => None,
-                                        })
-                                        .unwrap_or_else(|| "unknown".to_string());
-                                    let etype = neighbor_node
-                                        .attributes
-                                        .get("entity_type")
-                                        .and_then(|v| match v {
-                                            mentedb_core::memory::AttributeValue::String(s) => {
-                                                Some(s.clone())
-                                            }
-                                            _ => None,
-                                        })
-                                        .unwrap_or_default();
-                                    graph_entities.push((name, relationship, etype));
-                                }
-                            }
-                        }
-                    }
-
-                    if !graph_entities.is_empty() {
-                        // Compute graph-based count: items where user directly owns/uses/attends
-                        let user_owned: Vec<&(String, String, String)> = graph_entities
-                            .iter()
-                            .filter(|(_, rel, _)| {
-                                let r = rel.to_lowercase();
-                                !r.contains("someone_else")
-                                    && !r.contains("considering")
-                                    && !r.contains("wants")
-                                    && !r.contains("previously")
-                                    && (r.contains("owns")
-                                        || r.contains("uses")
-                                        || r.contains("attends")
-                                        || r.contains("plays")
-                                        || r.contains("member")
-                                        || r == "unknown")
-                            })
-                            .collect();
-                        graph_count = Some(user_owned.len());
-                        if debug {
-                            eprintln!(
-                                "[graph-synthesis] Found {} entities, {} user-owned:",
-                                graph_entities.len(),
-                                user_owned.len()
-                            );
-                            for (name, rel, det) in &graph_entities {
-                                eprintln!("[graph-synthesis]   {} — {} ({})", name, rel, det);
-                            }
-                        }
-                    }
-                }
-
-                // Build the synthesis prompt — use graph structure if available
-                let synth_prompt = if let Some(count) = graph_count {
-                    // Graph-informed: structured entity list + evidence for verification
-                    let entity_list = graph_entities
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (name, rel, det))| {
-                            format!("{}. {} ({}) — {}", i + 1, name, det, rel)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    format!(
-                        "Question: {}\n\n\
-                         Entities found in memory graph:\n{}\n\n\
-                         Evidence from memory:\n{}\n\n\
-                         The graph found {} distinct entities. Using the evidence, verify and answer.\n\n\
-                         RULES:\n\
-                         - ONLY use facts from the evidence above — do not invent items\n\
-                         - Quote numbers and prices EXACTLY as stated. Add them up when the question asks for a total.\n\
-                         - Dates must come from evidence — do not confuse months\n\
-                         - If no evidence matches the question's time period, say so\n\
-                         - When counting: include every item the user HAS or USES, even occasionally\n\
-                         - When counting: exclude items belonging to others, or items only being considered/planned\n\
-                         - When in doubt about whether to include an item, INCLUDE it\n\n\
-                          TEMPORAL REASONING (for time-related questions):\n\
-                         - Evidence is sorted CHRONOLOGICALLY — earlier events appear first\n\
-                         - Extract the EXACT date for each relevant event, citing [N] for each\n\
-                         - For 'how many days/weeks/months between X and Y': find the exact date of EACH event, then COUNT step by step\n\
-                         - For 'which happened first/most recently': compare the extracted dates directly\n\
-                         - For 'how many weeks/months ago': calculate from the question's context date to the event date\n\
-                         - For ordering questions: list ALL events of the requested type found in evidence, do NOT skip any\n\
-                         - SHOW YOUR DATE MATH: state each date, compute the difference, then VERIFY your arithmetic\n\
-                         - If your calculation contradicts your stated answer, TRUST THE CALCULATION\n\
-                         - For 'last Saturday/Sunday/etc': resolve the relative day using the session dates in the evidence\n\
-                         - Each piece of evidence may come from a DIFFERENT date — do not assume they happened on the same day\n\n\
-                         - For questions about current/latest values: report the MOST RECENT value from evidence (latest date overrides earlier ones)\n\
-                         - If you see the same fact with different values at different dates, use the newest one\n\n\
-                         ABSTENTION RULES:\n\
-                         - If the topic is NEVER mentioned in evidence, say 'I don't have information about [topic] in our conversations'\n\
-                         - Absence of evidence is NOT evidence of zero — do NOT say 'Total: 0' if the topic simply wasn't discussed\n\
-                         - 'Planning to' or 'thinking about' acquiring X does NOT mean they have X\n\
-                         - If evidence mentions someone ELSE doing X, that does NOT answer whether the USER did X\n\
-                         - For ordering/sequence questions: if you can find dates for all items, you CAN answer even if uncertain about other things\n\n\
-                         PREFERENCE / RECOMMENDATION QUESTIONS:\n\
-                         - For 'suggest/recommend' questions: use the user's stated preferences, interests, and habits from evidence to give a personalized answer\n\
-                         - Do NOT abstain on recommendation questions — instead use whatever preferences and context you find in evidence\n\
-                         - Combine multiple preference signals (e.g., likes outdoor activities + prefers mornings → suggest morning hike)\n\n\
-                         List each item with a citation [N] to the evidence entry that supports it, then state the total.",
-                        query, entity_list, evidence, count
-                    )
-                } else {
-                    // Fallback: flat evidence (no graph structure available)
-                    // Build temporal context header if we have temporal info
-                    let temporal_context = if let Some(ref_us) =
-                        temporal_reference.filter(|_| is_temporal)
-                    {
-                        let ref_secs = (ref_us / 1_000_000) as i64;
-                        let ref_days = ref_secs / 86400;
-                        let (ry, rm, rd) = {
-                            let mut y = 1970i32;
-                            let mut remaining = ref_days;
-                            loop {
-                                let diy = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-                                    366
-                                } else {
-                                    365
-                                };
-                                if remaining < diy {
-                                    break;
-                                }
-                                remaining -= diy;
-                                y += 1;
-                            }
-                            let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-                            let dim = [
-                                31,
-                                if leap { 29 } else { 28 },
-                                31,
-                                30,
-                                31,
-                                30,
-                                31,
-                                31,
-                                30,
-                                31,
-                                30,
-                                31,
-                            ];
-                            let mut m = 0u32;
-                            for d in dim.iter() {
-                                if remaining < *d {
-                                    break;
-                                }
-                                remaining -= d;
-                                m += 1;
-                            }
-                            (y, m + 1, remaining as u32 + 1)
-                        };
-                        let month_names = [
-                            "",
-                            "January",
-                            "February",
-                            "March",
-                            "April",
-                            "May",
-                            "June",
-                            "July",
-                            "August",
-                            "September",
-                            "October",
-                            "November",
-                            "December",
-                        ];
-                        let mut ctx = format!(
-                            "\n[TEMPORAL CONTEXT] The question is being asked on: {} {}, {}\n",
-                            month_names[rm as usize], rd, ry
-                        );
-                        if let Some(target) = temporal_target_us {
-                            let t_secs = (target / 1_000_000) as i64;
-                            let t_days = t_secs / 86400;
-                            let (ty, tm, td) = {
-                                let mut y = 1970i32;
-                                let mut remaining = t_days;
-                                loop {
-                                    let diy = if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-                                        366
-                                    } else {
-                                        365
-                                    };
-                                    if remaining < diy {
-                                        break;
-                                    }
-                                    remaining -= diy;
-                                    y += 1;
-                                }
-                                let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-                                let dim = [
-                                    31,
-                                    if leap { 29 } else { 28 },
-                                    31,
-                                    30,
-                                    31,
-                                    30,
-                                    31,
-                                    31,
-                                    30,
-                                    31,
-                                    30,
-                                    31,
-                                ];
-                                let mut m = 0u32;
-                                for d in dim.iter() {
-                                    if remaining < *d {
-                                        break;
-                                    }
-                                    remaining -= d;
-                                    m += 1;
-                                }
-                                (y, m + 1, remaining as u32 + 1)
-                            };
-                            ctx.push_str(&format!("[COMPUTED TARGET DATE] The referenced time resolves to: {} {}, {}\n", month_names[tm as usize], td, ty));
-                        }
-                        ctx
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "Question: {}\n{}\n\
-                         Evidence from memory:\n{}\n\n\
-                         Answer the question using ONLY the evidence above.\n\n\
-                         RULES:\n\
-                         - ONLY use facts from the evidence — do not invent items\n\
-                         - Quote numbers and prices EXACTLY as stated. Add them up when the question asks for a total.\n\
-                         - Dates must come from evidence — do not confuse months\n\
-                         - If no evidence matches the question's time period, say so\n\
-                         - When counting: include every item the user HAS or USES, even occasionally\n\
-                         - When counting: exclude items belonging to others, or items only being considered/planned\n\
-                         - When in doubt about whether to include an item, INCLUDE it\n\n\
-                         TEMPORAL REASONING (for time-related questions):\n\
-                         - Evidence is sorted CHRONOLOGICALLY — earlier events appear first\n\
-                         - Extract the EXACT date for each relevant event, citing [N] for each\n\
-                         - For 'how many days/weeks/months between X and Y': find the exact date of EACH event, then COUNT step by step\n\
-                         - For 'which happened first/most recently': compare the extracted dates directly\n\
-                         - For 'how many weeks/months ago': calculate from the question's context date to the event date\n\
-                         - For ordering questions: list ALL events of the requested type found in evidence, do NOT skip any\n\
-                         - SHOW YOUR DATE MATH: state each date, compute the difference, then VERIFY your arithmetic\n\
-                         - If your calculation contradicts your stated answer, TRUST THE CALCULATION\n\
-                         - For 'last Saturday/Sunday/etc': resolve the relative day using the session dates in the evidence\n\
-                         - Each piece of evidence may come from a DIFFERENT date — do not assume they happened on the same day\n\n\
-                         KNOWLEDGE UPDATES:\n\
-                         - For questions about current/latest values: report the MOST RECENT value from evidence (latest date overrides earlier ones)\n\
-                         - If you see the same fact with different values at different dates, ALWAYS use the newest one — even if older values appear more often\n\
-                         - For 'previously vs now' questions: identify the CHANGE by finding the old value AND the new value with their dates\n\
-                         - Frequency changes (e.g., 'every week' → 'every other week'): state both the old and new frequency\n\n\
-                         DURATION AGGREGATION:\n\
-                         - For 'how many weeks/months total spent on X, Y, and Z': find the INDIVIDUAL duration for each item, then ADD them\n\
-                         - Do NOT conflate duration with time-since — 'spent 2 weeks reading' means duration=2 weeks, not when it happened\n\
-                         - State each duration separately, then sum: e.g., '2 + 4 + 2 = 8 weeks total'\n\n\
-                         ABSTENTION RULES:\n\
-                         - If the topic is NEVER mentioned in evidence, say 'I don't have information about [topic] in our conversations'\n\
-                         - Absence of evidence is NOT evidence of zero — do NOT say 'Total: 0' if the topic simply wasn't discussed\n\
-                         - 'Planning to' or 'thinking about' acquiring X does NOT mean they have X\n\
-                         - If evidence mentions someone ELSE doing X, that does NOT answer whether the USER did X\n\
-                         - For ordering/sequence questions: if you can find dates for all items, you CAN answer even if uncertain about other things\n\n\
-                         PREFERENCE / RECOMMENDATION QUESTIONS:\n\
-                         - For 'suggest/recommend' questions: use the user's stated preferences, interests, and habits from evidence to give a personalized answer\n\
-                         - Do NOT abstain on recommendation questions — instead use whatever preferences and context you find in evidence\n\
-                         - Combine multiple preference signals (e.g., likes outdoor activities + prefers mornings → suggest morning hike)\n\n\
-                         List each item with a citation [N] to the evidence entry that supports it, then state the total.",
-                        query, temporal_context, evidence
-                    )
-                };
-                let synth_system = "You recall facts from memory evidence. Be thorough — list every relevant item. When in doubt, include it. NEVER invent facts not in the evidence. Quote numbers exactly, add them up for totals. For temporal questions: use the [TEMPORAL CONTEXT] dates provided — they are pre-computed and correct. Find the date of each event in evidence, show your calculation, then answer. For knowledge-update questions: report the MOST RECENT value. For preference/recommendation questions: you MUST provide a recommendation based on user's interests and habits — NEVER abstain on these. If the topic was never discussed, say so — do not guess.";
-
-                match rt.block_on(synth_provider.call_text_with_retry(&synth_prompt, synth_system))
-                {
-                    Ok(synthesis) => {
-                        let mut final_synthesis = synthesis.trim().to_string();
-
-                        // --- Temporal date computation pass ---
-                        // For "how many days/weeks between X and Y" or "X weeks/months ago" questions,
-                        // extract dates from evidence and compute the answer in code (LLMs are bad at date math).
-                        let is_temporal_math = query_lower.contains("how many days")
-                            || query_lower.contains("how many weeks")
-                            || query_lower.contains("how many months")
-                            || query_lower.contains("how long")
-                            || (query_lower.contains("weeks ago")
-                                && query_lower.contains("how many"))
-                            || (query_lower.contains("months ago")
-                                && query_lower.contains("how many"));
-
-                        let mut temporal_math_succeeded = false;
-                        if is_temporal_math {
-                            // Ask LLM to extract dates from evidence as structured JSON
-                            let date_extract_prompt = format!(
-                                "Question: {}\n\n\
-                                 Evidence:\n{}\n\n\
-                                 Extract the specific dates mentioned in the evidence that are relevant to this question.\n\
-                                 Return a JSON object with:\n\
-                                 - \"events\": array of {{\"description\": \"...\", \"date\": \"YYYY-MM-DD\", \"evidence_idx\": N}}\n\
-                                 - \"reference_date\": the date from which to calculate (if question says 'ago', use the latest conversation date; otherwise null)\n\n\
-                                 RULES:\n\
-                                 - Extract ONLY dates explicitly stated in evidence (e.g., 'on March 15, 2023' → '2023-03-15')\n\
-                                 - If a day of week is mentioned with a session date context, resolve to the exact date\n\
-                                 - If evidence says 'last Tuesday' in a session from May 10, compute the actual date\n\
-                                 - Return ONLY valid JSON",
-                                query, evidence
-                            );
-                            let date_system = "You extract dates from evidence. Return only valid JSON with exact dates in YYYY-MM-DD format.";
-
-                            if let Ok(date_response) = rt.block_on(
-                                synth_provider
-                                    .call_text_with_retry(&date_extract_prompt, date_system),
-                            ) {
-                                let cleaned = date_response
-                                    .trim()
-                                    .trim_start_matches("```json")
-                                    .trim_end_matches("```")
-                                    .trim();
-                                if let Ok(date_json) =
-                                    serde_json::from_str::<serde_json::Value>(cleaned)
-                                    && let Some(events) =
-                                        date_json.get("events").and_then(|v| v.as_array())
-                                {
-                                    // Parse dates and compute differences
-                                    let mut parsed_dates: Vec<(String, i64)> = Vec::new(); // (description, days_since_epoch)
-                                    for event in events {
-                                        if let (Some(desc), Some(date_str)) = (
-                                            event.get("description").and_then(|v| v.as_str()),
-                                            event.get("date").and_then(|v| v.as_str()),
-                                        ) {
-                                            // Parse YYYY-MM-DD to days since epoch
-                                            let parts: Vec<&str> = date_str.split('-').collect();
-                                            if parts.len() == 3
-                                                && let (Ok(y), Ok(m), Ok(d)) = (
-                                                    parts[0].parse::<i64>(),
-                                                    parts[1].parse::<i64>(),
-                                                    parts[2].parse::<i64>(),
-                                                )
-                                            {
-                                                // Days since epoch (approximate but accurate enough for differences)
-                                                let days = (y - 1970) * 365 + (y - 1969) / 4
-                                                    - (y - 1901) / 100
-                                                    + (y - 1601) / 400
-                                                    + (367 * m - 362) / 12
-                                                    + d
-                                                    - 1
-                                                    + if m > 2 {
-                                                        if y % 4 == 0
-                                                            && (y % 100 != 0 || y % 400 == 0)
-                                                        {
-                                                            -1
-                                                        } else {
-                                                            -2
-                                                        }
-                                                    } else {
-                                                        0
-                                                    };
-                                                parsed_dates.push((desc.to_string(), days));
-                                            }
-                                        }
-                                    }
-                                    if parsed_dates.len() >= 2 {
-                                        // Compute difference between first two events
-                                        let diff_days =
-                                            (parsed_dates[1].1 - parsed_dates[0].1).unsigned_abs();
-                                        let diff_weeks = diff_days / 7;
-                                        let diff_months = diff_days / 30; // approximate
-
-                                        let computed_answer = if query_lower
-                                            .contains("how many days")
-                                        {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event 1: {}\n\
-                                                     Event 2: {}\n\
-                                                     Date arithmetic: {} days between the two events.\n\
-                                                     ANSWER: {} days.",
-                                                parsed_dates[0].0,
-                                                parsed_dates[1].0,
-                                                diff_days,
-                                                diff_days
-                                            )
-                                        } else if query_lower.contains("how many weeks") {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event 1: {}\n\
-                                                     Event 2: {}\n\
-                                                     Date arithmetic: {} days = {} weeks between the two events.\n\
-                                                     ANSWER: {} weeks.",
-                                                parsed_dates[0].0,
-                                                parsed_dates[1].0,
-                                                diff_days,
-                                                diff_weeks,
-                                                diff_weeks
-                                            )
-                                        } else if query_lower.contains("how many months")
-                                            || query_lower.contains("how long")
-                                        {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event 1: {}\n\
-                                                     Event 2: {}\n\
-                                                     Date arithmetic: {} days = approximately {} months between the two events.\n\
-                                                     ANSWER: {} months.",
-                                                parsed_dates[0].0,
-                                                parsed_dates[1].0,
-                                                diff_days,
-                                                diff_months,
-                                                diff_months
-                                            )
-                                        } else {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event 1: {}\n\
-                                                     Event 2: {}\n\
-                                                     Date arithmetic: {} days ({} weeks, ~{} months) between the two events.\n\
-                                                     ANSWER: {} days.",
-                                                parsed_dates[0].0,
-                                                parsed_dates[1].0,
-                                                diff_days,
-                                                diff_weeks,
-                                                diff_months,
-                                                diff_days
-                                            )
-                                        };
-                                        if debug {
-                                            eprintln!(
-                                                "[temporal-compute] Computed date difference: {} days between '{}' and '{}'",
-                                                diff_days, parsed_dates[0].0, parsed_dates[1].0
-                                            );
-                                        }
-                                        final_synthesis = computed_answer;
-                                        temporal_math_succeeded = true;
-                                    } else if parsed_dates.len() == 1 && query_lower.contains("ago")
-                                    {
-                                        // "How many weeks ago did X happen?"
-                                        // Compute from reference date
-                                        let event_days = parsed_dates[0].1;
-                                        let local_day_us: u64 = 86_400_000_000;
-                                        let local_before_us = temporal_reference.unwrap_or(
-                                            std::time::SystemTime::now()
-                                                .duration_since(std::time::UNIX_EPOCH)
-                                                .unwrap_or_default()
-                                                .as_micros()
-                                                as u64,
-                                        );
-                                        let ref_days = (local_before_us / local_day_us) as i64;
-                                        let diff_days = (ref_days - event_days).unsigned_abs();
-                                        let diff_weeks = diff_days / 7;
-
-                                        let diff_months = diff_days / 30;
-                                        let computed_answer = if query_lower
-                                            .contains("how many weeks")
-                                        {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event: {}\n\
-                                                     Date arithmetic: {} days = {} weeks ago from reference date.\n\
-                                                     ANSWER: {} weeks ago.",
-                                                parsed_dates[0].0,
-                                                diff_days,
-                                                diff_weeks,
-                                                diff_weeks
-                                            )
-                                        } else if query_lower.contains("how many months") {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event: {}\n\
-                                                     Date arithmetic: {} days = approximately {} months ago from reference date.\n\
-                                                     ANSWER: {} months ago.",
-                                                parsed_dates[0].0,
-                                                diff_days,
-                                                diff_months,
-                                                diff_months
-                                            )
-                                        } else if query_lower.contains("how many days") {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event: {}\n\
-                                                     Date arithmetic: {} days ago from reference date.\n\
-                                                     ANSWER: {} days ago.",
-                                                parsed_dates[0].0, diff_days, diff_days
-                                            )
-                                        } else {
-                                            format!(
-                                                "[VERIFIED COMPUTATION]\n\
-                                                     Event: {}\n\
-                                                     Date arithmetic: {} days (~{} months, ~{} weeks) ago from reference date.\n\
-                                                     ANSWER: {} days ago.",
-                                                parsed_dates[0].0,
-                                                diff_days,
-                                                diff_months,
-                                                diff_weeks,
-                                                diff_days
-                                            )
-                                        };
-                                        if debug {
-                                            eprintln!(
-                                                "[temporal-compute] Event '{}' was {} days ago",
-                                                parsed_dates[0].0, diff_days
-                                            );
-                                        }
-                                        final_synthesis = computed_answer;
-                                        temporal_math_succeeded = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        // --- Temporal ordering engine ---
-                        // For "what is the order of X from earliest to latest" questions,
-                        // extract events with dates and sort them chronologically in code.
-                        // This bypasses LLM ordering errors.
-                        if is_temporal_ordering && !temporal_math_succeeded {
-                            let ordering_prompt = format!(
-                                "Question: {}\n\n\
-                                 Evidence:\n{}\n\n\
-                                 Extract ALL events/items mentioned in the evidence that are relevant to this ordering question.\n\
-                                 Return a JSON object with:\n\
-                                 - \"events\": array of {{\"description\": \"short description of event/item\", \"date\": \"YYYY-MM-DD\"}}\n\n\
-                                 RULES:\n\
-                                 - Include EVERY relevant event mentioned in evidence\n\
-                                 - Use the session date or explicit date from evidence for each event\n\
-                                 - If exact date unknown but session context gives it, use that\n\
-                                 - Return ONLY valid JSON",
-                                query, evidence
-                            );
-                            let ordering_system = "You extract events with dates from evidence for chronological ordering. Return only valid JSON.";
-
-                            if let Ok(ordering_response) = rt.block_on(
-                                synth_provider
-                                    .call_text_with_retry(&ordering_prompt, ordering_system),
-                            ) {
-                                let cleaned = ordering_response
-                                    .trim()
-                                    .trim_start_matches("```json")
-                                    .trim_end_matches("```")
-                                    .trim();
-                                if let Ok(ordering_json) =
-                                    serde_json::from_str::<serde_json::Value>(cleaned)
-                                    && let Some(events) =
-                                        ordering_json.get("events").and_then(|v| v.as_array())
-                                {
-                                    let mut dated_events: Vec<(String, i64)> = Vec::new();
-                                    for event in events {
-                                        if let (Some(desc), Some(date_str)) = (
-                                            event.get("description").and_then(|v| v.as_str()),
-                                            event.get("date").and_then(|v| v.as_str()),
-                                        ) {
-                                            let parts: Vec<&str> = date_str.split('-').collect();
-                                            if parts.len() == 3
-                                                && let (Ok(y), Ok(m), Ok(d)) = (
-                                                    parts[0].parse::<i64>(),
-                                                    parts[1].parse::<i64>(),
-                                                    parts[2].parse::<i64>(),
-                                                )
-                                            {
-                                                let days = (y - 1970) * 365 + (y - 1969) / 4
-                                                    - (y - 1901) / 100
-                                                    + (y - 1601) / 400
-                                                    + (367 * m - 362) / 12
-                                                    + d
-                                                    - 1
-                                                    + if m > 2 {
-                                                        if y % 4 == 0
-                                                            && (y % 100 != 0 || y % 400 == 0)
-                                                        {
-                                                            -1
-                                                        } else {
-                                                            -2
-                                                        }
-                                                    } else {
-                                                        0
-                                                    };
-                                                dated_events.push((desc.to_string(), days));
-                                            }
-                                        }
-                                    }
-
-                                    if dated_events.len() >= 2 {
-                                        // Sort by date (earliest first)
-                                        dated_events.sort_by_key(|(_, d)| *d);
-
-                                        let mut ordered_list = String::new();
-                                        for (i, (desc, _)) in dated_events.iter().enumerate() {
-                                            ordered_list.push_str(&format!(
-                                                "{}. {}\n",
-                                                i + 1,
-                                                desc
-                                            ));
-                                        }
-
-                                        let computed_answer = format!(
-                                            "[VERIFIED COMPUTATION]\n\
-                                             Chronological ordering (earliest to latest):\n\
-                                             {}\n\
-                                             ANSWER: The order from earliest to latest is: {}",
-                                            ordered_list,
-                                            dated_events
-                                                .iter()
-                                                .map(|(d, _)| d.as_str())
-                                                .collect::<Vec<_>>()
-                                                .join(", then ")
-                                        );
-
-                                        if debug {
-                                            eprintln!(
-                                                "[temporal-ordering] Sorted {} events chronologically",
-                                                dated_events.len()
-                                            );
-                                        }
-                                        final_synthesis = computed_answer;
-                                        temporal_math_succeeded = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        // --- Chain-of-enumeration for SUM queries only ---
-                        // For sum/aggregation queries (money, hours, days): LLM enumerates items,
-                        // code parses amounts and sums them. This is deterministic and reliable.
-                        // We do NOT run enumeration for pure COUNT queries — the LLM enumeration
-                        // is unreliable and can override correct synthesis with wrong counts.
-                        // Skip if temporal math already computed the answer (e.g., "how many days between X and Y")
-                        let is_sum_query = query_lower.contains("how much")
-                            && (query_lower.contains("money")
-                                || query_lower.contains("spend")
-                                || query_lower.contains("spent")
-                                || query_lower.contains("cost")
-                                || query_lower.contains("paid")
-                                || query_lower.contains("save")
-                                || query_lower.contains("earn")
-                                || query_lower.contains("raised"))
-                            || (query_lower.contains("total")
-                                && (query_lower.contains("money")
-                                    || query_lower.contains("spend")
-                                    || query_lower.contains("spent")
-                                    || query_lower.contains("cost")
-                                    || query_lower.contains("hours")
-                                    || query_lower.contains("days")
-                                    || query_lower.contains("miles")
-                                    || query_lower.contains("raised")))
-                            || (query_lower.contains("how many")
-                                && (query_lower.contains("spend")
-                                    || query_lower.contains("spent"))
-                                && (query_lower.contains("hours")
-                                    || query_lower.contains("days")
-                                    || query_lower.contains("miles")));
-
-                        if is_sum_query && !temporal_math_succeeded {
-                            let enum_prompt = format!(
-                                "Question: {}\n\n\
-                                 Evidence from memory:\n{}\n\n\
-                                 List EVERY item/occurrence relevant to this question as a JSON array.\n\
-                                 IMPORTANT RULES:\n\
-                                 - ONLY include items explicitly mentioned in the evidence — never infer or invent items\n\
-                                 - Quote amounts/numbers EXACTLY as stated in evidence\n\
-                                 - If the question asks about a specific time period, only include items from that period\n\
-                                 - If the question asks about frequency (per week/month), list each OCCURRENCE separately\n\
-                                 - \"Plan to\" or \"looking to\" acquiring X does NOT mean they have X — exclude unless question asks about plans\n\
-                                 - DEDUPLICATE: if the same event/item appears in multiple evidence entries, count it ONLY ONCE\n\
-                                 - Each unique session may mention the same item — that is ONE item, not multiple\n\
-                                 - READ ALL EVIDENCE carefully — items may appear in later entries that you missed\n\
-                                 For each item, include:\n\
-                                 - \"name\": the item name (be specific)\n\
-                                 - \"qualifies\": true if it should be counted, false if not\n\
-                                 - \"reason\": cite which evidence entry [N] supports this item\n\
-                                 - \"session\": which session/date this came from (if identifiable)\n\
-                                 - \"amount\": if the question involves money, quote the EXACT amount from evidence\n\n\
-                                 Return ONLY valid JSON. Example:\n\
-                                 [{{\"name\": \"Zumba - Tuesday\", \"qualifies\": true, \"reason\": \"Evidence [3] states user attends Tuesdays\", \"session\": \"Session 2\"}}]",
-                                query, evidence
-                            );
-                            let enum_system = "You enumerate items from evidence as JSON. ONLY include items with explicit evidence support. Quote all numbers exactly. DEDUPLICATE: same item from multiple evidence entries = ONE item. Return ONLY a JSON array.";
-
-                            match rt.block_on(
-                                synth_provider.call_text_with_retry(&enum_prompt, enum_system),
-                            ) {
-                                Ok(enum_response) => {
-                                    let trimmed = enum_response.trim();
-                                    let array_str = if let Some(start) = trimmed.find('[') {
-                                        if let Some(end) = trimmed.rfind(']') {
-                                            &trimmed[start..=end]
-                                        } else {
-                                            trimmed
-                                        }
-                                    } else {
-                                        trimmed
-                                    };
-
-                                    match serde_json::from_str::<Vec<serde_json::Value>>(array_str)
-                                    {
-                                        Ok(items) => {
-                                            let qualifying: Vec<&serde_json::Value> = items
-                                                .iter()
-                                                .filter(|item| {
-                                                    item.get("qualifies")
-                                                        .and_then(|v| v.as_bool())
-                                                        .unwrap_or(false)
-                                                })
-                                                .collect();
-
-                                            // Dedup qualifying items by normalized name
-                                            // Removes duplicates where the same item appears with slightly different descriptions
-                                            let mut deduped: Vec<&serde_json::Value> = Vec::new();
-                                            let mut seen_names: Vec<String> = Vec::new();
-                                            for item in &qualifying {
-                                                let name = item
-                                                    .get("name")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .to_lowercase();
-                                                // Normalize: remove common prefixes, articles, extra whitespace
-                                                let normalized = name
-                                                    .replace("the ", "")
-                                                    .replace("a ", "")
-                                                    .replace("an ", "")
-                                                    .replace("my ", "")
-                                                    .trim()
-                                                    .to_string();
-                                                // Check for substring matches or high overlap
-                                                let is_dup = seen_names.iter().any(|existing| {
-                                                    existing.contains(&normalized)
-                                                        || normalized.contains(existing.as_str())
-                                                        || {
-                                                            // Jaccard similarity on words
-                                                            let a_words: std::collections::HashSet<
-                                                                &str,
-                                                            > = normalized
-                                                                .split_whitespace()
-                                                                .collect();
-                                                            let b_words: std::collections::HashSet<
-                                                                &str,
-                                                            > = existing
-                                                                .split_whitespace()
-                                                                .collect();
-                                                            let intersection = a_words
-                                                                .intersection(&b_words)
-                                                                .count();
-                                                            let union =
-                                                                a_words.union(&b_words).count();
-                                                            union > 0
-                                                                && (intersection as f32
-                                                                    / union as f32)
-                                                                    > 0.6
-                                                        }
-                                                });
-                                                if !is_dup && !normalized.is_empty() {
-                                                    seen_names.push(normalized);
-                                                    deduped.push(item);
-                                                } else if debug && is_dup {
-                                                    eprintln!(
-                                                        "[chain-enum-dedup] Removed duplicate: '{}'",
-                                                        name
-                                                    );
-                                                }
-                                            }
-                                            let qualifying = deduped;
-                                            let enum_count = qualifying.len();
-
-                                            if debug {
-                                                eprintln!(
-                                                    "[chain-enum] Enumerated {} items, {} qualifying:",
-                                                    items.len(),
-                                                    enum_count
-                                                );
-                                                for item in &items {
-                                                    let name = item
-                                                        .get("name")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("?");
-                                                    let q = item
-                                                        .get("qualifies")
-                                                        .and_then(|v| v.as_bool())
-                                                        .unwrap_or(false);
-                                                    let reason = item
-                                                        .get("reason")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("");
-                                                    eprintln!(
-                                                        "[chain-enum]   {} — qualifies={} ({})",
-                                                        name, q, reason
-                                                    );
-                                                }
-                                            }
-
-                                            // If enumeration found 0 items AND no items at all were extracted,
-                                            // this is likely an abstention case (topic never discussed)
-                                            if enum_count == 0 && items.is_empty() {
-                                                if debug {
-                                                    eprintln!(
-                                                        "[chain-enum] Zero items found — abstaining instead of reporting 0"
-                                                    );
-                                                }
-                                                let query_topic = query
-                                                    .to_lowercase()
-                                                    .replace("how many", "")
-                                                    .replace("how much", "")
-                                                    .replace("do i", "")
-                                                    .replace("did i", "")
-                                                    .replace("have i", "")
-                                                    .replace("?", "")
-                                                    .trim()
-                                                    .to_string();
-                                                final_synthesis = format!(
-                                                    "I don't have information about {} in our conversations.",
-                                                    if query_topic.is_empty() {
-                                                        "that topic".to_string()
-                                                    } else {
-                                                        query_topic
-                                                    }
-                                                );
-                                            } else {
-                                                // Since we only run enumeration for sum queries,
-                                                // always try to compute the sum
-                                                let mut total = 0.0_f64;
-                                                let mut found_any = false;
-                                                for item in &qualifying {
-                                                    if let Some(amt) =
-                                                        item.get("amount").and_then(|v| v.as_str())
-                                                    {
-                                                        let cleaned: String = amt
-                                                            .chars()
-                                                            .filter(|c| {
-                                                                c.is_ascii_digit()
-                                                                    || *c == '.'
-                                                                    || *c == '-'
-                                                            })
-                                                            .collect();
-                                                        if let Ok(val) = cleaned.parse::<f64>()
-                                                            && val > 0.0
-                                                        {
-                                                            total += val;
-                                                            found_any = true;
-                                                        }
-                                                    } else if let Some(amt) =
-                                                        item.get("amount").and_then(|v| v.as_f64())
-                                                    {
-                                                        total += amt;
-                                                        found_any = true;
-                                                    }
-                                                }
-
-                                                // Build item list with amounts
-                                                let item_list = qualifying
-                                                    .iter()
-                                                    .enumerate()
-                                                    .map(|(i, item)| {
-                                                        let name = item
-                                                            .get("name")
-                                                            .and_then(|v| v.as_str())
-                                                            .unwrap_or("unknown");
-                                                        let reason = item
-                                                            .get("reason")
-                                                            .and_then(|v| v.as_str())
-                                                            .unwrap_or("");
-                                                        let amt = item
-                                                            .get("amount")
-                                                            .and_then(|v| v.as_str())
-                                                            .unwrap_or("unknown amount");
-                                                        format!(
-                                                            "{}. {} — {} ({})",
-                                                            i + 1,
-                                                            name,
-                                                            amt,
-                                                            reason
-                                                        )
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n");
-
-                                                if found_any {
-                                                    let is_money = query_lower.contains("money")
-                                                        || query_lower.contains("spend")
-                                                        || query_lower.contains("spent")
-                                                        || query_lower.contains("cost")
-                                                        || query_lower.contains("paid")
-                                                        || query_lower.contains("save")
-                                                        || query_lower.contains("earn")
-                                                        || query_lower.contains("raised");
-                                                    let formatted_total = if is_money {
-                                                        if total == total.floor() {
-                                                            format!("${}", total as i64)
-                                                        } else {
-                                                            format!("${:.2}", total)
-                                                        }
-                                                    } else if query_lower.contains("hours") {
-                                                        format!("{} hours", total)
-                                                    } else if query_lower.contains("days") {
-                                                        format!("{} days", total)
-                                                    } else if query_lower.contains("miles") {
-                                                        format!("{} miles", total)
-                                                    } else {
-                                                        format!("{}", total)
-                                                    };
-                                                    if debug {
-                                                        eprintln!(
-                                                            "[chain-enum] SUM query: {} items, total = {}",
-                                                            enum_count, formatted_total
-                                                        );
-                                                    }
-                                                    final_synthesis = format!(
-                                                        "[VERIFIED COMPUTATION]\nBased on the evidence, the total is {}.\n\n{}\n\nTotal: {}",
-                                                        formatted_total, item_list, formatted_total
-                                                    );
-                                                }
-                                                // If no amounts found, keep original synthesis
-
-                                                if debug && let Some(gc) = graph_count {
-                                                    if gc != enum_count {
-                                                        eprintln!(
-                                                            "[dual-path] DISAGREEMENT: graph={} enum={}",
-                                                            gc, enum_count
-                                                        );
-                                                    } else {
-                                                        eprintln!(
-                                                            "[dual-path] AGREEMENT: graph={} enum={}",
-                                                            gc, enum_count
-                                                        );
-                                                    }
-                                                }
-                                            } // close the else branch of enum_count == 0 check
-                                        }
-                                        Err(e) => {
-                                            if debug {
-                                                eprintln!("[chain-enum] Failed to parse JSON: {e}");
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    if debug {
-                                        eprintln!("[chain-enum] LLM call failed: {e}");
-                                    }
-                                }
-                            }
-                        }
-
-                        if debug {
-                            eprintln!(
-                                "[synthesis] Generated: {}",
-                                &final_synthesis[..final_synthesis.floor_char_boundary(
-                                    std::cmp::min(final_synthesis.len(), 200)
-                                )]
-                            );
-                        }
-
-                        let synth_emb = if let Some(ref embedder) = self.embedder {
-                            embedder.embed(&final_synthesis).map_err(to_pyerr)?
-                        } else {
-                            hash_embedding(&final_synthesis, 384)
-                        };
-                        let mut synth_node = MemoryNode::new(
-                            AgentId::nil(),
-                            MemoryType::Semantic,
-                            final_synthesis,
-                            synth_emb,
-                        );
-                        synth_node.tags =
-                            vec!["synthesis:true".to_string(), "ephemeral:true".to_string()];
-                        let synth_id = synth_node.id;
-                        db.store(synth_node).map_err(to_pyerr)?;
-                        current_synth_id = Some(synth_id.to_string());
-
-                        // Prepend synthesis as first result — original order preserved after it
-                        let top_score = expanded.first().map(|(_, s)| *s).unwrap_or(1.0);
-                        expanded.insert(0, (synth_id.to_string(), top_score * 1.5));
-                    }
-                    Err(e) => {
-                        if debug {
-                            eprintln!("[synthesis] LLM call failed: {e}");
-                        }
-                    }
-                }
-            }
+        let mut results: Vec<SearchResult> = found.iter().map(SearchResult::from_scored).collect();
+        let evidence = dated_evidence(&found);
+        if evidence.is_empty() {
+            return Ok(results);
         }
-
-        // Filter entity nodes and old synthesis results from final results.
-        // Keep community summaries — they're unique aggregated indexes that bridge
-        // semantic gaps (e.g., "Health Device Summary" links hearing aids to health).
-        // Keep the current synthesis (just created above) but filter out old ones
-        // that would pollute evidence with potentially wrong previous answers.
-        let mut filtered_results: Vec<(String, f32)> = Vec::new();
-        for (id_str, score) in expanded {
-            if let Ok(mem_id) = parse_memory_id(&id_str)
-                && let Ok(node) = db.get_memory(mem_id)
-            {
-                let is_entity = node.tags.iter().any(|t| t.starts_with("entity_name:"));
-                let is_old_synthesis = node.tags.iter().any(|t| t == "synthesis:true")
-                    && Some(id_str.as_str()) != current_synth_id.as_deref();
-                if is_entity || is_old_synthesis {
-                    continue;
-                }
-            }
-            filtered_results.push((id_str, score));
+        let answer = or_log(
+            "answering",
+            py.detach(|| {
+                rt.block_on(question::answer_from(
+                    &answer_llm,
+                    query,
+                    &plan,
+                    &evidence,
+                    asked_at,
+                ))
+            }),
+        );
+        if let Some(answer) = answer {
+            let embedding = self.embed(&answer)?;
+            let mut node = MemoryNode::new(AgentId::nil(), MemoryType::Semantic, answer, embedding);
+            node.tags = vec![ANSWER_TAG.to_string(), "ephemeral:true".to_string()];
+            let id = node.id.to_string();
+            db.store(node).map_err(to_pyerr)?;
+            let score = results.first().map_or(1.0, |r| r.score) * 1.5;
+            results.insert(
+                0,
+                SearchResult {
+                    id,
+                    score,
+                    similarity: None,
+                },
+            );
         }
-
-        Ok(filtered_results
-            .into_iter()
-            .map(|(id, score)| SearchResult {
-                id,
-                score,
-                similarity: None,
-            })
-            .collect())
+        Ok(results)
     }
 
     /// Add a typed, weighted edge between two memories.
@@ -5566,7 +2873,7 @@ impl MenteDB {
 
         let config = build_extraction_config_from_env(provider)?;
         let http_provider = HttpExtractionProvider::new(config.clone()).map_err(to_pyerr)?;
-        let judge = mentedb_extraction::cognitive_adapter::ExtractionLlmJudge::new(http_provider);
+        let judge = ExtractionLlmJudge::new(http_provider);
         let cognitive_llm = mentedb_cognitive::CognitiveLlmService::new(judge);
 
         let rt = tokio::runtime::Runtime::new().map_err(to_pyerr)?;
@@ -5596,6 +2903,138 @@ impl MenteDB {
         d.set_item("user_model_updated", enrichment_result.user_model_updated)?;
         Ok(d.into_any().unbind())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers of search_expanded
+// ---------------------------------------------------------------------------
+
+/// Marks an answer `search_expanded` stored. Never evidence for a later one.
+const ANSWER_TAG: &str = "synthesis:true";
+
+/// Most memories an answer is written from.
+const MAX_EVIDENCE: usize = 40;
+
+/// The value, or None after noting why there is none when MENTEDB_DEBUG is set.
+fn or_log<T, E: std::fmt::Display>(step: &str, result: Result<T, E>) -> Option<T> {
+    result
+        .inspect_err(|e| {
+            if std::env::var("MENTEDB_DEBUG").is_ok() {
+                eprintln!("[search_expanded] {step} failed: {e}");
+            }
+        })
+        .ok()
+}
+
+fn is_entity(node: &MemoryNode) -> bool {
+    node.tags.iter().any(|t| t.starts_with("entity_name:"))
+}
+
+/// Several recalls whose rankings are fused by reciprocal rank.
+struct FusedSearch<'a> {
+    owner: &'a MenteDB,
+    db: &'a MenteDb,
+    tags: Option<&'a [&'a str]>,
+    tags_or: bool,
+    scores: HashMap<MemoryId, f32>,
+}
+
+impl FusedSearch<'_> {
+    /// Recall the `k` best matches of `text`, in `range` when one is given.
+    fn add(
+        &mut self,
+        text: &str,
+        k: usize,
+        weight: f32,
+        range: Option<(Timestamp, Timestamp)>,
+    ) -> PyResult<()> {
+        let embedding = self.owner.embed(text)?;
+        let hits = self
+            .db
+            .recall_hybrid_at_mode(
+                &embedding,
+                Some(text),
+                k,
+                now_us(),
+                self.tags,
+                self.tags_or,
+                range,
+                None,
+            )
+            .map_err(to_pyerr)?;
+        for (rank, (id, _)) in hits.into_iter().enumerate() {
+            *self.scores.entry(id).or_insert(0.0) += weight / (60.0 + rank as f32);
+        }
+        Ok(())
+    }
+
+    fn ranked(&self) -> Vec<(MemoryId, f32)> {
+        let mut ranked: Vec<(MemoryId, f32)> = self.scores.iter().map(|(i, s)| (*i, *s)).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
+    }
+
+    /// Bring in the memories linked to the entities among the best `limit`
+    /// matches, just below their entity.
+    fn add_entity_neighbors(&mut self, limit: usize) {
+        for (id, score) in self.ranked().into_iter().take(limit) {
+            if !self.db.get_memory(id).is_ok_and(|node| is_entity(&node)) {
+                continue;
+            }
+            let (neighbors, edges) = self.db.graph().get_context_subgraph(id, 1);
+            for edge in &edges {
+                self.db
+                    .graph()
+                    .strengthen_edge(edge.source, edge.target, 0.02);
+            }
+            for neighbor in neighbors {
+                self.scores.entry(neighbor).or_insert(score * 0.9);
+            }
+        }
+    }
+
+    /// The `limit` best memories. Entity nodes only lead to memories, and
+    /// answers of earlier searches are not memories of anything said.
+    fn best(&self, limit: usize) -> Vec<(MemoryNode, f32)> {
+        self.ranked()
+            .into_iter()
+            .filter_map(|(id, score)| Some((self.db.get_memory(id).ok()?, score)))
+            .filter(|(node, _)| !is_entity(node) && !node.tags.iter().any(|t| t == ANSWER_TAG))
+            .take(limit)
+            .collect()
+    }
+}
+
+/// The best memories as dated lines in order of time, without repeats and
+/// without summaries, which repeat what other memories say.
+fn dated_evidence(found: &[(MemoryNode, f32)]) -> Vec<String> {
+    let mut lines: Vec<(String, u64, String)> = Vec::new();
+    for (node, _) in found {
+        let tagged = |tag: &str| node.tags.iter().any(|t| t == tag);
+        if tagged("community_summary") || lines.iter().any(|(_, _, c)| *c == node.content) {
+            continue;
+        }
+        let date = node
+            .tags
+            .iter()
+            .find_map(|t| t.strip_prefix("date:").map(str::to_string))
+            .or_else(|| format_timestamp_date(node.created_at))
+            .unwrap_or_default();
+        let said_by = if tagged("turn:assistant") {
+            ", said by the assistant"
+        } else {
+            ""
+        };
+        lines.push((date + said_by, node.created_at, node.content.clone()));
+        if lines.len() == MAX_EVIDENCE {
+            break;
+        }
+    }
+    lines.sort();
+    lines
+        .into_iter()
+        .map(|(date, _, content)| format!("({date}) {content}"))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -5637,6 +3076,14 @@ impl SearchResult {
             similarity: hit.similarity,
         }
     }
+
+    fn from_scored((node, score): &(MemoryNode, f32)) -> Self {
+        Self {
+            id: node.id.to_string(),
+            score: *score,
+            similarity: None,
+        }
+    }
 }
 
 #[pymethods]
@@ -5671,27 +3118,32 @@ impl CognitionStream {
         self.inner.feed_token(token);
     }
 
-    /// Check for contradictions and other alerts against known facts.
-    /// Each fact is a (memory_id_str, fact_text) tuple.
-    fn check_alerts(&self, known_facts: Vec<(String, String)>) -> PyResult<Vec<StreamAlertPy>> {
-        let facts: Vec<(MemoryId, String)> = known_facts
+    /// Ask the LLM, in one call, which known facts the buffered text
+    /// contradicts and which it restates. Each fact is a
+    /// (memory_id_str, fact_text) tuple. Without an LLM provider, from
+    /// `provider` or MENTEDB_LLM_PROVIDER, there are no alerts.
+    #[pyo3(signature = (known_facts, provider=None))]
+    fn check_alerts(
+        &self,
+        py: Python<'_>,
+        known_facts: Vec<(String, String)>,
+        provider: Option<&str>,
+    ) -> PyResult<Vec<StreamAlertPy>> {
+        let facts = known_facts
             .into_iter()
-            .map(|(id_str, text)| {
-                let id = parse_memory_id(&id_str)?;
-                Ok((id, text))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+            .map(|(id, text)| Ok((parse_memory_id(&id)?, text)))
+            .collect::<PyResult<Vec<(MemoryId, String)>>>()?;
+        let configured = std::env::var("MENTEDB_LLM_PROVIDER").is_ok_and(|p| !p.is_empty());
+        if provider.is_none() && !configured {
+            return Ok(Vec::new());
+        }
 
-        let fact_refs: Vec<(MemoryId, String)> = facts;
-        let ref_slice: Vec<(MemoryId, String)> = fact_refs;
-        let as_refs: Vec<(MemoryId, String)> = ref_slice;
-        // CognitionStream::check_alerts takes &[(MemoryId, String)]
-        let alerts = self.inner.check_alerts(
-            &as_refs
-                .iter()
-                .map(|(id, s)| (*id, s.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let config = build_extraction_config_from_env(provider)?;
+        let judge = ExtractionLlmJudge::new(HttpExtractionProvider::new(config).map_err(to_pyerr)?);
+        let rt = tokio::runtime::Runtime::new().map_err(to_pyerr)?;
+        let alerts = py
+            .detach(|| rt.block_on(self.inner.check_alerts(&facts, judge)))
+            .map_err(to_pyerr)?;
         Ok(alerts.into_iter().map(StreamAlertPy::from_rust).collect())
     }
 

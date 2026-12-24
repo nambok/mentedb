@@ -9,9 +9,9 @@ use mentedb::MenteDb;
 use mentedb::prelude::*;
 
 use mentedb_cognitive::{
-    CognitionStream, DecisionState, InterferenceDetector, PainRegistry, PainSignal, PhantomConfig,
-    PhantomTracker, SpeculativeCache, StreamAlert, TrajectoryNode, TrajectoryTracker,
-    WriteInferenceEngine,
+    CognitionStream, DecisionState, InterferenceDetector, MockLlmJudge, PainRegistry, PainSignal,
+    PhantomConfig, PhantomTracker, SpeculativeCache, StreamAlert, TrajectoryNode,
+    TrajectoryTracker, WriteInferenceEngine,
 };
 use mentedb_consolidation::{
     ArchivalConfig, ArchivalDecision, ArchivalPipeline, DecayConfig, DecayEngine, FactExtractor,
@@ -640,8 +640,8 @@ fn test_cognitive_safety_net() {
 // Scenario 5 — Stream Cognition Live Correction
 // ---------------------------------------------------------------------------
 
-#[test]
-fn test_stream_cognition() {
+#[tokio::test]
+async fn test_stream_cognition() {
     let dir = tempdir().unwrap();
     let db = MenteDb::open(dir.path()).unwrap();
     let agent_id = AgentId::new();
@@ -675,44 +675,25 @@ fn test_stream_cognition() {
     ];
 
     let stream = CognitionStream::new(1000);
-
-    // Feed tokens simulating AI output that contradicts MySQL fact
-    let contradiction_text = "Based on your PostgreSQL database, I recommend";
-    for word in contradiction_text.split_whitespace() {
+    let text = "Based on your PostgreSQL database, your team of 5 should";
+    for word in text.split_inclusive(' ') {
         stream.feed_token(word);
-        stream.feed_token(" ");
     }
 
-    let alerts = stream.check_alerts(&known_facts);
-    let _has_contradiction = alerts
-        .iter()
-        .any(|a| matches!(a, StreamAlert::Contradiction { .. }));
-    // Stream cognition works on keyword matching — PostgreSQL vs MySQL
-    // Whether it flags depends on the implementation's threshold
-    // We verify the stream processed tokens without panicking
-
-    // Feed tokens that reinforce a known fact
-    let reinforcement_text = "your team of 5 developers should coordinate on";
-    for word in reinforcement_text.split_whitespace() {
-        stream.feed_token(word);
-        stream.feed_token(" ");
-    }
-
-    let alerts2 = stream.check_alerts(&known_facts);
-
-    // Drain buffer
-    let buffer = stream.drain_buffer();
-    assert!(!buffer.is_empty(), "Buffer should contain accumulated text");
+    let judge = MockLlmJudge::new(r#"{"contradicts": [1], "restates": [3]}"#);
+    let alerts = stream.check_alerts(&known_facts, judge).await.unwrap();
     assert!(
-        buffer.contains("PostgreSQL") || buffer.contains("team"),
-        "Buffer should contain fed tokens: {buffer}"
+        matches!(
+            &alerts[..],
+            [
+                StreamAlert::Contradiction { memory_id: against, .. },
+                StreamAlert::Reinforcement { memory_id: same },
+            ] if *against == fact_mysql.id && *same == fact_team.id
+        ),
+        "{alerts:?}"
     );
 
-    // Verify stream processed tokens
-    let total_alerts = alerts.len() + alerts2.len();
-    // Even if zero alerts, the system is functional — alert generation depends
-    // on threshold tuning. The important thing is no panics and buffer works.
-    assert!(total_alerts < usize::MAX, "Alert system operational");
+    assert_eq!(stream.drain_buffer(), text);
 
     db.close().unwrap();
 }

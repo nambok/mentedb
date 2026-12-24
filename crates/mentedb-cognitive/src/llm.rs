@@ -85,6 +85,15 @@ pub enum ContradictionVerdict {
     },
 }
 
+/// Which known facts a text contradicts and which it restates, by their number
+/// in the list the LLM was given, from 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FactCheck {
+    pub contradicts: Vec<usize>,
+    pub restates: Vec<usize>,
+}
+
 /// A group of entity references that the LLM determined refer to the same thing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityMergeGroup {
@@ -196,6 +205,18 @@ Respond with ONLY a JSON object. Examples:
 {"verdict": "compatible", "reason": "These describe different topics"}
 {"verdict": "contradicts", "reason": "Cannot prefer both PostgreSQL and MySQL as primary database"}
 {"verdict": "supersedes", "superseding_id": "<id of winner>", "reason": "Memory B reflects a more recent decision"}"#;
+
+    pub const FACT_CHECK_SYSTEM: &str = r#"You compare a text an AI agent is writing with facts stored in its long term memory.
+
+You get the numbered FACTS and the TEXT, which may stop mid sentence. Decide by meaning, not by shared words:
+
+- "contradicts": numbers of the facts that cannot be true if the text is true.
+- "restates": numbers of the facts the text says too, in any words.
+
+Leave out every other fact: one the text does not speak about, one about somebody or something else, and one the text only asks about or mentions as past, quoted or possible.
+
+Respond with ONLY a JSON object:
+{"contradicts": [], "restates": []}"#;
 
     pub const ENTITY_RESOLUTION_SYSTEM: &str = r#"You are an entity resolution system for an AI agent's long term memory.
 
@@ -315,6 +336,27 @@ impl<J: LlmJudge> CognitiveLlmService<J> {
             .complete(prompts::CONTRADICTION_SYSTEM, &user_prompt)
             .await?;
         parse_json_response::<ContradictionVerdict>(&response)
+    }
+
+    /// Say which of the known `facts` a text contradicts and which it restates,
+    /// in one call.
+    pub async fn check_facts(
+        &self,
+        text: &str,
+        facts: &[&str],
+    ) -> Result<FactCheck, LlmJudgeError> {
+        let numbered: Vec<String> = facts
+            .iter()
+            .enumerate()
+            .map(|(i, fact)| format!("{}. {fact}", i + 1))
+            .collect();
+        let user_prompt = format!("FACTS:\n{}\n\nTEXT:\n{text}", numbered.join("\n"));
+
+        let response = self
+            .judge
+            .complete(prompts::FACT_CHECK_SYSTEM, &user_prompt)
+            .await?;
+        parse_json_response::<FactCheck>(&response)
     }
 
     /// Resolve a batch of entity references into merge groups.
@@ -470,7 +512,9 @@ pub struct ClusterMember {
 // JSON parsing helper
 // ---------------------------------------------------------------------------
 
-fn parse_json_response<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, LlmJudgeError> {
+/// Read the JSON object of an LLM reply, which may be fenced or have text
+/// around it.
+pub fn parse_json_response<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, LlmJudgeError> {
     // Try direct parse first
     if let Ok(v) = serde_json::from_str::<T>(raw) {
         return Ok(v);

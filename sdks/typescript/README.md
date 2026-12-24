@@ -150,7 +150,7 @@ See [the memory tool guide](../../docs/MEMORY_TOOL.md) and
 
 | Method | Description |
 |--------|-------------|
-| `new CognitionStream(bufferSize?)` | Create a token stream monitor. |
+| `new CognitionStream(bufferSize?)` | Create a token stream buffer. |
 | `feedToken(token)` | Push a token into the ring buffer. |
 | `drainBuffer()` | Drain and return the accumulated text. |
 

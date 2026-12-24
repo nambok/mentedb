@@ -150,7 +150,8 @@ from mentedb._mentedb_python import CognitionStream, TrajectoryTracker, PainRegi
 fact_id = str(uuid.uuid4())
 stream = CognitionStream(buffer_size=500)
 stream.feed_token("The")
-stream.feed_token(" sky")
+stream.feed_token(" sky is green")
+# One call to the LLM set by MENTEDB_LLM_PROVIDER; no alerts without one
 alerts = stream.check_alerts([(fact_id, "the sky is blue")])
 
 # Trajectory tracking

@@ -4,14 +4,15 @@
 //! Run with: cargo run --example cognitive_features
 
 use mentedb_cognitive::{
-    CognitionStream, PainRegistry, PainSignal, PhantomConfig, PhantomTracker, StreamAlert,
-    TrajectoryNode, TrajectoryTracker, trajectory::DecisionState,
+    CognitionStream, MockLlmJudge, PainRegistry, PainSignal, PhantomConfig, PhantomTracker,
+    StreamAlert, TrajectoryNode, TrajectoryTracker, trajectory::DecisionState,
 };
 use mentedb_core::types::{MemoryId, Timestamp};
 
-fn main() {
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
     println!("=== Stream Cognition ===\n");
-    demonstrate_stream_cognition();
+    demonstrate_stream_cognition().await;
 
     println!("\n=== Trajectory Tracking ===\n");
     demonstrate_trajectory_tracking();
@@ -25,14 +26,13 @@ fn main() {
 
 /// Feed tokens into the cognition stream and check for alerts.
 ///
-/// Stream cognition monitors the LLM's output in real time, comparing
-/// tokens against known facts to detect contradictions, forgotten
-/// knowledge, corrections, and reinforcements.
-fn demonstrate_stream_cognition() {
+/// Stream cognition collects an LLM's output and asks a judge, itself an LLM,
+/// which known facts the text so far contradicts or restates.
+async fn demonstrate_stream_cognition() {
     let stream = CognitionStream::new(256);
 
     // Simulate an LLM generating tokens.
-    let tokens = ["The", "user", "prefers", "light", "mode", "in", "editors"];
+    let tokens = ["The", " user", " prefers", " light", " mode"];
     for token in &tokens {
         stream.feed_token(token);
     }
@@ -44,7 +44,16 @@ fn demonstrate_stream_cognition() {
         "User prefers dark mode in all editors".to_string(),
     )];
 
-    let alerts = stream.check_alerts(&known_facts);
+    // A real program passes an `ExtractionLlmJudge` with its LLM provider. This
+    // one answers without a model, naming the first fact as contradicted.
+    let judge = MockLlmJudge::new(r#"{"contradicts": [1], "restates": []}"#);
+    let alerts = match stream.check_alerts(&known_facts, judge).await {
+        Ok(alerts) => alerts,
+        Err(e) => {
+            println!("The judge failed: {e}");
+            return;
+        }
+    };
     println!("Alerts generated: {}", alerts.len());
     for alert in &alerts {
         match alert {
