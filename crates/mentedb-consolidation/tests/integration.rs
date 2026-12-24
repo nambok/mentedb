@@ -1,6 +1,6 @@
 use mentedb_consolidation::{
     ArchivalConfig, ArchivalDecision, ArchivalPipeline, ConsolidationEngine, DecayConfig,
-    DecayEngine, FactExtractor, ForgetEngine, ForgetRequest, MemoryCompressor,
+    DecayEngine, ForgetEngine, ForgetRequest, MemoryCompressor,
 };
 use mentedb_core::MemoryNode;
 use mentedb_core::memory::MemoryType;
@@ -109,25 +109,14 @@ fn test_full_pipeline() {
         assert!(!consolidated.summary.is_empty());
     }
 
-    // 4. Extract facts
-    let extractor = FactExtractor::new();
-    let mut all_facts = Vec::new();
-    for m in &memories {
-        let facts = extractor.extract_facts(m);
-        all_facts.extend(facts);
-    }
-    let deduped = extractor.deduplicate_facts(&all_facts);
-    assert!(!deduped.is_empty());
-
-    // 5. Compress memories
+    // 4. Compress memories
     let compressor = MemoryCompressor::new();
-    let compressed = compressor.compress_batch(&memories);
-    assert_eq!(compressed.len(), memories.len());
-    for c in &compressed {
-        assert!(c.compression_ratio <= 1.0 || c.compression_ratio > 0.0);
+    for m in &memories {
+        let c = compressor.compress(m, &[]);
+        assert!(c.compression_ratio > 0.0 && c.compression_ratio <= 1.0);
     }
 
-    // 6. Evaluate archival
+    // 5. Evaluate archival
     let pipeline = ArchivalPipeline::new(ArchivalConfig {
         remove_episodic: true,
         ..Default::default()
@@ -141,7 +130,7 @@ fn test_full_pipeline() {
             || *weather_decision == ArchivalDecision::Delete
     );
 
-    // 7. Plan forget
+    // 6. Plan forget
     let forget_engine = ForgetEngine::new();
     let edges = vec![(memories[0].id, memories[1].id)];
     let request = ForgetRequest {

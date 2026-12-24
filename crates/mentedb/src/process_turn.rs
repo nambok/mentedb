@@ -9,21 +9,20 @@
 //! 2. Check pain signals
 //! 3. Store what the user said and what the assistant answered as two
 //!    memories (with write inference)
-//! 4. Detect actions, proactive recall, corrections, sentiment
-//! 5. Detect phantoms + stream contradiction check
-//! 6. Update trajectory + ghost memories
-//! 7. Update speculative cache
-//! 8. Extract facts + link edges
-//! 9. Auto-maintenance (decay / archival / consolidation on intervals)
+//! 4. Note known names the context says nothing about
+//! 5. Update trajectory
+//! 6. Update speculative cache
+//! 7. Auto-maintenance (decay / archival / consolidation on intervals)
+//!
+//! Nothing here guesses what a text means from the words in it. Facts,
+//! corrections and contradictions are read by an LLM.
 //!
 //! LLM-powered features (entity resolution, topic canonicalization,
 //! contradiction verification, memory extraction) are **not** included
 //! here — they are client-specific and should be layered on top of the
 //! `ProcessTurnResult` by the caller.
 
-use mentedb_cognitive::stream::StreamAlert;
 use mentedb_cognitive::trajectory::{DecisionState, TrajectoryNode};
-use mentedb_consolidation::FactExtractor;
 use mentedb_context::{DeltaTracker, ScoredMemory};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::MemoryType;
@@ -37,6 +36,7 @@ use crate::MenteDb;
 use crate::hosting::HybridOptions;
 use crate::injection::OmittedPin;
 use crate::intentions::IntentionScope;
+use crate::opening::OpeningScope;
 use crate::recall::RecallRequest;
 
 /// Matches recalled for one turn, beside pinned memories.
@@ -51,6 +51,14 @@ struct TurnContext {
     omitted_pins: Vec<OmittedPin>,
     abstained: bool,
     cache_hit: bool,
+}
+
+/// What write inference did for one stored memory.
+#[derive(Default)]
+struct TurnInference {
+    applied: u32,
+    contradictions: usize,
+    links: Vec<MemoryEdge>,
 }
 
 /// Input for a single conversation turn.
@@ -76,28 +84,12 @@ pub struct ProcessTurnInput {
     pub session_id: Option<String>,
 }
 
-/// A detected action from the conversation.
-#[derive(Debug, Clone)]
-pub struct DetectedAction {
-    pub action_type: String,
-    pub detail: String,
-}
-
 /// A pain warning matched against the current context.
 #[derive(Debug, Clone)]
 pub struct PainWarning {
     pub signal_id: MemoryId,
     pub intensity: f32,
     pub description: String,
-}
-
-/// A proactively recalled memory relevant to detected actions.
-#[derive(Debug, Clone)]
-pub struct ProactiveRecall {
-    pub memory_id: MemoryId,
-    pub content: String,
-    pub relevance: f32,
-    pub action_type: String,
 }
 
 /// Result of processing a conversation turn.
@@ -117,23 +109,13 @@ pub struct ProcessTurnResult {
     pub cache_hit: bool,
     /// Number of write-inference actions applied.
     pub inference_actions: u32,
-    /// Detected actions in the conversation.
-    pub detected_actions: Vec<DetectedAction>,
-    /// Proactively recalled memories.
-    pub proactive_recalls: Vec<ProactiveRecall>,
-    /// Auto-correction memory ID if a correction was detected.
-    pub correction_id: Option<MemoryId>,
-    /// Sentiment score (-1.0 to 1.0).
-    pub sentiment: f32,
     /// Number of phantom (knowledge gap) entities detected.
     pub phantom_count: usize,
-    /// Number of stream contradictions detected.
+    /// Number of contradictions found while storing the turn.
     pub contradiction_count: usize,
     /// Predicted next topics from trajectory analysis.
     pub predicted_topics: Vec<String>,
-    /// Number of facts extracted and linked.
-    pub facts_extracted: usize,
-    /// Number of edges created from fact extraction.
+    /// Number of links made to related memories.
     pub edges_created: u32,
     /// Whether enrichment is pending (caller should invoke enrichment pipeline).
     pub enrichment_pending: bool,
@@ -177,23 +159,13 @@ pub struct IngestTurnResult {
     pub episodic_id: Option<MemoryId>,
     /// Number of write-inference actions applied.
     pub inference_actions: u32,
-    /// Detected actions in the conversation.
-    pub detected_actions: Vec<DetectedAction>,
-    /// Proactively recalled memories.
-    pub proactive_recalls: Vec<ProactiveRecall>,
-    /// Auto-correction memory ID if a correction was detected.
-    pub correction_id: Option<MemoryId>,
-    /// Sentiment score (-1.0 to 1.0).
-    pub sentiment: f32,
     /// Number of phantom (knowledge gap) entities detected.
     pub phantom_count: usize,
-    /// Number of stream contradictions detected.
+    /// Number of contradictions found while storing the turn.
     pub contradiction_count: usize,
     /// Predicted next topics from trajectory analysis.
     pub predicted_topics: Vec<String>,
-    /// Number of facts extracted and linked.
-    pub facts_extracted: usize,
-    /// Number of edges created from fact extraction.
+    /// Number of links made to related memories.
     pub edges_created: u32,
     /// Whether enrichment is pending (caller should invoke enrichment pipeline).
     pub enrichment_pending: bool,
@@ -209,105 +181,15 @@ fn compose_turn_result(recall: RecallContextResult, ingest: IngestTurnResult) ->
         pain_warnings: recall.pain_warnings,
         cache_hit: recall.cache_hit,
         inference_actions: ingest.inference_actions,
-        detected_actions: ingest.detected_actions,
-        proactive_recalls: ingest.proactive_recalls,
-        correction_id: ingest.correction_id,
-        sentiment: ingest.sentiment,
         phantom_count: ingest.phantom_count,
         contradiction_count: ingest.contradiction_count,
         predicted_topics: ingest.predicted_topics,
-        facts_extracted: ingest.facts_extracted,
         edges_created: ingest.edges_created,
         enrichment_pending: ingest.enrichment_pending,
         delta_added: recall.delta_added,
         delta_removed: recall.delta_removed,
     }
 }
-
-// ── Action detection keywords ──
-
-const ACTION_KEYWORDS: &[(&str, &str)] = &[
-    ("deploy", "deployment"),
-    ("release", "release"),
-    ("migrate", "migration"),
-    ("refactor", "refactoring"),
-    ("debug", "debugging"),
-    ("install", "installation"),
-    ("configure", "configuration"),
-    ("test", "testing"),
-    ("build", "building"),
-    ("commit", "version_control"),
-    ("merge", "version_control"),
-    ("review", "code_review"),
-];
-
-// ── Correction indicators ──
-
-const CORRECTION_INDICATORS: &[&str] = &[
-    "actually",
-    "correction",
-    "i was wrong",
-    "that's not right",
-    "let me correct",
-    "i meant",
-    "not quite",
-    "to clarify",
-    "i misspoke",
-    "update:",
-    "scratch that",
-];
-
-// ── Speculation indicators (for ghost memories) ──
-
-const SPECULATION_INDICATORS: &[&str] = &[
-    "might be",
-    "probably",
-    "seems like",
-    "i think",
-    "looks like",
-    "considering",
-    "planning to",
-    "thinking about",
-    "maybe",
-];
-
-// ── Sentiment keywords ──
-
-const POSITIVE_WORDS: &[&str] = &[
-    "great",
-    "excellent",
-    "perfect",
-    "thanks",
-    "awesome",
-    "love",
-    "good",
-    "nice",
-    "wonderful",
-    "fantastic",
-    "helpful",
-    "amazing",
-    "brilliant",
-    "works",
-    "solved",
-];
-
-const NEGATIVE_WORDS: &[&str] = &[
-    "bad",
-    "terrible",
-    "awful",
-    "hate",
-    "wrong",
-    "broken",
-    "fail",
-    "error",
-    "bug",
-    "frustrating",
-    "annoying",
-    "useless",
-    "horrible",
-    "worst",
-    "disappointed",
-];
 
 impl MenteDb {
     /// Process a single conversation turn through the full cognitive pipeline.
@@ -317,11 +199,9 @@ impl MenteDb {
     /// - Context retrieval (hybrid search plus pinned memories)
     /// - Pain signal checking
     /// - Episodic memory storage (with automatic write inference)
-    /// - Action detection, proactive recall, corrections, sentiment
-    /// - Phantom detection + stream contradiction checking
-    /// - Trajectory tracking + ghost memory creation
+    /// - Known names the context says nothing about
+    /// - Trajectory tracking
     /// - Speculative cache pre-assembly
-    /// - Fact extraction + edge linking
     /// - Auto-maintenance (decay / archival / consolidation)
     ///
     /// LLM-powered features (entity resolution, topic canonicalization,
@@ -369,12 +249,17 @@ impl MenteDb {
             &query_embedding,
             input.agent_id.map(AgentId),
             input.user_id.map(UserId),
+            input.session_id.as_deref(),
             bounded_pins,
         )?;
         let current_ids: Vec<MemoryId> = found.context.iter().map(|sm| sm.memory.id).collect();
 
         // §2: Pain signals
-        let pain_warnings = self.check_pain_signals(&input.user_message);
+        let pain_warnings = self.check_pain_signals(
+            &input.user_message,
+            input.agent_id.map(AgentId),
+            input.user_id.map(UserId),
+        );
 
         // §2b: Delta tracking
         let delta = delta_tracker.compute_delta(&current_ids, &delta_tracker.last_served.clone());
@@ -416,79 +301,52 @@ impl MenteDb {
         let episodic_id = stored_ids.first().copied();
 
         // Scope internal recalls to the turn's owner on BOTH axes so cross-owner
-        // inference, fact linking, and proactive recall cannot surface or link
+        // inference and linking cannot surface or link
         // another user's or agent's private memories. None on an axis preserves
         // global behavior for that axis.
         let scope_agent = input.agent_id.map(AgentId);
         let scope_user = input.user_id.map(UserId);
 
-        // §4 and §5: Write inference on each stored memory, then extract facts
-        // and link edges
+        // §4: Write inference on each stored memory, with its links
         let mut inference_actions = 0;
-        let (mut facts_extracted, mut edges_created) = (0, 0);
+        let mut contradiction_count = 0;
         let mut links = Vec::new();
         for id in &stored_ids {
-            let (applied, inferred) =
-                self.run_explicit_write_inference(*id, scope_agent, scope_user)?;
-            inference_actions += applied;
-            links.extend(inferred);
-            let (facts, edges) = self.facts_and_links(*id, scope_agent, scope_user)?;
-            facts_extracted += facts;
-            edges_created += edges.len() as u32;
-            links.extend(edges);
+            let inferred = self.run_explicit_write_inference(*id, scope_agent, scope_user)?;
+            inference_actions += inferred.applied;
+            contradiction_count += inferred.contradictions;
+            links.extend(inferred.links);
         }
+        let edges_created = links.len() as u32;
         self.add_inferred_links(&links);
 
-        // §6: Detect actions
-        let combined_text = format!("{} {}", input.user_message, assistant_resp);
-        let detected_actions = detect_actions(&combined_text);
+        // §5: Known names the context says nothing about
+        let known: Vec<String> = context
+            .iter()
+            .flat_map(|sm| sm.memory.content.split_whitespace())
+            .map(str::to_lowercase)
+            .collect();
+        let phantom_count = self
+            .detect_phantoms(&conversation, &known, input.turn_id)
+            .len();
 
-        // §7: Proactive recall
-        let proactive_recalls =
-            self.proactive_recall(&detected_actions, scope_agent, scope_user)?;
+        // §6: Trajectory
+        let predicted_topics =
+            self.update_trajectory(input, agent_id, user_id, stored_ids.is_empty())?;
 
-        // §8: Auto-detect corrections (tags the episodic turn, never mints a node)
-        let correction_id = self.auto_detect_correction(&input.user_message, episodic_id)?;
-
-        // §9: Sentiment analysis
-        let sentiment = analyze_sentiment(&input.user_message);
-
-        // §10: Phantom detection + stream contradiction check
-        let (phantom_count, contradiction_count) = self.detect_phantoms_and_check_stream(
-            &conversation,
-            assistant_resp,
-            context,
-            input.turn_id,
-        );
-
-        // §11: Trajectory + ghost memories
-        let predicted_topics = self.update_trajectory(
-            input,
-            agent_id,
-            user_id,
-            &stored_ids,
-            &detected_actions,
-            &combined_text,
-        )?;
-
-        // §12: Speculative cache pre-assembly
+        // §7: Speculative cache pre-assembly
         self.update_speculative_cache_from_predictions(&predicted_topics, scope_agent, scope_user);
 
-        // §13: Auto-maintenance
+        // §8: Auto-maintenance
         self.maybe_run_maintenance(input.turn_id);
 
         Ok(IngestTurnResult {
             stored_ids,
             episodic_id,
             inference_actions,
-            detected_actions,
-            proactive_recalls,
-            correction_id,
-            sentiment,
             phantom_count,
             contradiction_count,
             predicted_topics,
-            facts_extracted,
             edges_created,
             enrichment_pending: self.needs_enrichment(),
         })
@@ -502,6 +360,7 @@ impl MenteDb {
         query_embedding: &[f32],
         agent: Option<AgentId>,
         user: Option<UserId>,
+        session: Option<&str>,
         bounded_pins: bool,
     ) -> crate::MenteResult<TurnContext> {
         // What the cache expected for this topic joins the search as extra
@@ -576,6 +435,23 @@ impl MenteDb {
                 score: PINNED_CONTEXT_SCORE,
             });
         }
+        // And what a new session opens with.
+        let opening = self.opening(&OpeningScope {
+            agent,
+            user,
+            session,
+            excluded: &pinned,
+        });
+        for memory in opening.last_work.into_iter().chain(opening.about_user) {
+            woken += 1;
+            context.retain(|m| m.memory.id != memory.id);
+            context.push(ScoredMemory {
+                memory,
+                score: PINNED_CONTEXT_SCORE,
+            });
+        }
+        // Examples a standing rule is found by were never said by anybody.
+        context.retain(|m| !m.memory.tags.iter().any(|t| t.starts_with("mode-exemplar")));
         let pinned_ids = selection.pins.iter().map(|n| n.id).collect();
         context.extend(selection.pins.into_iter().map(|memory| ScoredMemory {
             memory,
@@ -590,7 +466,12 @@ impl MenteDb {
         })
     }
 
-    fn check_pain_signals(&self, user_message: &str) -> Vec<PainWarning> {
+    fn check_pain_signals(
+        &self,
+        user_message: &str,
+        agent: Option<AgentId>,
+        user: Option<UserId>,
+    ) -> Vec<PainWarning> {
         let context_words: Vec<String> = user_message
             .split_whitespace()
             .map(|w| w.to_lowercase())
@@ -608,7 +489,11 @@ impl MenteDb {
                             .any(|ctx| ctx.contains(&trigger.to_lowercase()))
                     })
                     .count();
-                if matched > 0 {
+                // One that came of a memory is for those who may see it.
+                let theirs = self.get_memory(s.memory_id).map_or(true, |n| {
+                    crate::agent_visible(n.agent_id, agent) && crate::user_visible(n.user_id, user)
+                });
+                if matched > 0 && theirs {
                     let relevance = matched as f32 / s.trigger_keywords.len().max(1) as f32;
                     let score = s.intensity * relevance;
                     Some((s, score))
@@ -697,20 +582,19 @@ impl MenteDb {
         self.store_turn_halves(halves)
     }
 
-    /// Returns how many actions it took and the plain links among them, for the
-    /// caller to add in one write.
+    /// Leaves the plain links for the caller to add in one write.
     fn run_explicit_write_inference(
         &self,
         id: MemoryId,
         agent: Option<AgentId>,
         user: Option<UserId>,
-    ) -> crate::MenteResult<(u32, Vec<MemoryEdge>)> {
+    ) -> crate::MenteResult<TurnInference> {
         // The turn's memory can legitimately be gone by now: paraphrase dedup
         // can skip the store, and write inference inside store can supersede
         // or forget it (a correction resolving against an earlier fact). A
         // missing target ends this step, never the whole turn.
         let Ok(target) = self.get_memory(id) else {
-            return Ok((0, Vec::new()));
+            return Ok(TurnInference::default());
         };
         // Scope to the turn's owner on BOTH axes: contradiction and dedup edges
         // must not form across users or agents. Nil owned (shared/global)
@@ -734,6 +618,7 @@ impl MenteDb {
         let actions = self.write_inference.infer_on_write(&target, &existing, &[]);
         let now = now_us();
         let mut applied = 0u32;
+        let mut contradictions = 0usize;
         let mut links = Vec::new();
 
         for action in &actions {
@@ -741,6 +626,7 @@ impl MenteDb {
                 crate::InferredAction::FlagContradiction {
                     existing: ex, new, ..
                 } => {
+                    contradictions += 1;
                     let edge = MemoryEdge {
                         source: *new,
                         target: *ex,
@@ -862,174 +748,11 @@ impl MenteDb {
                 }
             }
         }
-        Ok((applied, links))
-    }
-
-    fn facts_and_links(
-        &self,
-        id: MemoryId,
-        agent: Option<AgentId>,
-        user: Option<UserId>,
-    ) -> crate::MenteResult<(usize, Vec<MemoryEdge>)> {
-        // Same tolerance as run_explicit_write_inference: the turn's memory
-        // can have been deduped, superseded, or forgotten between store and
-        // this step; a missing target ends this step, never the whole turn.
-        let Ok(target) = self.get_memory(id) else {
-            return Ok((0, Vec::new()));
-        };
-        let extractor = FactExtractor::new();
-        let facts = extractor.extract_facts(&target);
-        if facts.is_empty() {
-            return Ok((0, Vec::new()));
-        }
-
-        // Scope to the turn's owner on BOTH axes: "related" edges must not link
-        // one user's or agent's memory to another's. Nil owned (shared/global)
-        // memories remain in scope.
-        let similar_ids = self
-            .nearest(&target.embedding, 50, agent, user)
-            .unwrap_or_default();
-        let nearby: Vec<MemoryNode> = similar_ids
-            .iter()
-            .filter_map(|(mid, _)| {
-                if *mid != id {
-                    self.get_memory(*mid).ok()
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let now = now_us();
-        let mut edges = Vec::new();
-        for fact in &facts {
-            for other in &nearby {
-                if other.content.contains(&fact.subject) || other.content.contains(&fact.object) {
-                    let edge = MemoryEdge {
-                        source: id,
-                        target: other.id,
-                        edge_type: EdgeType::Related,
-                        weight: 0.5,
-                        created_at: now,
-                        valid_from: None,
-                        valid_until: None,
-                        label: None,
-                    };
-                    edges.push(edge);
-                }
-            }
-        }
-        Ok((facts.len(), edges))
-    }
-
-    fn proactive_recall(
-        &self,
-        actions: &[DetectedAction],
-        agent: Option<AgentId>,
-        user: Option<UserId>,
-    ) -> crate::MenteResult<Vec<ProactiveRecall>> {
-        let mut recalls = Vec::new();
-        for action in actions {
-            let search_query = format!("{} {}", action.action_type, action.detail);
-            let Some(emb) = self.embed_text(&search_query)? else {
-                continue;
-            };
-            // Scope to the turn's owner on BOTH axes so proactive recall never
-            // surfaces another user's or agent's private memories (nil
-            // owned/global still pass).
-            let results = self.nearest(&emb, 3, agent, user).unwrap_or_default();
-            for (mid, score) in &results {
-                if let Ok(mem) = self.get_memory(*mid) {
-                    recalls.push(ProactiveRecall {
-                        memory_id: *mid,
-                        content: mem.content.clone(),
-                        relevance: *score,
-                        action_type: action.action_type.clone(),
-                    });
-                }
-            }
-        }
-        Ok(recalls)
-    }
-
-    /// Detect a correction signal and tag the stored episodic turn with it.
-    ///
-    /// Only the user message is scanned: correction indicators in assistant
-    /// output ("actually", "to clarify", ...) are ordinary prose, and scanning
-    /// them caused unrelated user messages to be recorded as corrections.
-    /// The signal is preserved as a tag on the episodic turn rather than a
-    /// fabricated semantic node, because a verbatim copy of the user message
-    /// is working material, not distilled knowledge; distilled correction
-    /// memories come from fact extraction.
-    fn auto_detect_correction(
-        &self,
-        user_message: &str,
-        episodic_id: Option<MemoryId>,
-    ) -> crate::MenteResult<Option<MemoryId>> {
-        let lowered = user_message.to_lowercase();
-        let is_correction = CORRECTION_INDICATORS
-            .iter()
-            .any(|ind| lowered.contains(ind));
-        if !is_correction {
-            return Ok(None);
-        }
-        let Some(eid) = episodic_id else {
-            return Ok(None);
-        };
-        let pid = {
-            let pm = self.page_map.read();
-            match pm.get(&eid) {
-                Some(p) => *p,
-                None => return Ok(None),
-            }
-        };
-        let Ok(mut node) = self.storage.load_memory(pid) else {
-            return Ok(None);
-        };
-        if !node.tags.iter().any(|t| t == "auto-correction") {
-            node.tags.push("auto-correction".to_string());
-            self.update_node(pid, &node)?;
-        }
-        Ok(Some(eid))
-    }
-
-    fn detect_phantoms_and_check_stream(
-        &self,
-        conversation: &str,
-        assistant_resp: &str,
-        context: &[ScoredMemory],
-        turn_id: u64,
-    ) -> (usize, usize) {
-        // Phantom detection
-        let known: Vec<String> = context
-            .iter()
-            .flat_map(|sm| {
-                sm.memory
-                    .content
-                    .split_whitespace()
-                    .map(|w| w.to_lowercase())
-            })
-            .collect();
-        let phantoms = self.detect_phantoms(conversation, &known, turn_id);
-        let phantom_count = phantoms.len();
-
-        // Stream contradiction check
-        let known_facts: Vec<(MemoryId, String)> = context
-            .iter()
-            .map(|sm| (sm.memory.id, sm.memory.content.clone()))
-            .collect();
-        let contradiction_count = if !known_facts.is_empty() {
-            self.feed_stream_token(assistant_resp);
-            let alerts = self.check_stream_alerts(&known_facts);
-            alerts
-                .iter()
-                .filter(|a| matches!(a, StreamAlert::Contradiction { .. }))
-                .count()
-        } else {
-            0
-        };
-
-        (phantom_count, contradiction_count)
+        Ok(TurnInference {
+            applied,
+            contradictions,
+            links,
+        })
     }
 
     fn update_trajectory(
@@ -1037,11 +760,9 @@ impl MenteDb {
         input: &ProcessTurnInput,
         agent_id: AgentId,
         user_id: UserId,
-        stored_ids: &[MemoryId],
-        detected_actions: &[DetectedAction],
-        combined_text: &str,
+        nothing_stored: bool,
     ) -> crate::MenteResult<Vec<String>> {
-        let decision_state = if stored_ids.is_empty() {
+        let decision_state = if nothing_stored {
             DecisionState::Investigating
         } else {
             DecisionState::Completed
@@ -1066,35 +787,7 @@ impl MenteDb {
             open_questions: Vec::new(),
             timestamp: now_us(),
         };
-        self.record_trajectory_turn(node);
-        let predictions = self.predict_next_topics();
-
-        // Ghost memory: store speculative content at low confidence
-        let has_speculation = SPECULATION_INDICATORS
-            .iter()
-            .any(|s| combined_text.contains(s));
-        if has_speculation && !detected_actions.is_empty() {
-            let ghost_content = format!(
-                "Unconfirmed: {}",
-                input.user_message.chars().take(300).collect::<String>()
-            );
-            if let Ok(Some(ghost_emb)) = self.embed_text(&ghost_content) {
-                let mut ghost_node =
-                    MemoryNode::new(agent_id, MemoryType::Semantic, ghost_content, ghost_emb)
-                        .with_user_id(user_id);
-                ghost_node.confidence = 0.3;
-                ghost_node.tags = vec!["ghost-memory".to_string(), "unconfirmed".to_string()];
-                // Made from this turn's stored memory, so it carries the
-                // turn's session.
-                self.stamp_derived(&mut ghost_node, stored_ids);
-                if let Some(ctx) = &input.project_context {
-                    ghost_node.tags.push(format!("scope:project:{}", ctx));
-                }
-                let _ = self.store(ghost_node);
-            }
-        }
-
-        Ok(predictions)
+        Ok(self.follow_turn(agent_id, user_id, node))
     }
 
     fn update_speculative_cache_from_predictions(
@@ -1244,48 +937,6 @@ impl MenteDb {
 }
 
 // ── Free functions ──
-
-fn detect_actions(combined_text: &str) -> Vec<DetectedAction> {
-    let lower = combined_text.to_lowercase();
-    ACTION_KEYWORDS
-        .iter()
-        .filter(|(kw, _)| lower.contains(kw))
-        .map(|(kw, action_type)| {
-            let detail = extract_sentence_containing(&lower, kw);
-            DetectedAction {
-                action_type: action_type.to_string(),
-                detail,
-            }
-        })
-        .collect()
-}
-
-fn analyze_sentiment(text: &str) -> f32 {
-    let lower = text.to_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let total = words.len().max(1) as f32;
-
-    let positive = words
-        .iter()
-        .filter(|w| POSITIVE_WORDS.iter().any(|p| w.contains(p)))
-        .count() as f32;
-    let negative = words
-        .iter()
-        .filter(|w| NEGATIVE_WORDS.iter().any(|n| w.contains(n)))
-        .count() as f32;
-
-    ((positive - negative) / total).clamp(-1.0, 1.0)
-}
-
-fn extract_sentence_containing(text: &str, keyword: &str) -> String {
-    text.split('.')
-        .find(|s| s.contains(keyword))
-        .unwrap_or(keyword)
-        .trim()
-        .chars()
-        .take(200)
-        .collect()
-}
 
 fn now_us() -> Timestamp {
     std::time::SystemTime::now()

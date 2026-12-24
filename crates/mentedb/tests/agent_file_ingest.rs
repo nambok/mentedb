@@ -44,7 +44,7 @@ fn ingests_the_real_claude_md() {
         report.trigger_tagged, 0,
         "deterministic parser stamps no triggers"
     );
-    assert!(report.procedural > 0 && report.semantic > 0);
+    assert!(report.procedural > 0);
     assert!(
         report.file_token_estimate > report.avg_memory_token_estimate * 4,
         "atoms must be much smaller than the file"

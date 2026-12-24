@@ -84,6 +84,19 @@ impl TemporalIndex {
         results
     }
 
+    /// The newest `limit` ids `keep` holds for, newest first. Loads nothing.
+    pub fn latest_where(&self, limit: usize, keep: impl Fn(MemoryId) -> bool) -> Vec<MemoryId> {
+        let inner = self.inner.read();
+        inner
+            .tree
+            .values()
+            .rev()
+            .flat_map(|ids| ids.iter().rev().copied())
+            .filter(|id| keep(*id))
+            .take(limit)
+            .collect()
+    }
+
     /// The oldest `limit` ids (ascending by timestamp) not in `skip`, beginning
     /// after `after` when given. The ascending mirror of [`Self::latest_filtered`]:
     /// walks only the in-memory index, loads nothing, and stops at `limit`, so

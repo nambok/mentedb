@@ -38,6 +38,7 @@ use mentedb_storage::PageId;
 use crate::MenteDb;
 use crate::hosting::HybridOptions;
 use crate::intentions::IntentionScope;
+use crate::opening::OpeningScope;
 use crate::recall::RecallRequest;
 use crate::use_links::InjectionOutcome;
 
@@ -237,6 +238,11 @@ pub enum SelectionReason {
     Due,
     /// Something to do later whose moment the message tells of.
     Moment,
+    /// Among the last things done, which is what the message asks for (see
+    /// [`crate::opening`]).
+    LastWork,
+    /// Among what is known about the user, which is what the message asks for.
+    AboutUser,
 }
 
 impl SelectionReason {
@@ -249,6 +255,8 @@ impl SelectionReason {
             Self::Situation => "situation",
             Self::Due => "due",
             Self::Moment => "moment",
+            Self::LastWork => "last_work",
+            Self::AboutUser => "about_user",
         }
     }
 }
@@ -1027,6 +1035,29 @@ impl MenteDb {
                     None => SelectionReason::Due,
                 },
             });
+        }
+        // A new session opens with the latest work and what matters most.
+        let mut held = excluded.clone();
+        held.extend(result.iter().map(|c| c.node.id));
+        let opening = self.opening(&OpeningScope {
+            agent: query.agent_id,
+            user: query.user_id,
+            session: query.session_id,
+            excluded: &held,
+        });
+        for (nodes, reason) in [
+            (opening.last_work, SelectionReason::LastWork),
+            (opening.about_user, SelectionReason::AboutUser),
+        ] {
+            for node in nodes {
+                woken += 1;
+                selected.retain(|c| c.node.id != node.id);
+                result.push(InjectionCandidate {
+                    node,
+                    score: 1.0,
+                    reason,
+                });
+            }
         }
         let abstained = abstained && woken == 0;
 

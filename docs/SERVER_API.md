@@ -160,8 +160,8 @@ the server refuse to start without one. See
 [Tokens and scopes](./SELF_HOSTING.md#tokens-and-scopes) for setup.
 
 With auth on, send `Authorization: Bearer <token>`. These paths need no token:
-`/v1/health`, `/v1/live`, `/v1/ready`, `/v1/auth/token`, `/metrics`,
-`/console`, and `/v1/cluster/gossip`.
+`/v1/health`, `/v1/live`, `/v1/ready`, `/v1/auth/token`, `/metrics` and
+`/console`. `/v1/cluster/gossip` takes only tokens the nodes sign themselves.
 
 ### Token claims
 
@@ -457,7 +457,9 @@ browser calls the [console endpoints](#console-endpoints) with the admin key.
 ### `POST /v1/cluster/gossip`
 
 Peer to peer membership exchange used when `MENTEDB_SHARDING` is on. `404`
-when sharding is off. Not for clients.
+when sharding is off. Not for clients: with auth on it needs a short lived
+admin token signed with the token secret all nodes share, and answers `401`
+without one.
 
 ---
 
@@ -719,7 +721,9 @@ body fields, both resolved through the index. See [PROVENANCE.md](PROVENANCE.md)
 
 ### `POST /edges`
 
-Create a typed, weighted edge between two memories. Write.
+Create a typed, weighted edge between two memories. Write. `404` when either
+does not exist, `403` when either belongs to another agent than the one the
+token is bound to.
 
 | Field | Type | Required | Default |
 |-------|------|----------|---------|
@@ -895,7 +899,10 @@ Run an MQL query and get an assembled context window. Read.
 Optional `agent_id` and `user_id` limit the query to that owner's memories plus
 shared ones. With a token bound to an agent it always runs for that agent.
 
-`context` is the formatted context text. An MQL parse error is `500`.
+`context` is the formatted context text. An MQL error is `400`. Queries
+only read: `FORGET`, `RELATE` and `CONSOLIDATE` are refused with the endpoint to
+use instead. `TRAVERSE` takes one condition, `WHERE edge_type = <type>`, which
+limits the edges it follows.
 
 In MQL, `salience` (in `WHERE` and `ORDER BY salience`) is the memory's
 current decayed salience, the same value shown as health, not the stored base
@@ -939,8 +946,8 @@ curl -X POST http://localhost:6677/v1/recall_for_action \
 
 The full per turn pipeline in one call: embed the message, recall context,
 store the turn, extract and reconcile facts. Write. Delta serving (only what
-changed since the agent's last turn) is tracked per database and agent across
-requests. The user's message and the assistant's reply are stored as two
+changed since the owner's last turn) is tracked per database, agent and user
+across requests. The user's message and the assistant's reply are stored as two
 memories, tagged `role:user` and `role:assistant`: `stored_ids` holds both, and
 `episodic_id` is the user's.
 
@@ -950,9 +957,9 @@ memories, tagged `role:user` and `role:assistant`: `stored_ids` holds both, and
 | `assistant_response` | string | no | |
 | `turn_id` | number | no (`0`) | |
 | `project_context` | string | no | |
-| `session_id` | string | no | |
-| `agent_id` | UUID | no | Must match a token bound to an agent. |
-| `user_id` | UUID | no | |
+| `session_id` | string | no | One per conversation. The first message of a new session also brings the latest work and what matters most about the user. |
+| `agent_id` | UUID | no | Must match a token bound to an agent, which is used when it is left out. Without either the turn is stored for every agent and recalls only memories that belong to no agent. |
+| `user_id` | UUID | no | Without it the turn is stored for every user and recalls only memories that belong to no user. |
 | `store` | bool | no (`true`) | `false` runs only the read half: recall, pain warnings and the delta. Nothing is written to the database. The response then has `"stored": false`, empty `stored_ids`, `null` `episodic_id`, and no extraction counts, and it adds `pinned_ids`, `omitted_pins` and `abstained` as in [`POST /context`](#post-context). |
 
 ```bash
@@ -972,7 +979,6 @@ curl -X POST http://localhost:6677/v1/process_turn \
   "stored_ids": ["..."],
   "episodic_id": "...",
   "contradictions": 1,
-  "facts_extracted": 2,
   "edges_created": 3,
   "inference_actions": 1,
   "pain_warnings": 0,
@@ -993,6 +999,7 @@ configured.
 | Field | Type | Required |
 |-------|------|----------|
 | `agent_id` | UUID | yes |
+| `user_id` | UUID | no |
 | `conversation` | string | yes |
 | `space_id` | UUID | no |
 
@@ -1016,6 +1023,7 @@ contradictions are resolved by the engine when each memory is stored.
 ### `GET /memories/{id}/history`
 
 The chain of older facts this memory replaced, newest predecessor first.
+Versions the token may not see are left out.
 
 Query: `depth` (default and maximum `64`).
 

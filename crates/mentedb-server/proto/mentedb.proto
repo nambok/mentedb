@@ -9,6 +9,9 @@ service CognitionService {
     // Bidirectional streaming RPC. The client sends a stream of cognition
     // requests (tokens, known facts, control signals) and receives a stream
     // of alerts (contradictions, reinforcements, corrections, forgotten).
+    // The configured LLM compares the text with the known facts once at the
+    // end of a turn, on a flush, or when the client closes. Without an LLM
+    // there are no alerts.
     rpc StreamCognition(stream CognitionRequest) returns (stream CognitionAlert);
 }
 

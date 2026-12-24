@@ -4,6 +4,7 @@ pub mod error;
 pub mod pipeline;
 pub mod prompts;
 pub mod provider;
+pub mod question;
 pub mod schema;
 
 pub use cognitive_adapter::ExtractionLlmJudge;
@@ -14,4 +15,5 @@ pub use pipeline::{
     ProcessedExtractionResult, map_extraction_type_to_memory_type,
 };
 pub use provider::{ExtractionProvider, HttpExtractionProvider, MockExtractionProvider};
+pub use question::QueryPlan;
 pub use schema::{ExtractedEntity, ExtractedMemory, ExtractionResult};

@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use mentedb_core::edge::EdgeType;
+use mentedb_core::error::MenteError;
 use mentedb_core::memory::{AttributeValue, MemoryType};
 use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 use mentedb_core::space::Permission;
@@ -149,6 +150,7 @@ pub async fn store_memory(
             intention: crate::handlers_intentions::parse_intention(&req)?,
         };
     let session_id = node.session_id().map(str::to_string);
+    let user_id = node.user_id;
 
     let handle = db.handle.clone();
     let outcome = tokio::task::spawn_blocking(move || handle.store_with_outcome(node))
@@ -179,6 +181,7 @@ pub async fn store_memory(
             config: state.extraction_config.clone().unwrap(),
             content: content.clone(),
             agent_id,
+            user_id,
             space_id,
             origin: id,
             session_id,
@@ -268,7 +271,10 @@ pub async fn recall_memories(
         .recall_scoped(query, agent_scope, user_scope)
         .map_err(|e| {
             error!("recall failed: {e}");
-            ApiError::Internal(format!("recall failed: {e}"))
+            match e {
+                MenteError::Query(msg) => ApiError::BadRequest(format!("query error: {msg}")),
+                e => ApiError::Internal(format!("recall failed: {e}")),
+            }
         })?;
 
     let memory_count: usize = window.blocks.iter().map(|b| b.memories.len()).sum();
@@ -325,8 +331,13 @@ pub async fn search_similar(
 // POST /v1/edges
 // ---------------------------------------------------------------------------
 
-/// Creates a typed, weighted edge between two memories.
-pub async fn create_edge(db: Db, Json(req): Json<Value>) -> Result<impl IntoResponse, ApiError> {
+/// Creates a typed, weighted edge between two memories, both of which the
+/// caller must own: an edge can retire the memory it points to.
+pub async fn create_edge(
+    agent: Option<Extension<AuthenticatedAgent>>,
+    db: Db,
+    Json(req): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
     let source = MemoryId(parse_uuid(&req, "source")?);
     let target = MemoryId(parse_uuid(&req, "target")?);
 
@@ -337,6 +348,9 @@ pub async fn create_edge(db: Db, Json(req): Json<Value>) -> Result<impl IntoResp
 
     let edge_type = parse_edge_type(edge_type_str)
         .ok_or_else(|| ApiError::BadRequest(format!("unknown edge_type: {edge_type_str}")))?;
+    for id in [source, target] {
+        crate::handlers_memory::load_owned(&agent, &db, id)?;
+    }
 
     let weight = req.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
 
@@ -383,6 +397,9 @@ pub async fn ingest_conversation(
 ) -> Result<impl IntoResponse, ApiError> {
     let agent_id = AgentId(parse_uuid(&req, "agent_id")?);
     check_body_agent(&agent, agent_id)?;
+    let user_id = parse_optional_uuid(&req, "user_id")?
+        .map(UserId)
+        .unwrap_or_else(UserId::nil);
 
     let extraction_config = state.extraction_config.as_ref().ok_or_else(|| {
         ApiError::ServiceUnavailable(
@@ -410,6 +427,7 @@ pub async fn ingest_conversation(
         extraction_config,
         conversation,
         agent_id,
+        user_id,
         space_id,
         &provenance,
         &db,
@@ -426,8 +444,11 @@ pub async fn ingest_conversation(
 /// Run the full cognitive turn pipeline: embed, recall context, store the
 /// turn, reconcile, analyze. The same engine call the hosted platform serves;
 /// self-hosters get the one-call pipeline instead of assembling it from the
-/// store and recall primitives. Delta serving is tracked per agent across
-/// requests via `AppState::turn_trackers`.
+/// store and recall primitives. Delta serving is tracked per agent and user
+/// across requests via `AppState::turn_trackers`.
+///
+/// Without an `agent_id` the token's agent is used; an owner named by neither
+/// is nobody, so the turn is shared and sees shared memories only.
 pub async fn process_turn(
     State(state): State<Arc<AppState>>,
     agent: Option<Extension<AuthenticatedAgent>>,
@@ -455,43 +476,28 @@ pub async fn process_turn(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    let agent_id = req
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            Uuid::parse_str(s).map_err(|_| ApiError::BadRequest("invalid 'agent_id' UUID".into()))
-        })
-        .transpose()?;
-    let user_id = req
-        .get("user_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            Uuid::parse_str(s).map_err(|_| ApiError::BadRequest("invalid 'user_id' UUID".into()))
-        })
-        .transpose()?;
-
-    // A scoped token must only process turns for its own agent.
-    if let Some(aid) = agent_id {
-        check_body_agent(&agent, AgentId(aid))?;
-    }
+    // A turn with no agent or no user belongs to nobody in particular, so it
+    // is stored as shared and recalls what is shared, never everybody's.
+    let AgentId(agent_id) =
+        crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?
+            .unwrap_or_else(AgentId::nil);
+    let user_id = parse_optional_uuid(&req, "user_id")?.unwrap_or_else(Uuid::nil);
 
     let input = mentedb::process_turn::ProcessTurnInput {
         user_message,
         assistant_response,
         turn_id,
         project_context,
-        agent_id,
-        user_id,
+        agent_id: Some(agent_id),
+        user_id: Some(user_id),
         session_id,
     };
 
-    // The tracker is keyed by agent (nil for the shared/global agent) so a
-    // multi-agent server keeps one delta stream per agent. Taken out of the
-    // map for the duration of the blocking call, then put back, so the mutex
-    // is never held across the engine turn.
-    let tracker_key = format!("{}/{}", db.name, agent_id.unwrap_or_else(Uuid::nil));
+    // The tracker is keyed by both owners (nil for shared), so each user of
+    // each agent has a delta stream of their own. Taken out of the map for
+    // the duration of the blocking call, then put back, so the mutex is never
+    // held across the engine turn.
+    let tracker_key = format!("{}/{agent_id}/{user_id}", db.name);
     let mut tracker = {
         let mut map = state.turn_trackers.lock().await;
         map.remove(&tracker_key)
@@ -572,7 +578,6 @@ pub async fn process_turn(
             "stored_ids": result.stored_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
             "episodic_id": result.episodic_id.map(|id| id.to_string()),
             "contradictions": result.contradiction_count,
-            "facts_extracted": result.facts_extracted,
             "edges_created": result.edges_created,
             "inference_actions": result.inference_actions,
             "pain_warnings": result.pain_warnings.len(),
@@ -620,6 +625,7 @@ async fn run_extraction(
     config: &ExtractionConfig,
     conversation: &str,
     agent_id: AgentId,
+    user_id: UserId,
     space_id: SpaceId,
     provenance: &Provenance,
     db: &mentedb::MenteDb,
@@ -656,7 +662,7 @@ async fn run_extraction(
         let node = MemoryNode {
             id,
             agent_id,
-            user_id: UserId::nil(),
+            user_id,
             memory_type,
             embedding: vec![],
             content: memory.content.clone(),

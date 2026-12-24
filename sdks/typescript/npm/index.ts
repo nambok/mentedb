@@ -14,6 +14,7 @@ export type {
   Memory,
   Provenance,
   ProvenanceFilter,
+  SearchFilter,
 } from './types';
 export { MemoryTool, MemoryToolError, MEMORY_TOOL_DEFINITION, DEFAULT_SERVER_URL } from './memoryTool';
 export type {

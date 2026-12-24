@@ -99,7 +99,7 @@ fn parts_of(message: &str, max: usize) -> Vec<&str> {
     parts
 }
 
-fn similarity(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return 0.0;
     }

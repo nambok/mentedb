@@ -43,10 +43,10 @@ with MenteDB("./agent-memory") as db:
         turn_id=0,
     )
     # result.context — relevant memories for your prompt
-    # result.facts_extracted — what was learned this turn
     # result.contradiction_count — conflicting beliefs detected
-    # Optional kwargs: project_context, agent_id, session_id (tags stored
-    # turns so injection recall can exclude the requesting session), user_id
+    # Optional kwargs: project_context, agent_id, session_id (one per
+    # conversation: a new one opens with the latest work and what matters most
+    # about the user), user_id
     # (agent_id and user_id must be UUID strings)
 
     # Enrichment (LLM fact extraction, entity linking, community summaries,
@@ -150,7 +150,8 @@ from mentedb._mentedb_python import CognitionStream, TrajectoryTracker, PainRegi
 fact_id = str(uuid.uuid4())
 stream = CognitionStream(buffer_size=500)
 stream.feed_token("The")
-stream.feed_token(" sky")
+stream.feed_token(" sky is green")
+# One call to the LLM set by MENTEDB_LLM_PROVIDER; no alerts without one
 alerts = stream.check_alerts([(fact_id, "the sky is blue")])
 
 # Trajectory tracking
@@ -171,12 +172,12 @@ warnings = pain.check_triggers(["deploy"])
 | Method | Description |
 |--------|-------------|
 | `process_turn(user_message, assistant_response, turn_id, project_context, agent_id, session_id, user_id)` | **Primary API.** Process a conversation turn through the full cognitive pipeline |
-| `store(content, memory_type, embedding, agent_id, tags, created_at, session_id, source, source_ref, event_time, situations, said_by, status, when, due, expires)` | Store a memory, returns its UUID. Without `agent_id` it is shared by every agent. `event_time` is when what it says was true, `situations` a few short texts saying when it would matter, `said_by` (user, assistant, other) whose word it is and `status` (stated, planned, suggested, quoted, rejected) how it was meant. `when` (a moment in words) or `due` (a time) make it something to do later |
+| `store(content, memory_type, embedding, agent_id, tags, created_at, session_id, source, source_ref, event_time, situations, said_by, status, when, due, expires, user_id)` | Store a memory, returns its UUID. Without `agent_id` every agent sees it, and without `user_id` every user does. `event_time` is when what it says was true, `situations` a few short texts saying when it would matter, `said_by` (user, assistant, other) whose word it is and `status` (stated, planned, suggested, quoted, rejected) how it was meant. `when` (a moment in words) or `due` (a time) make it something to do later |
 | `intentions(closed, agent_id)` | The things to do later that are still open, with `closed` also the others |
 | `change_intention(memory_id, state, when, due, situations)` | Mark one `done`, `cancelled`, `moved` or `waiting` |
 | `corrections(in_view, agent_id)` | Which memories shown to a model were changed, replaced or removed since, from their ids and versions |
 | `record_outcome(shown, reply, used)` | Report which memories a prompt was given and what was answered, so memories used together bring each other along |
-| `recall(query)` | Recall memories using MQL |
+| `recall(query, agent_id, user_id)` | Recall memories using MQL. The ids limit it to their own memories and shared ones |
 | `search(embedding, k)` | Vector similarity search |
 | `search_text(query, k, tags, after, before)` | Similarity search with the configured embedding provider |
 | `search_hybrid(query, k, ...)` | Vector and keyword search. Each result has a ranking `score` and its cosine `similarity` |

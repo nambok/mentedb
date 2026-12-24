@@ -12,7 +12,7 @@ import {
   type SessionErasureReceipt,
   type IntentionChange,
   type Memory,
-  type ProvenanceFilter,
+  type SearchFilter,
 } from './types';
 
 import * as os from 'os';
@@ -76,6 +76,10 @@ export class MenteDB {
    * Fact extraction and contradiction detection require an LLM. Set
    * `MENTEDB_LLM_PROVIDER` and `MENTEDB_LLM_API_KEY` in the environment;
    * without them you still get storage and recall.
+   *
+   * `agentId` and `userId` own the turn's memories, and recall for them sees
+   * their own memories and shared ones. Pass them whenever one database
+   * serves more than one agent or user.
    */
   processTurn(
     userMessage: string,
@@ -84,6 +88,7 @@ export class MenteDB {
     projectContext?: string,
     agentId?: string,
     sessionId?: string,
+    userId?: string,
   ): ProcessTurnResult {
     return this.native.processTurn(
       userMessage,
@@ -92,6 +97,7 @@ export class MenteDB {
       projectContext ?? null,
       agentId ?? null,
       sessionId ?? null,
+      userId ?? null,
     );
   }
 
@@ -101,13 +107,19 @@ export class MenteDB {
    * Requires an LLM. Set `MENTEDB_LLM_PROVIDER` and `MENTEDB_LLM_API_KEY`,
    * or pass `provider` ("openai", "anthropic", or "ollama") explicitly.
    */
-  ingest(conversation: string, provider?: string, agentId?: string): IngestResult {
-    return this.native.ingest(conversation, provider ?? null, agentId ?? null);
+  ingest(
+    conversation: string,
+    provider?: string,
+    agentId?: string,
+    userId?: string,
+  ): IngestResult {
+    return this.native.ingest(conversation, provider ?? null, agentId ?? null, userId ?? null);
   }
 
   /**
    * Store a memory and return its UUID. `sessionId`, `source` and
-   * `sourceRef` are recorded as its provenance on the first write.
+   * `sourceRef` are recorded as its provenance on the first write. Without
+   * `agentId` every agent sees it, and without `userId` every user does.
    */
   store(options: StoreOptions): string {
     const {
@@ -115,6 +127,7 @@ export class MenteDB {
       memoryType = MemoryType.Episodic,
       embedding = [],
       agentId,
+      userId,
       tags,
       sessionId,
       source,
@@ -143,6 +156,7 @@ export class MenteDB {
       when ?? null,
       due ?? null,
       expires ?? null,
+      userId ?? null,
     );
   }
 
@@ -150,8 +164,8 @@ export class MenteDB {
    * The things to do later: open ones by their time, then the newest first.
    * With `closed`, those done, cancelled and expired follow.
    */
-  intentions(closed = false, agentId?: string): Memory[] {
-    return this.native.intentions(closed, agentId ?? null);
+  intentions(closed = false, agentId?: string, userId?: string): Memory[] {
+    return this.native.intentions(closed, agentId ?? null, userId ?? null);
   }
 
   /**
@@ -193,17 +207,28 @@ export class MenteDB {
     return this.native.memoryIdsInSession(sessionId);
   }
 
-  /** Recall memories using an MQL query string. */
-  recall(query: string): RecallResult {
-    return this.native.recall(query);
+  /**
+   * Recall memories using an MQL query string. `agentId` and `userId` limit
+   * it to their own memories and shared ones; left out, it reads everybody's.
+   */
+  recall(query: string, agentId?: string, userId?: string): RecallResult {
+    return this.native.recall(query, agentId ?? null, userId ?? null);
   }
 
   /**
    * Vector similarity search returning top-k results, optionally narrowed to
-   * memories written in a session and/or from a kind of source.
+   * memories written in a session and/or from a kind of source, and to what
+   * an agent and a user may see.
    */
-  search(embedding: number[], k: number = 10, filter: ProvenanceFilter = {}): SearchResult[] {
-    return this.native.search(embedding, k, filter.sessionId ?? null, filter.source ?? null);
+  search(embedding: number[], k: number = 10, filter: SearchFilter = {}): SearchResult[] {
+    return this.native.search(
+      embedding,
+      k,
+      filter.sessionId ?? null,
+      filter.source ?? null,
+      filter.agentId ?? null,
+      filter.userId ?? null,
+    );
   }
 
   /**
@@ -269,8 +294,8 @@ export class MenteDB {
 }
 
 /**
- * Monitors an LLM token stream for contradictions, forgotten facts,
- * corrections, and reinforcements.
+ * Buffers an LLM token stream. Comparing it with stored facts is available
+ * in the Python SDK.
  */
 export class CognitionStream {
   private native: any;

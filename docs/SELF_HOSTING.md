@@ -69,7 +69,7 @@ already keeps memory healthy with nothing extra to schedule.
 preferences, corrections) as separate memories. It powers `POST /v1/ingest`,
 `--auto-extract` on stored memories, and topic labels in the maintenance sweep.
 Without it you still get the whole `process_turn` pipeline (storage, hybrid
-recall, rule based fact extraction, embedding based contradiction detection),
+recall, links to related memories),
 just no LLM extraction.
 
 ```bash
@@ -163,7 +163,7 @@ curl -X POST http://localhost:6677/v1/process_turn \
 
 The response carries `context` (a list of `{id, content, memory_type,
 relevance_score, created_at}`), `stored_ids`, `contradictions`,
-`facts_extracted`, `pain_warnings` (a count), `predicted_topics`, and the delta
+`pain_warnings` (a count), `predicted_topics`, and the delta
 fields `delta_added` / `delta_removed`. (`POST /v1/ingest` is a different call:
 it takes a whole `conversation` string plus an `agent_id` and needs an LLM
 configured.)
@@ -174,7 +174,7 @@ configured.)
 from mentedb import MenteDB
 db = MenteDB("./data")
 result = db.process_turn(user_message="...", assistant_response="...", turn_id=0)
-# result.context -> memories for your prompt; result.facts_extracted -> what was learned
+# result.context -> memories for your prompt
 ```
 
 For the full turn-by-turn agent loop in Python, Node, and Rust, see
@@ -729,6 +729,13 @@ Routing reads the `agent_id` claim of the request's token, so run sharded nodes
 with auth on and give each agent an agent bound token. Requests without a token,
 and tokens scoped to databases with no `agent_id`, are not spread by agent.
 `/metrics` reports `mentedb_cluster_live_nodes`.
+
+Set the same token secret (`--jwt-secret` / `MENTEDB_JWT_SECRET`) on every node:
+they sign their gossip with it and refuse a node that does not. Servers that
+check tokens with a public key need the secret as well. When upgrading a running
+cluster, nodes on the older version cannot join the upgraded ones by themselves,
+so finish the upgrade on every node. With auth off gossip is open to anyone who
+can reach the port, and the server warns about it at start.
 
 ## Environment variable reference
 

@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use mentedb_cognitive::trajectory::TrajectoryTracker;
 use mentedb_core::MemoryNode;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::{MenteError, MenteResult};
@@ -671,11 +672,17 @@ impl MenteDb {
             .write()
             .remove_where(|s| ids.contains(&s.memory_id) || from_erased(&s.description));
         {
-            let mut trajectory = self.trajectory.write();
-            dropped += trajectory.remove_turns_where(|t| {
-                from_erased(&t.topic_summary) || t.open_questions.iter().any(|q| from_erased(q))
-            });
-            dropped += trajectory.transitions.remove_topics(from_erased);
+            let mut forget = |trajectory: &mut TrajectoryTracker| {
+                dropped += trajectory.remove_turns_where(|t| {
+                    from_erased(&t.topic_summary) || t.open_questions.iter().any(|q| from_erased(q))
+                });
+                dropped += trajectory.transitions.remove_topics(from_erased);
+            };
+            forget(&mut self.trajectory.write());
+            self.owned_trajectories
+                .write()
+                .values_mut()
+                .for_each(forget);
         }
         dropped += self
             .phantom

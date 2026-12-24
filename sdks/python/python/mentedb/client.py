@@ -68,10 +68,10 @@ class MenteDB:
         """Process a conversation turn through the full cognitive pipeline.
 
         The primary API. One call embeds the message, runs hybrid recall, stores
-        the turn, extracts facts, detects contradictions, and returns
-        attention-ordered context plus what was learned. Returns an object with
-        ``context`` (memories for your prompt), ``facts_extracted``,
-        ``contradiction_count``, and more.
+        the turn and links it to what is related, and returns attention-ordered
+        context. A new ``session_id`` opens with the latest work and what matters
+        most about the user. Returns an object with
+        ``context`` (memories for your prompt), ``contradiction_count``, and more.
 
         ``agent_id`` and ``user_id`` are orthogonal owner scopes: the turn's
         memories are owned by that (user_id, agent_id), and recall for one owner
@@ -106,11 +106,13 @@ class MenteDB:
         when: str | None = None,
         due: int | None = None,
         expires: int | None = None,
+        user_id: str | None = None,
     ) -> str:
         """Store a memory and return its UUID.
 
         Without ``agent_id`` the memory belongs to no agent and every agent
-        sees it. Pass one to keep it private to that agent.
+        sees it, and without ``user_id`` every user does. Pass one to keep it
+        private to that agent or user.
 
         Optionally set created_at (microsecond timestamp) to place the memory
         at a specific point in time for temporal filtering.
@@ -149,7 +151,7 @@ class MenteDB:
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
             session_id, source, source_ref, event_time, situations,
-            said_by, status, when, due, expires,
+            said_by, status, when, due, expires, user_id,
         )
 
     def intentions(self, closed: bool = False, agent_id: str | None = None) -> list[dict]:
@@ -200,9 +202,14 @@ class MenteDB:
         """
         return self._db.record_outcome(shown, reply, used)
 
-    def recall(self, query: str):
-        """Recall memories using an MQL query string."""
-        return self._db.recall(query)
+    def recall(self, query: str, agent_id: str | None = None,
+               user_id: str | None = None):
+        """Recall memories using an MQL query string.
+
+        ``agent_id`` and ``user_id`` limit it to their own memories and shared
+        ones; left out, it reads everybody's.
+        """
+        return self._db.recall(query, agent_id, user_id)
 
     def ingest_agent_file(self, content: str, agent_id: str | None = None,
                           source_tag: str | None = None,
@@ -325,11 +332,16 @@ class MenteDB:
     def search_expanded(self, query: str, k: int = 10, provider: str | None = None,
                         tags: list[str] | None = None, tags_or: bool = False,
                         before: int | None = None):
-        """Expanded search with engine-native query decomposition.
+        """Search for everything a question needs, and answer it.
 
-        Uses the engine's LLM to decompose the query into sub-queries,
-        then runs multi-query RRF search for broader recall.
-        Optionally filters by tags and/or time (before timestamp in microseconds).
+        One LLM call reads the question: what to search for, the time it is
+        about, and whether every matching memory is needed. The memories
+        found are ranked together, and an answer written from them comes
+        first in the results, stored as a memory tagged ``synthesis:true``.
+        When the LLM fails, the result is a plain recall.
+
+        ``before`` (microseconds) is when the question was asked, so that
+        "last week" can be resolved; now by default. It filters nothing.
         When tags_or=True, matches memories with ANY of the given tags (OR mode).
         """
         return self._db.search_expanded(query, k, provider, tags, tags_or, before)
@@ -337,7 +349,8 @@ class MenteDB:
     def get_memory(self, memory_id: str):
         """Retrieve a single memory by its UUID.
 
-        The dict includes ``provenance``: ``session_id``, ``source``,
+        The dict includes its owners, ``agent_id`` and ``user_id`` (all zeros
+        when it belongs to none), and ``provenance``: ``session_id``, ``source``,
         ``source_ref``, ``written_by``, ``written_at``, ``derived_from``,
         ``said_by`` and ``status``, or None for a memory written before provenance existed.
         """
@@ -401,6 +414,7 @@ class MenteDB:
         conversation: str,
         provider: str | None = None,
         agent_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict:
         """Extract memories from a conversation using the LLM pipeline and store them.
 
@@ -409,7 +423,7 @@ class MenteDB:
 
         Returns a dict with memories_stored, rejected_low_quality, stored_ids, etc.
         """
-        return self._db.ingest(conversation, provider, agent_id)
+        return self._db.ingest(conversation, provider, agent_id, user_id)
 
     def extract(
         self,

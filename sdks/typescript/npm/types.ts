@@ -57,7 +57,10 @@ export interface StoreOptions {
   content: string;
   memoryType?: MemoryType;
   embedding?: number[];
+  /** The agent it belongs to. Left out, every agent sees it. */
   agentId?: string;
+  /** The user it belongs to. Left out, every user sees it. */
+  userId?: string;
   tags?: string[];
   /** The session the memory is written in (its provenance). */
   sessionId?: string;
@@ -152,7 +155,10 @@ export interface Memory {
   id: string;
   content: string;
   memoryType: string;
+  /** All zeros when it belongs to no agent. */
   agentId: string;
+  /** All zeros when it belongs to no user. */
+  userId: string;
   tags: string[];
   createdAt: number;
   /** When what it says happened or became true, if given (microseconds). */
@@ -171,6 +177,14 @@ export interface ProvenanceFilter {
   source?: string;
 }
 
+/** Narrow a search by provenance and by owner. */
+export interface SearchFilter extends ProvenanceFilter {
+  /** Limit to this agent's memories plus shared ones. */
+  agentId?: string;
+  /** Limit to this user's memories plus shared ones. */
+  userId?: string;
+}
+
 /** A single memory selected for the working-context window. */
 export interface ContextItem {
   id: string;
@@ -182,18 +196,6 @@ export interface PainWarning {
   signalId: string;
   intensity: number;
   description: string;
-}
-
-export interface DetectedAction {
-  actionType: string;
-  detail: string;
-}
-
-export interface ProactiveRecall {
-  memoryId: string;
-  content: string;
-  relevance: number;
-  actionType: string;
 }
 
 /**
@@ -209,15 +211,9 @@ export interface ProcessTurnResult {
   painWarnings: PainWarning[];
   cacheHit: boolean;
   inferenceActions: number;
-  detectedActions: DetectedAction[];
-  proactiveRecalls: ProactiveRecall[];
-  correctionId?: string;
-  sentiment: number;
   phantomCount: number;
   contradictionCount: number;
   predictedTopics: string[];
-  /** Facts extracted this turn. Zero unless an LLM is configured (see MENTEDB_LLM_PROVIDER). */
-  factsExtracted: number;
   edgesCreated: number;
   enrichmentPending: boolean;
   deltaAdded: string[];

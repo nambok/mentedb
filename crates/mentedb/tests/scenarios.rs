@@ -9,13 +9,13 @@ use mentedb::MenteDb;
 use mentedb::prelude::*;
 
 use mentedb_cognitive::{
-    CognitionStream, DecisionState, InterferenceDetector, PainRegistry, PainSignal, PhantomConfig,
-    PhantomTracker, SpeculativeCache, StreamAlert, TrajectoryNode, TrajectoryTracker,
-    WriteInferenceEngine,
+    CognitionStream, DecisionState, InterferenceDetector, MockLlmJudge, PainRegistry, PainSignal,
+    PhantomConfig, PhantomTracker, SpeculativeCache, StreamAlert, TrajectoryNode,
+    TrajectoryTracker, WriteInferenceEngine,
 };
 use mentedb_consolidation::{
-    ArchivalConfig, ArchivalDecision, ArchivalPipeline, DecayConfig, DecayEngine, FactExtractor,
-    ForgetEngine, ForgetRequest, MemoryCompressor,
+    ArchivalConfig, ArchivalDecision, ArchivalPipeline, DecayConfig, DecayEngine, ForgetEngine,
+    ForgetRequest, MemoryCompressor,
 };
 use mentedb_context::{AssemblyConfig, ContextAssembler, DeltaTracker, OutputFormat, ScoredMemory};
 use mentedb_core::{
@@ -463,26 +463,13 @@ fn test_knowledge_lifecycle() {
         memories[9].salience
     );
 
-    // Extract facts
-    let extractor = FactExtractor::new();
-    let all_facts: Vec<_> = memories
-        .iter()
-        .flat_map(|m| extractor.extract_facts(m))
-        .collect();
-    assert!(
-        !all_facts.is_empty(),
-        "FactExtractor should extract at least one fact"
-    );
-
     // Compress verbose memories
     let compressor = MemoryCompressor::new();
-    let compressed = compressor.compress_batch(&memories);
-    assert_eq!(compressed.len(), memories.len());
-    for c in &compressed {
+    for m in &memories {
+        let ratio = compressor.compress(m, &[]).compression_ratio;
         assert!(
-            c.compression_ratio <= 1.0,
-            "Compression ratio should be ≤ 1.0, got {}",
-            c.compression_ratio
+            ratio <= 1.0,
+            "Compression ratio should be at most 1.0, got {ratio}"
         );
     }
 
@@ -616,7 +603,8 @@ fn test_cognitive_safety_net() {
     // ── Phantom Tracker ────────────────────────────────────────────────────
     let mut phantom_tracker = PhantomTracker::new(PhantomConfig::default());
 
-    // Scan text with unknown entities
+    // Known names the context says nothing about
+    phantom_tracker.register_entities(&["Kubernetes", "Terraform"]);
     let phantoms = phantom_tracker.detect_gaps(
         "Deploy to Kubernetes cluster on AWS ECS with Terraform",
         &[], // no known entities
@@ -624,7 +612,7 @@ fn test_cognitive_safety_net() {
     );
     assert!(
         !phantoms.is_empty(),
-        "Should detect phantom memories for unknown entities like Kubernetes, ECS, Terraform"
+        "Registered names missing from the context are gaps"
     );
 
     let active = phantom_tracker.get_active_phantoms();
@@ -640,8 +628,8 @@ fn test_cognitive_safety_net() {
 // Scenario 5 — Stream Cognition Live Correction
 // ---------------------------------------------------------------------------
 
-#[test]
-fn test_stream_cognition() {
+#[tokio::test]
+async fn test_stream_cognition() {
     let dir = tempdir().unwrap();
     let db = MenteDb::open(dir.path()).unwrap();
     let agent_id = AgentId::new();
@@ -675,44 +663,25 @@ fn test_stream_cognition() {
     ];
 
     let stream = CognitionStream::new(1000);
-
-    // Feed tokens simulating AI output that contradicts MySQL fact
-    let contradiction_text = "Based on your PostgreSQL database, I recommend";
-    for word in contradiction_text.split_whitespace() {
+    let text = "Based on your PostgreSQL database, your team of 5 should";
+    for word in text.split_inclusive(' ') {
         stream.feed_token(word);
-        stream.feed_token(" ");
     }
 
-    let alerts = stream.check_alerts(&known_facts);
-    let _has_contradiction = alerts
-        .iter()
-        .any(|a| matches!(a, StreamAlert::Contradiction { .. }));
-    // Stream cognition works on keyword matching — PostgreSQL vs MySQL
-    // Whether it flags depends on the implementation's threshold
-    // We verify the stream processed tokens without panicking
-
-    // Feed tokens that reinforce a known fact
-    let reinforcement_text = "your team of 5 developers should coordinate on";
-    for word in reinforcement_text.split_whitespace() {
-        stream.feed_token(word);
-        stream.feed_token(" ");
-    }
-
-    let alerts2 = stream.check_alerts(&known_facts);
-
-    // Drain buffer
-    let buffer = stream.drain_buffer();
-    assert!(!buffer.is_empty(), "Buffer should contain accumulated text");
+    let judge = MockLlmJudge::new(r#"{"contradicts": [1], "restates": [3]}"#);
+    let alerts = stream.check_alerts(&known_facts, judge).await.unwrap();
     assert!(
-        buffer.contains("PostgreSQL") || buffer.contains("team"),
-        "Buffer should contain fed tokens: {buffer}"
+        matches!(
+            &alerts[..],
+            [
+                StreamAlert::Contradiction { memory_id: against, .. },
+                StreamAlert::Reinforcement { memory_id: same },
+            ] if *against == fact_mysql.id && *same == fact_team.id
+        ),
+        "{alerts:?}"
     );
 
-    // Verify stream processed tokens
-    let total_alerts = alerts.len() + alerts2.len();
-    // Even if zero alerts, the system is functional — alert generation depends
-    // on threshold tuning. The important thing is no panics and buffer works.
-    assert!(total_alerts < usize::MAX, "Alert system operational");
+    assert_eq!(stream.drain_buffer(), text);
 
     db.close().unwrap();
 }

@@ -21,6 +21,8 @@ pub struct ExtractionRequest {
     pub config: ExtractionConfig,
     pub content: String,
     pub agent_id: AgentId,
+    /// The user the content belongs to, who owns what is extracted from it.
+    pub user_id: UserId,
     pub space_id: SpaceId,
     /// The stored memory the content came from: every extracted memory is
     /// derived from it.
@@ -104,7 +106,7 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
         let node = MemoryNode {
             id,
             agent_id: req.agent_id,
-            user_id: UserId::nil(),
+            user_id: req.user_id,
             memory_type,
             embedding: vec![],
             content: memory.content.clone(),

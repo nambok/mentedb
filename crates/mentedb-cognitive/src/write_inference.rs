@@ -56,6 +56,11 @@ pub enum InferredAction {
     PropagateBeliefChange { root: MemoryId, delta: f32 },
 }
 
+/// Whether two memories belong to the same agent and the same user.
+fn same_owner(a: &MemoryNode, b: &MemoryNode) -> bool {
+    a.agent_id == b.agent_id && a.user_id == b.user_id
+}
+
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -372,7 +377,11 @@ impl WriteInferenceEngine {
             // A conversation turn records what was said, and "I ran on Monday"
             // does not undo "I ran on Tuesday". Turns only get links here;
             // which of two is newer is settled when they are recalled.
-            let keeps_turns = new_memory.stands_alone() || existing.stands_alone();
+            // Nor does what one user or agent says undo what another said, or
+            // what all of them share.
+            let keeps_turns = new_memory.stands_alone()
+                || existing.stands_alone()
+                || !same_owner(existing, new_memory);
             if !keeps_turns
                 && existing.content == new_memory.content
                 && existing.same_origin(new_memory)
@@ -385,8 +394,6 @@ impl WriteInferenceEngine {
                 });
             } else if !keeps_turns
                 && self.config.value_update_enabled
-                && existing.agent_id == new_memory.agent_id
-                && existing.user_id == new_memory.user_id
                 && is_value_update(
                     &new_memory.content,
                     &existing.content,
@@ -488,6 +495,7 @@ impl WriteInferenceEngine {
                 .iter()
                 .filter(|m| {
                     m.id != new_memory.id
+                        && same_owner(m, new_memory)
                         && !m.stands_alone()
                         && !value_update_handled.contains(&m.id)
                         && new_memory.may_replace(m)
@@ -544,7 +552,7 @@ impl WriteInferenceEngine {
             // Only consult LLM for memories with moderate+ similarity (> 0.5)
             // to avoid burning tokens on completely unrelated pairs
             if sim > 0.5
-                && existing.agent_id == new_memory.agent_id
+                && same_owner(existing, new_memory)
                 && !new_memory.stands_alone()
                 && !existing.stands_alone()
             {
@@ -650,7 +658,7 @@ impl WriteInferenceEngine {
         if new_memory.memory_type == MemoryType::Correction
             && let Some(original) = existing_memories
                 .iter()
-                .filter(|m| m.id != new_memory.id && !m.stands_alone())
+                .filter(|m| m.id != new_memory.id && same_owner(m, new_memory) && !m.stands_alone())
                 .max_by(|a, b| {
                     cosine_similarity(&new_memory.embedding, &a.embedding)
                         .partial_cmp(&cosine_similarity(&new_memory.embedding, &b.embedding))

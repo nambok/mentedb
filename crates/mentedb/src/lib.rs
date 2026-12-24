@@ -27,9 +27,8 @@
 //! ## Feature Highlights
 //!
 //! - **Unified `process_turn`** pipeline: single call handles context retrieval,
-//!   pain signals, episodic storage, write inference, action detection, sentiment,
-//!   phantom tracking, trajectory, speculative caching, fact extraction, and
-//!   auto-maintenance (decay / archival / consolidation)
+//!   pain signals, episodic storage, write inference, phantom
+//!   tracking, trajectory, speculative caching, and auto-maintenance (decay / archival / consolidation)
 //! - Seven cognitive features: interference detection, pain signals, phantom tracking,
 //!   speculative caching, stream monitoring, trajectory tracking, write inference
 //! - HNSW vector index with hybrid search (vector + tags + temporal + salience)
@@ -130,6 +129,7 @@ pub mod hosting;
 pub use hosting::{HybridOptions, MemoryPage, MemoryPatch};
 pub use in_view::{Correction, InView, ViewChange};
 pub use intentions::IntentionConfig;
+pub use opening::OpeningConfig;
 pub use situations::SituationConfig;
 pub use use_links::{InjectionOutcome, UseLinkConfig};
 
@@ -142,6 +142,9 @@ pub mod situations;
 
 /// Things to do later, and when they come up.
 pub mod intentions;
+/// Questions about the memories themselves: what was done last, what is known
+/// about the user.
+pub mod opening;
 
 /// What a reader was told that is no longer so.
 pub mod in_view;
@@ -401,6 +404,10 @@ fn embed_exactly(embedder: &dyn EmbeddingProvider, texts: &[&str]) -> MenteResul
 /// enough that pass it.
 const MAX_FILTERED_FETCH: usize = 4096;
 
+/// Agents and users whose conversation is followed at once, and how many of
+/// their turns.
+const MAX_OWNED_TRAJECTORIES: usize = 512;
+const MAX_OWNED_TURNS: usize = 50;
 /// Nearest memories a new memory is compared with for contradictions and links.
 const WRITE_INFERENCE_CANDIDATES: usize = 20;
 /// Nearest memories a new memory is compared with for duplicates.
@@ -484,6 +491,8 @@ pub struct CognitiveConfig {
     pub situations: SituationConfig,
     /// When things to do later come up.
     pub intentions: IntentionConfig,
+    /// What a new session opens with (see [`opening`]).
+    pub opening: OpeningConfig,
     /// How memories used together bring each other along.
     pub use_links: UseLinkConfig,
     /// When injection and turn recall return nothing instead of a weak match.
@@ -686,6 +695,7 @@ impl Default for CognitiveConfig {
             passages: PassageConfig::default(),
             situations: SituationConfig::default(),
             intentions: IntentionConfig::default(),
+            opening: OpeningConfig::default(),
             use_links: UseLinkConfig::default(),
             abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
@@ -920,6 +930,9 @@ pub struct MenteDb {
     pain: RwLock<PainRegistry>,
     /// Trajectory tracker for conversation patterns.
     trajectory: RwLock<TrajectoryTracker>,
+    /// The same for turns of one agent or user, so that what is expected next
+    /// for one never tells another what they talked about.
+    owned_trajectories: RwLock<HashMap<(AgentId, UserId), TrajectoryTracker>>,
     /// Cognition stream for token-level monitoring.
     stream: CognitionStream,
     /// Phantom tracker for detecting referenced-but-missing knowledge.
@@ -1202,6 +1215,7 @@ impl MenteDb {
         let decay = DecayEngine::new(cognitive_config.decay_config.clone());
         let consolidation = ConsolidationEngine::new();
         let pain = RwLock::new(PainRegistry::new(cognitive_config.pain_max_warnings));
+        let owned_trajectories = RwLock::new(HashMap::new());
         let trajectory = RwLock::new(TrajectoryTracker::new(
             cognitive_config.trajectory_max_turns,
         ));
@@ -1272,6 +1286,7 @@ impl MenteDb {
             consolidation,
             pain,
             trajectory,
+            owned_trajectories,
             stream,
             phantom,
             speculative,
@@ -3236,11 +3251,14 @@ impl MenteDb {
             ..Default::default()
         };
 
-        // Collapse exact-content duplicates: keep the healthiest copy, forget
-        // the rest.
-        let mut by_content: HashMap<&str, Vec<&MemoryNode>> = HashMap::new();
+        // Collapse exact-content duplicates of one owner: keep the healthiest
+        // copy, forget the rest.
+        let mut by_content: HashMap<_, Vec<&MemoryNode>> = HashMap::new();
         for n in &always {
-            by_content.entry(n.content.as_str()).or_default().push(n);
+            by_content
+                .entry((n.agent_id, n.user_id, n.content.as_str()))
+                .or_default()
+                .push(n);
         }
         let mut prune_ids: HashSet<MemoryId> = HashSet::new();
         for (_content, mut group) in by_content {
@@ -3378,9 +3396,27 @@ impl MenteDb {
             return Vec::new();
         }
 
-        let actions = self
-            .write_inference
-            .infer_on_write(new_memory, &existing, &[]);
+        // A memory may be linked to a shared one, but only its own owner's
+        // memories are its copies or can be corrected by it: a shared one
+        // still holds for everybody else.
+        let (own, shared): (Vec<MemoryNode>, Vec<MemoryNode>) = existing
+            .into_iter()
+            .partition(|m| m.agent_id == new_memory.agent_id && m.user_id == new_memory.user_id);
+        let mut actions = self.write_inference.infer_on_write(new_memory, &own, &[]);
+        actions.extend(
+            self.write_inference
+                .infer_on_write(new_memory, &shared, &[])
+                .into_iter()
+                .filter(|a| {
+                    matches!(
+                        a,
+                        InferredAction::CreateEdge {
+                            edge_type: EdgeType::Related,
+                            ..
+                        }
+                    )
+                }),
+        );
 
         let action_count = actions.len();
         let (links, others): (Vec<_>, Vec<_>) = actions
@@ -4625,8 +4661,20 @@ impl MenteDb {
                 scored.truncate(k);
                 Ok(scored)
             }
-            QueryPlan::GraphTraversal { start, depth, .. } => {
-                let (ids, _edges) = self.graph.get_context_subgraph(*start, *depth);
+            QueryPlan::GraphTraversal {
+                start,
+                depth,
+                edge_types,
+            } => {
+                let ids: Vec<MemoryId> = if edge_types.is_empty() {
+                    self.graph.get_context_subgraph(*start, *depth).0
+                } else {
+                    let graph = self.graph.graph();
+                    mentedb_graph::bfs_filtered(&graph, *start, *depth, edge_types)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect()
+                };
                 let scored: Vec<ScoredMemory> = self
                     .pages_of(&ids)
                     .into_iter()
@@ -4655,7 +4703,22 @@ impl MenteDb {
                     score: 1.0,
                 }])
             }
-            _ => Ok(vec![]),
+            // Queries only read. An empty result here would look like success.
+            QueryPlan::EdgeInsert { .. } => Err(MenteError::Query(
+                "RELATE cannot run as a query and linked nothing: use relate \
+                 (POST /v1/edges on the server)"
+                    .into(),
+            )),
+            QueryPlan::Delete { .. } => Err(MenteError::Query(
+                "FORGET cannot run as a query and deleted nothing: use forget \
+                 (DELETE /v1/memories/{id} on the server)"
+                    .into(),
+            )),
+            QueryPlan::Consolidate { .. } => Err(MenteError::Query(
+                "CONSOLIDATE cannot run as a query and merged nothing: use \
+                 consolidate_cluster (POST /v1/consolidate on the server)"
+                    .into(),
+            )),
         }
     }
 
@@ -5098,6 +5161,33 @@ impl MenteDb {
         self.trajectory.read().get_resume_context()
     }
 
+    /// Record a turn of one owner and predict their next topics. The turns of
+    /// nobody in particular are those of [`Self::record_trajectory_turn`].
+    pub(crate) fn follow_turn(
+        &self,
+        agent: AgentId,
+        user: UserId,
+        turn: TrajectoryNode,
+    ) -> Vec<String> {
+        if agent.is_nil() && user.is_nil() {
+            self.record_trajectory_turn(turn);
+            return self.predict_next_topics();
+        }
+        let mut owned = self.owned_trajectories.write();
+        if owned.len() >= MAX_OWNED_TRAJECTORIES && !owned.contains_key(&(agent, user)) {
+            // The one silent longest makes room.
+            let last = |t: &TrajectoryTracker| t.get_trajectory().last().map_or(0, |n| n.timestamp);
+            if let Some(oldest) = owned.iter().min_by_key(|(_, t)| last(t)).map(|(k, _)| *k) {
+                owned.remove(&oldest);
+            }
+        }
+        let tracker = owned
+            .entry((agent, user))
+            .or_insert_with(|| TrajectoryTracker::new(MAX_OWNED_TURNS));
+        tracker.record_turn(turn);
+        tracker.predict_next_topics()
+    }
+
     /// Predict the next likely topics based on conversation trajectory.
     ///
     /// Returns up to 3 predicted topic strings based on transition patterns.
@@ -5121,18 +5211,20 @@ impl MenteDb {
 
     /// Feed a token to the cognition stream for real-time monitoring.
     ///
-    /// Tokens are buffered and analyzed for contradictions with known facts
-    /// when `check_stream_alerts()` is called.
+    /// Tokens are buffered and compared with known facts when
+    /// `check_stream_alerts()` is called.
     pub fn feed_stream_token(&self, token: &str) {
         self.stream.feed_token(token);
     }
 
-    /// Check for stream alerts against known facts.
-    ///
-    /// Compares the buffered token stream against the provided known facts
-    /// to detect contradictions, corrections, and reinforcements.
-    pub fn check_stream_alerts(&self, known_facts: &[(MemoryId, String)]) -> Vec<StreamAlert> {
-        self.stream.check_alerts(known_facts)
+    /// Ask `judge`, in one call, which of the known facts the buffered text
+    /// contradicts and which it restates. See [`CognitionStream::check_alerts`].
+    pub async fn check_stream_alerts<J: mentedb_cognitive::llm::LlmJudge>(
+        &self,
+        known_facts: &[(MemoryId, String)],
+        judge: J,
+    ) -> Result<Vec<StreamAlert>, mentedb_cognitive::llm::LlmJudgeError> {
+        self.stream.check_alerts(known_facts, judge).await
     }
 
     /// Drain the token buffer, returning accumulated text.
@@ -5144,10 +5236,8 @@ impl MenteDb {
     // Cognitive Engine: Phantom Tracking
     // -----------------------------------------------------------------------
 
-    /// Detect phantom memories — entities referenced in content but not stored.
-    ///
-    /// Scans content for entity mentions that don't exist in the known entities
-    /// list, flagging them as knowledge gaps that should be filled.
+    /// Registered names that `content` mentions and `known_entities` lacks,
+    /// flagged as knowledge gaps to fill.
     pub fn detect_phantoms(
         &self,
         content: &str,
@@ -5331,17 +5421,22 @@ impl MenteDb {
     // Cognitive Engine: Memory Compression
     // -----------------------------------------------------------------------
 
-    /// Compress a memory's content, extracting key facts and removing filler.
-    ///
-    /// Returns a compressed representation with the original ID, compressed text,
-    /// compression ratio, and extracted key facts.
+    /// Shorten a memory to the sentences that carry what it says, judged by
+    /// how close each is to the memory's embedding. Without an embedder every
+    /// sentence stays.
     pub fn compress_memory(&self, memory: &MemoryNode) -> CompressedMemory {
-        self.compressor.compress(memory)
+        let sentences = MemoryCompressor::sentences(&memory.content);
+        let vectors = self
+            .embedder
+            .as_deref()
+            .and_then(|e| embed_exactly(e, &sentences).ok())
+            .unwrap_or_default();
+        self.compressor.compress(memory, &vectors)
     }
 
     /// Compress a batch of memories.
     pub fn compress_memories(&self, memories: &[MemoryNode]) -> Vec<CompressedMemory> {
-        self.compressor.compress_batch(memories)
+        memories.iter().map(|m| self.compress_memory(m)).collect()
     }
 
     /// Estimate token count for a text string.

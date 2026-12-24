@@ -6,19 +6,16 @@
 //! - [`compression`]: Reduces memory content to key facts
 //! - [`decay`]: Applies time based salience decay
 //! - [`archival`]: Moves cold memories to archival storage
-//! - [`extraction`]: Extracts structured facts from memory content
 //! - [`forget`]: GDPR compliant memory deletion with audit trails
 
 /// Archival pipeline for moving cold memories to long term storage.
 pub mod archival;
-/// Memory content compression and key fact extraction.
+/// Memory content compression.
 pub mod compression;
 /// Consolidation engine that merges similar memories.
 pub mod consolidation;
 /// Time based salience decay.
 pub mod decay;
-/// Structured fact extraction from memory content.
-pub mod extraction;
 /// GDPR compliant memory deletion with audit trails.
 pub mod forget;
 
@@ -28,7 +25,6 @@ pub use consolidation::{
     ConsolidatedMemory, ConsolidationCandidate, ConsolidationEngine, cosine_similarity,
 };
 pub use decay::{DecayConfig, DecayEngine};
-pub use extraction::{ExtractedFact, FactExtractor};
 pub use forget::{ForgetEngine, ForgetRequest, ForgetResult};
 
 /// Test helper utilities (available in tests only).

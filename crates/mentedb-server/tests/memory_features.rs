@@ -984,3 +984,208 @@ async fn a_memory_in_view_that_was_replaced_is_corrected_once() {
     let (status, _) = send(&app, "POST", "/v1/context", Some(bad), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// A token no owner check limits.
+fn admin_token() -> String {
+    auth::create_token(JWT_SECRET, "", true, 1)
+}
+
+async fn store_for(app: &axum::Router, agent: &str, user: Option<&str>, text: &str) -> String {
+    let mut body = json!({ "agent_id": agent, "memory_type": "semantic", "content": text });
+    if let Some(user) = user {
+        body["user_id"] = json!(user);
+    }
+    let (status, body) = send(
+        app,
+        "POST",
+        "/v1/memories",
+        Some(body),
+        Some(&admin_token()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+const NOBODY: &str = "00000000-0000-0000-0000-000000000000";
+const USER: &str = "00000000-0000-0000-0000-0000000000a1";
+const OTHER_USER: &str = "00000000-0000-0000-0000-0000000000a2";
+
+/// The owners of a turn: the request's, else the token's agent, else nobody.
+#[tokio::test]
+async fn a_turn_sees_and_stores_only_what_its_owners_may() {
+    let (app, _tmp) = build_app(true);
+    let shared = store_for(&app, NOBODY, None, "the kestrel nests on the north cliff").await;
+    let mine = store_for(&app, AGENT, None, "my kestrel nests on the north cliff").await;
+    let users = store_for(
+        &app,
+        AGENT,
+        Some(USER),
+        "her kestrel nests on the north cliff",
+    )
+    .await;
+    store_for(
+        &app,
+        OTHER_AGENT,
+        None,
+        "their kestrel nests on the north cliff",
+    )
+    .await;
+
+    let bound = auth::create_token(JWT_SECRET, AGENT, false, 1);
+    let open = auth::create_token(JWT_SECRET, "", false, 1);
+    let cases = [
+        (&bound, None, AGENT, vec![&shared, &mine]),
+        (&bound, Some(USER), AGENT, vec![&shared, &mine, &users]),
+        (&open, None, NOBODY, vec![&shared]),
+    ];
+    // All the reads come first, so that no stored turn is among the results.
+    for (token, user, agent, expected) in &cases {
+        let mut turn = json!({
+            "user_message": "the kestrel nests on the north cliff",
+            "store": false,
+        });
+        if let Some(user) = user {
+            turn["user_id"] = json!(user);
+        }
+        let (status, body) = send(&app, "POST", "/v1/process_turn", Some(turn), Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut got = ids_in(&body["context"]);
+        got.sort();
+        let mut expected: Vec<String> = expected.iter().map(|id| id.to_string()).collect();
+        expected.sort();
+        assert_eq!(got, expected, "agent {agent}, user {user:?}");
+    }
+    for (token, user, agent, _) in &cases {
+        let mut turn = json!({ "user_message": format!("noted for {agent} and {user:?}") });
+        if let Some(user) = user {
+            turn["user_id"] = json!(user);
+        }
+        let (status, body) = send(&app, "POST", "/v1/process_turn", Some(turn), Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["episodic_id"].as_str().unwrap();
+        let (_, stored) = send(
+            &app,
+            "GET",
+            &format!("/v1/memories/{id}"),
+            None,
+            Some(&admin_token()),
+        )
+        .await;
+        assert_eq!(stored["agent_id"], *agent);
+        assert_eq!(stored["user_id"], user.unwrap_or(NOBODY));
+    }
+}
+
+/// What one user was already served is still new to another user of the agent.
+#[tokio::test]
+async fn each_user_has_their_own_delta() {
+    let (app, _tmp) = build_app(true);
+    let shared = store_for(&app, NOBODY, None, "the kestrel nests on the north cliff").await;
+    let token = auth::create_token(JWT_SECRET, AGENT, false, 1);
+    for (user, added) in [(USER, true), (OTHER_USER, true), (USER, false)] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/process_turn",
+            Some(json!({
+                "user_message": "the kestrel nests on the north cliff",
+                "user_id": user,
+                "store": false,
+            })),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = if added { json!([shared]) } else { json!([]) };
+        assert_eq!(body["delta_added"], expected, "{user}: {body}");
+    }
+}
+
+/// An edge can retire a memory, so both ends must be the caller's own; and
+/// history shows only the versions the caller may see.
+#[tokio::test]
+async fn edges_and_history_stay_within_the_callers_memories() {
+    let (app, _tmp) = build_app(true);
+    let mine = store_for(&app, AGENT, None, "the gate code is 1111").await;
+    let older = store_for(&app, AGENT, None, "kestrels eat voles").await;
+    let theirs = store_for(&app, OTHER_AGENT, None, "the vault code is 2222").await;
+    let token = auth::create_token(JWT_SECRET, AGENT, false, 1);
+    let link = |source: &str, target: &str| {
+        Some(json!({ "source": source, "target": target, "edge_type": "supersedes" }))
+    };
+    let missing = uuid::Uuid::new_v4().to_string();
+    for (source, target, expected) in [
+        (&mine, &theirs, StatusCode::FORBIDDEN),
+        (&theirs, &mine, StatusCode::FORBIDDEN),
+        (&mine, &missing, StatusCode::NOT_FOUND),
+        (&mine, &older, StatusCode::CREATED),
+    ] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/edges",
+            link(source, target),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+
+    // An edge across agents that is already there, as an admin may make one.
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/edges",
+        link(&older, &theirs),
+        Some(&admin_token()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let uri = format!("/v1/memories/{mine}/history");
+    let (_, body) = send(&app, "GET", &uri, None, Some(&token)).await;
+    assert_eq!(ids_in(&body["history"]), std::slice::from_ref(&older));
+    let (_, body) = send(&app, "GET", &uri, None, Some(&admin_token())).await;
+    assert_eq!(ids_in(&body["history"]), [older, theirs]);
+}
+
+/// A statement that a query cannot run is the caller's mistake, and says so.
+#[tokio::test]
+async fn statements_a_query_cannot_run_are_bad_requests() {
+    let (app, _tmp) = build_app(false);
+    let id = batch(
+        &app,
+        "/v1",
+        vec![memory("kestrels hover over fields", "semantic", &[])],
+    )
+    .await
+    .remove(0);
+    for (query, instead) in [
+        (format!("FORGET {id}"), "DELETE /v1/memories/{id}"),
+        (format!("RELATE {id} -> {id} AS related"), "POST /v1/edges"),
+        (
+            "CONSOLIDATE WHERE type = semantic".into(),
+            "POST /v1/consolidate",
+        ),
+        (
+            format!("TRAVERSE {id} DEPTH 1 WHERE type = semantic"),
+            "edge_type",
+        ),
+    ] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/recall",
+            Some(json!({ "query": query })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(instead),
+            "{query}: {body}"
+        );
+    }
+    let (status, _) = send(&app, "GET", &format!("/v1/memories/{id}"), None, None).await;
+    assert_eq!(status, StatusCode::OK, "FORGET deleted nothing");
+}

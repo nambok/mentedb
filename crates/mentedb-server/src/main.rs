@@ -618,7 +618,10 @@ async fn main() -> Result<()> {
     // Self-organizing sharding: off unless MENTEDB_SHARDING is set. When on, the
     // fleet gossips membership and forwards each request to the node that owns the
     // agent, so N nodes shard themselves with no external coordinator.
-    let cluster = cluster::Cluster::from_env();
+    let cluster = cluster::Cluster::from_env(auth::NodeAuth::new(
+        verifier.as_ref(),
+        jwt_secret.as_deref(),
+    ));
     if let Some(c) = &cluster {
         c.spawn_gossip();
     }

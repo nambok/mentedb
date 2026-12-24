@@ -7,7 +7,9 @@
 //! single-writer lock, so an agent's database is only ever written by one node.
 //!
 //! Off unless `MENTEDB_SHARDING` is set. Routing needs JWT auth (the agent id comes
-//! from the token); without a `--jwt-secret` the middleware is a pass-through.
+//! from the token); without it the middleware is a pass-through. Every node must
+//! have the same token secret: nodes sign their gossip with it, and requests are
+//! only forwarded to nodes learned from signed gossip or from a seed's answer.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +25,8 @@ use axum::{
 use mentedb::sharding::gossip::{GossipMembership, GossipTransport, GossipView};
 use mentedb::sharding::{NodeRegistry, placement};
 
+use crate::auth::NodeAuth;
+use crate::error::ApiError;
 use crate::state::AppState;
 
 /// Path peers POST their gossip view to (and the reply carries ours back).
@@ -34,17 +38,20 @@ const FORWARDED: &str = "x-mentedb-forwarded";
 #[derive(Clone)]
 pub struct HttpGossip {
     client: reqwest::Client,
+    auth: NodeAuth,
 }
 
 impl GossipTransport for HttpGossip {
     async fn exchange(&self, peer_addr: &str, ours: GossipView) -> Result<GossipView, String> {
         let url = format!("{}{}", peer_addr.trim_end_matches('/'), GOSSIP_PATH);
-        let resp = self
-            .client
-            .post(&url)
-            .json(&ours)
+        let mut req = self.client.post(&url).json(&ours);
+        if let Some(token) = self.auth.token() {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
             .send()
             .await
+            .and_then(|r| r.error_for_status())
             .map_err(|e| e.to_string())?;
         resp.json::<GossipView>().await.map_err(|e| e.to_string())
     }
@@ -58,6 +65,7 @@ pub struct Cluster {
     node_id: String,
     membership: Arc<Membership>,
     http: reqwest::Client,
+    auth: NodeAuth,
 }
 
 impl Cluster {
@@ -67,7 +75,9 @@ impl Cluster {
     /// - `MENTEDB_NODE_ID` (defaults to `$HOSTNAME`, else `node-<pid>`).
     /// - `MENTEDB_NODE_ADDR` this node's base URL peers reach it at (required).
     /// - `MENTEDB_SEEDS` comma-separated peer base URLs to bootstrap from.
-    pub fn from_env() -> Option<Self> {
+    ///
+    /// `auth` is how its nodes know each other.
+    pub fn from_env(auth: NodeAuth) -> Option<Self> {
         let enabled = std::env::var("MENTEDB_SHARDING")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -91,6 +101,23 @@ impl Cluster {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        match &auth {
+            NodeAuth::Shared { .. } => {}
+            NodeAuth::Open => tracing::warn!(
+                "sharding is on without authentication: anyone who can reach this node can \
+                 join the cluster. Set the same --jwt-secret on every node"
+            ),
+            NodeAuth::NoSecret => tracing::error!(
+                "sharding is on but nodes have no shared secret to sign with, so they refuse \
+                 each other. Set the same --jwt-secret on every node, beside the public key"
+            ),
+        }
+        tracing::info!(node = %node_id, "sharding enabled: self-organizing gossip fleet");
+        Some(Self::new(node_id, node_addr, seeds, auth))
+    }
+
+    /// A node reachable at `node_addr` that joins through `seeds`.
+    pub fn new(node_id: String, node_addr: String, seeds: Vec<String>, auth: NodeAuth) -> Self {
         let http = reqwest::Client::new();
         let membership = Arc::new(GossipMembership::new(
             node_id.clone(),
@@ -99,14 +126,25 @@ impl Cluster {
             Duration::from_secs(15),
             HttpGossip {
                 client: http.clone(),
+                auth: auth.clone(),
             },
         ));
-        tracing::info!(node = %node_id, "sharding enabled: self-organizing gossip fleet");
-        Some(Self {
+        Self {
             node_id,
             membership,
             http,
-        })
+            auth,
+        }
+    }
+
+    /// Whether a gossip request comes from a node of this cluster.
+    pub fn authorize(&self, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+        self.auth.authorize(headers)
+    }
+
+    /// One gossip round with a few peers.
+    pub async fn gossip_once(&self) {
+        self.membership.round().await;
     }
 
     /// How many nodes the gossip layer currently considers live.
@@ -132,7 +170,7 @@ impl Cluster {
 }
 
 /// Handler for `GOSSIP_PATH`: merge a peer's view and answer with ours. 404 when
-/// sharding is off.
+/// sharding is off. The auth middleware has checked that a node is asking.
 pub async fn gossip_handler(
     State(state): State<Arc<AppState>>,
     Json(incoming): Json<GossipView>,
