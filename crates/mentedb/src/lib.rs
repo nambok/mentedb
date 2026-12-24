@@ -127,6 +127,7 @@ pub mod reranker;
 /// Field updates, supersession, paged listing, per call hybrid recall options
 /// and batched access statistics: the primitives a hosting server needs.
 pub mod hosting;
+pub use asked::{Asked, AskedConfig};
 pub use hosting::{HybridOptions, MemoryPage, MemoryPatch};
 pub use in_view::{Correction, InView, ViewChange};
 pub use intentions::IntentionConfig;
@@ -140,6 +141,9 @@ pub(crate) mod mmr;
 /// Memories that come up in the situations they are for.
 pub mod situations;
 
+/// Questions about the memories themselves: what was done last, what is known
+/// about the user.
+pub mod asked;
 /// Things to do later, and when they come up.
 pub mod intentions;
 
@@ -401,6 +405,10 @@ fn embed_exactly(embedder: &dyn EmbeddingProvider, texts: &[&str]) -> MenteResul
 /// enough that pass it.
 const MAX_FILTERED_FETCH: usize = 4096;
 
+/// Agents and users whose conversation is followed at once, and how many of
+/// their turns.
+const MAX_OWNED_TRAJECTORIES: usize = 512;
+const MAX_OWNED_TURNS: usize = 50;
 /// Nearest memories a new memory is compared with for contradictions and links.
 const WRITE_INFERENCE_CANDIDATES: usize = 20;
 /// Nearest memories a new memory is compared with for duplicates.
@@ -484,6 +492,8 @@ pub struct CognitiveConfig {
     pub situations: SituationConfig,
     /// When things to do later come up.
     pub intentions: IntentionConfig,
+    /// Questions about the memories themselves (see [`asked`]).
+    pub asked: AskedConfig,
     /// How memories used together bring each other along.
     pub use_links: UseLinkConfig,
     /// When injection and turn recall return nothing instead of a weak match.
@@ -686,6 +696,7 @@ impl Default for CognitiveConfig {
             passages: PassageConfig::default(),
             situations: SituationConfig::default(),
             intentions: IntentionConfig::default(),
+            asked: AskedConfig::default(),
             use_links: UseLinkConfig::default(),
             abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
@@ -920,6 +931,9 @@ pub struct MenteDb {
     pain: RwLock<PainRegistry>,
     /// Trajectory tracker for conversation patterns.
     trajectory: RwLock<TrajectoryTracker>,
+    /// The same for turns of one agent or user, so that what is expected next
+    /// for one never tells another what they talked about.
+    owned_trajectories: RwLock<HashMap<(AgentId, UserId), TrajectoryTracker>>,
     /// Cognition stream for token-level monitoring.
     stream: CognitionStream,
     /// Phantom tracker for detecting referenced-but-missing knowledge.
@@ -1202,6 +1216,7 @@ impl MenteDb {
         let decay = DecayEngine::new(cognitive_config.decay_config.clone());
         let consolidation = ConsolidationEngine::new();
         let pain = RwLock::new(PainRegistry::new(cognitive_config.pain_max_warnings));
+        let owned_trajectories = RwLock::new(HashMap::new());
         let trajectory = RwLock::new(TrajectoryTracker::new(
             cognitive_config.trajectory_max_turns,
         ));
@@ -1272,6 +1287,7 @@ impl MenteDb {
             consolidation,
             pain,
             trajectory,
+            owned_trajectories,
             stream,
             phantom,
             speculative,
@@ -3236,11 +3252,14 @@ impl MenteDb {
             ..Default::default()
         };
 
-        // Collapse exact-content duplicates: keep the healthiest copy, forget
-        // the rest.
-        let mut by_content: HashMap<&str, Vec<&MemoryNode>> = HashMap::new();
+        // Collapse exact-content duplicates of one owner: keep the healthiest
+        // copy, forget the rest.
+        let mut by_content: HashMap<_, Vec<&MemoryNode>> = HashMap::new();
         for n in &always {
-            by_content.entry(n.content.as_str()).or_default().push(n);
+            by_content
+                .entry((n.agent_id, n.user_id, n.content.as_str()))
+                .or_default()
+                .push(n);
         }
         let mut prune_ids: HashSet<MemoryId> = HashSet::new();
         for (_content, mut group) in by_content {
@@ -5096,6 +5115,33 @@ impl MenteDb {
     /// Returns None if no trajectory has been recorded.
     pub fn get_resume_context(&self) -> Option<String> {
         self.trajectory.read().get_resume_context()
+    }
+
+    /// Record a turn of one owner and predict their next topics. The turns of
+    /// nobody in particular are those of [`Self::record_trajectory_turn`].
+    pub(crate) fn follow_turn(
+        &self,
+        agent: AgentId,
+        user: UserId,
+        turn: TrajectoryNode,
+    ) -> Vec<String> {
+        if agent.is_nil() && user.is_nil() {
+            self.record_trajectory_turn(turn);
+            return self.predict_next_topics();
+        }
+        let mut owned = self.owned_trajectories.write();
+        if owned.len() >= MAX_OWNED_TRAJECTORIES && !owned.contains_key(&(agent, user)) {
+            // The one silent longest makes room.
+            let last = |t: &TrajectoryTracker| t.get_trajectory().last().map_or(0, |n| n.timestamp);
+            if let Some(oldest) = owned.iter().min_by_key(|(_, t)| last(t)).map(|(k, _)| *k) {
+                owned.remove(&oldest);
+            }
+        }
+        let tracker = owned
+            .entry((agent, user))
+            .or_insert_with(|| TrajectoryTracker::new(MAX_OWNED_TURNS));
+        tracker.record_turn(turn);
+        tracker.predict_next_topics()
     }
 
     /// Predict the next likely topics based on conversation trajectory.

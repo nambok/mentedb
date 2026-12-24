@@ -317,7 +317,7 @@ type SessionKey = (String, AgentId, UserId);
 /// Sessions kept in memory at once.
 const MAX_SESSION_LINES: usize = 1024;
 
-fn now_micros() -> Timestamp {
+pub(crate) fn now_micros() -> Timestamp {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

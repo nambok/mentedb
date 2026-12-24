@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::MenteDb;
+use crate::asked::AskedScope;
 use crate::hosting::HybridOptions;
 use crate::injection::OmittedPin;
 use crate::intentions::IntentionScope;
@@ -369,12 +370,17 @@ impl MenteDb {
             &query_embedding,
             input.agent_id.map(AgentId),
             input.user_id.map(UserId),
+            input.session_id.as_deref(),
             bounded_pins,
         )?;
         let current_ids: Vec<MemoryId> = found.context.iter().map(|sm| sm.memory.id).collect();
 
         // §2: Pain signals
-        let pain_warnings = self.check_pain_signals(&input.user_message);
+        let pain_warnings = self.check_pain_signals(
+            &input.user_message,
+            input.agent_id.map(AgentId),
+            input.user_id.map(UserId),
+        );
 
         // §2b: Delta tracking
         let delta = delta_tracker.compute_delta(&current_ids, &delta_tracker.last_served.clone());
@@ -502,6 +508,7 @@ impl MenteDb {
         query_embedding: &[f32],
         agent: Option<AgentId>,
         user: Option<UserId>,
+        session: Option<&str>,
         bounded_pins: bool,
     ) -> crate::MenteResult<TurnContext> {
         // What the cache expected for this topic joins the search as extra
@@ -576,6 +583,28 @@ impl MenteDb {
                 score: PINNED_CONTEXT_SCORE,
             });
         }
+        // And what answers a question about the memories themselves.
+        if let Some(asked) = self.asked(user_message, query_embedding) {
+            let answers = self.answers_to(
+                asked,
+                &AskedScope {
+                    agent,
+                    user,
+                    session,
+                    excluded: &pinned,
+                },
+            );
+            for memory in answers {
+                woken += 1;
+                context.retain(|m| m.memory.id != memory.id);
+                context.push(ScoredMemory {
+                    memory,
+                    score: PINNED_CONTEXT_SCORE,
+                });
+            }
+        }
+        // Examples a standing rule is found by were never said by anybody.
+        context.retain(|m| !m.memory.tags.iter().any(|t| t.starts_with("mode-exemplar")));
         let pinned_ids = selection.pins.iter().map(|n| n.id).collect();
         context.extend(selection.pins.into_iter().map(|memory| ScoredMemory {
             memory,
@@ -590,7 +619,12 @@ impl MenteDb {
         })
     }
 
-    fn check_pain_signals(&self, user_message: &str) -> Vec<PainWarning> {
+    fn check_pain_signals(
+        &self,
+        user_message: &str,
+        agent: Option<AgentId>,
+        user: Option<UserId>,
+    ) -> Vec<PainWarning> {
         let context_words: Vec<String> = user_message
             .split_whitespace()
             .map(|w| w.to_lowercase())
@@ -608,7 +642,11 @@ impl MenteDb {
                             .any(|ctx| ctx.contains(&trigger.to_lowercase()))
                     })
                     .count();
-                if matched > 0 {
+                // One that came of a memory is for those who may see it.
+                let theirs = self.get_memory(s.memory_id).map_or(true, |n| {
+                    crate::agent_visible(n.agent_id, agent) && crate::user_visible(n.user_id, user)
+                });
+                if matched > 0 && theirs {
                     let relevance = matched as f32 / s.trigger_keywords.len().max(1) as f32;
                     let score = s.intensity * relevance;
                     Some((s, score))
@@ -1066,8 +1104,7 @@ impl MenteDb {
             open_questions: Vec::new(),
             timestamp: now_us(),
         };
-        self.record_trajectory_turn(node);
-        let predictions = self.predict_next_topics();
+        let predictions = self.follow_turn(agent_id, user_id, node);
 
         // Ghost memory: store speculative content at low confidence
         let has_speculation = SPECULATION_INDICATORS

@@ -36,6 +36,7 @@ use mentedb_core::types::{AgentId, MemoryId, UserId};
 use mentedb_storage::PageId;
 
 use crate::MenteDb;
+use crate::asked::{Asked, AskedScope};
 use crate::hosting::HybridOptions;
 use crate::intentions::IntentionScope;
 use crate::recall::RecallRequest;
@@ -237,6 +238,11 @@ pub enum SelectionReason {
     Due,
     /// Something to do later whose moment the message tells of.
     Moment,
+    /// Among the last things done, which is what the message asks for (see
+    /// [`crate::asked`]).
+    LastWork,
+    /// Among what is known about the user, which is what the message asks for.
+    AboutUser,
 }
 
 impl SelectionReason {
@@ -249,6 +255,8 @@ impl SelectionReason {
             Self::Situation => "situation",
             Self::Due => "due",
             Self::Moment => "moment",
+            Self::LastWork => "last_work",
+            Self::AboutUser => "about_user",
         }
     }
 }
@@ -1027,6 +1035,37 @@ impl MenteDb {
                     None => SelectionReason::Due,
                 },
             });
+        }
+        // A question about the memories themselves is answered from all of
+        // them, whatever resembles it.
+        let asking = message.or(query.query_text).filter(|_| {
+            // The vector of a blended query is not that of the message.
+            message.is_none() || message == query.query_text
+        });
+        if let Some(asked) = asking.and_then(|m| self.asked(m, query.embedding)) {
+            let mut held = excluded.clone();
+            held.extend(result.iter().map(|c| c.node.id));
+            let answers = self.answers_to(
+                asked,
+                &AskedScope {
+                    agent: query.agent_id,
+                    user: query.user_id,
+                    session: query.session_id,
+                    excluded: &held,
+                },
+            );
+            for node in answers {
+                woken += 1;
+                selected.retain(|c| c.node.id != node.id);
+                result.push(InjectionCandidate {
+                    node,
+                    score: 1.0,
+                    reason: match asked {
+                        Asked::LastWork => SelectionReason::LastWork,
+                        Asked::AboutMe => SelectionReason::AboutUser,
+                    },
+                });
+            }
         }
         let abstained = abstained && woken == 0;
 
