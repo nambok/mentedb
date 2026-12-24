@@ -605,12 +605,31 @@ impl WriteInferenceEngine {
                     && let Ok(verdict) = llm.detect_contradiction(&old_summary, &new_summary).await
                 {
                     match verdict {
-                        ContradictionVerdict::Contradicts { reason } => {
-                            actions.push(InferredAction::FlagContradiction {
-                                existing: existing.id,
-                                new: new_memory.id,
-                                reason,
-                            });
+                        ContradictionVerdict::Contradicts { stands, reason } => {
+                            let old_stands = stands == Some(existing.id.to_string());
+                            let (loser, newer) = if old_stands {
+                                (new_memory, existing)
+                            } else {
+                                (existing, new_memory)
+                            };
+                            match self.config.contradiction_policy {
+                                ContradictionPolicy::Supersede if !newer.may_replace(loser) => {}
+                                ContradictionPolicy::Supersede => {
+                                    actions.push(InferredAction::InvalidateMemory {
+                                        memory: loser.id,
+                                        superseded_by: newer.id,
+                                        valid_until: loser
+                                            .replaced_at(newer, new_memory.created_at),
+                                    });
+                                }
+                                ContradictionPolicy::Flag => {
+                                    actions.push(InferredAction::FlagContradiction {
+                                        existing: existing.id,
+                                        new: new_memory.id,
+                                        reason,
+                                    });
+                                }
+                            }
                         }
                         ContradictionVerdict::Supersedes { winner, reason } => {
                             let winner_is_new = winner == new_memory.id.to_string();

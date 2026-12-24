@@ -16,6 +16,7 @@ use mentedb_cognitive::llm::{
     ClusterMember, CognitiveLlmService, ConsolidationDecision, ContradictionVerdict, LlmJudge,
     MemorySummary,
 };
+use mentedb_cognitive::write_inference::ContradictionPolicy;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
 use mentedb_core::memory::MemoryType;
@@ -390,7 +391,9 @@ impl MenteDb {
     /// produced ~0% precision. Here, for each candidate the engine gathers
     /// same-agent, same-scope neighbors above the similarity floor
     /// and asks the judge to read both texts:
-    ///   - `Contradicts` becomes a `Contradicts` edge (both kept, flagged).
+    ///   - `Contradicts` closes the one the judge does not believe, as a
+    ///     `Supersedes` does. Under [`ContradictionPolicy::Flag`] both are kept
+    ///     and linked by a `Contradicts` edge instead.
     ///   - `Supersedes` invalidates the loser and records a `Supersedes` edge.
     ///   - `Compatible` (or any judge/parse error) does nothing.
     ///
@@ -479,12 +482,47 @@ impl MenteDb {
         found.truncate(max_checks);
         let pairs: Vec<(MemoryNode, MemoryNode)> =
             found.into_iter().map(|(_, a, b)| (a, b)).collect();
-        if pairs.is_empty() {
-            return Ok(0);
-        }
+        Ok(self.judge_pairs(&pairs, judge).await)
+    }
 
-        // Phase 2: ask the judge to read each pair (no locks held).
+    /// Judge pairs somebody already suspects, `(newer, older)`: an extractor
+    /// that names the memory a new fact corrects, for example. A suspicion
+    /// closes nothing by itself: the judge reads both texts, and what follows
+    /// is what [`Self::detect_conflicts_with_llm`] does with its verdicts.
+    /// Pairs of different agents or users, conversation turns, memories that
+    /// are no longer current and pairs judged before are skipped. Returns the
+    /// number of conflict edges recorded.
+    pub async fn judge_suspected_conflicts<J: LlmJudge>(
+        &self,
+        suspected: &[(MemoryId, MemoryId)],
+        judge: J,
+    ) -> MenteResult<usize> {
+        let pairs: Vec<(MemoryNode, MemoryNode)> = suspected
+            .iter()
+            .filter(|(a, b)| a != b && !self.has_conflict_edge(*a, *b))
+            .filter_map(|(a, b)| self.current_pair(*a, *b))
+            .collect();
+        Ok(self.judge_pairs(&pairs, judge).await)
+    }
+
+    /// Both memories, if they are current, belong to the same agent and user,
+    /// and can be replaced at all.
+    fn current_pair(&self, a: MemoryId, b: MemoryId) -> Option<(MemoryNode, MemoryNode)> {
+        let (a, b) = (self.get_memory(a).ok()?, self.get_memory(b).ok()?);
+        let open = |n: &MemoryNode| !n.is_invalidated() && !n.stands_alone();
+        (open(&a) && open(&b) && a.agent_id == b.agent_id && a.user_id == b.user_id)
+            .then_some((a, b))
+    }
+
+    /// Let the judge read each pair and apply its verdicts. No lock is held
+    /// while it reads. A pair whose call failed is left as it is.
+    async fn judge_pairs<J: LlmJudge>(
+        &self,
+        pairs: &[(MemoryNode, MemoryNode)],
+        judge: J,
+    ) -> usize {
         let svc = CognitiveLlmService::new(judge);
+        let flag = self.flags_contradictions();
         enum Act {
             Contradict {
                 a: MemoryId,
@@ -497,36 +535,29 @@ impl MenteDb {
             },
         }
         let mut acts: Vec<Act> = Vec::new();
-        for (a, b) in &pairs {
-            match svc
+        for (a, b) in pairs {
+            let Ok(verdict) = svc
                 .detect_contradiction(&conflict_summary(a), &conflict_summary(b))
                 .await
-            {
-                Ok(ContradictionVerdict::Contradicts { reason }) => acts.push(Act::Contradict {
-                    a: a.id,
-                    b: b.id,
-                    reason,
-                }),
-                Ok(ContradictionVerdict::Supersedes { winner, .. }) => {
-                    let (w, l) = if winner == a.id.to_string() {
-                        (a, b)
-                    } else {
-                        (b, a)
-                    };
-                    // Both stay when the later one is only a suggestion, a plan
-                    // or someone else's view.
-                    if w.may_replace(l) {
-                        acts.push(Act::Supersede {
-                            winner: w.id,
-                            loser: l.id,
-                        });
+            else {
+                continue;
+            };
+            match verdict {
+                ContradictionVerdict::Contradicts { reason, .. } if flag => {
+                    acts.push(Act::Contradict {
+                        a: a.id,
+                        b: b.id,
+                        reason,
+                    })
+                }
+                verdict => {
+                    if let Some((winner, loser)) = which_stands(&verdict, a, b) {
+                        acts.push(Act::Supersede { winner, loser });
                     }
                 }
-                _ => {} // Compatible, or judge/parse error: nothing.
             }
         }
 
-        // Phase 3: apply edges and invalidations.
         let now = now_micros();
         let mut recorded = 0usize;
         for act in acts {
@@ -543,30 +574,103 @@ impl MenteDb {
                         label: Some(reason),
                     })
                     .is_ok(),
-                Act::Supersede { winner, loser } => {
-                    let at = match (self.get_memory(loser), self.get_memory(winner)) {
-                        (Ok(l), Ok(w)) => l.replaced_at(&w, now),
-                        _ => now,
-                    };
-                    let _ = self.invalidate_memory(loser, at);
-                    self.relate(MemoryEdge {
-                        source: winner,
-                        target: loser,
-                        edge_type: EdgeType::Supersedes,
-                        weight: 1.0,
-                        created_at: now,
-                        valid_from: Some(at),
-                        valid_until: None,
-                        label: None,
-                    })
-                    .is_ok()
-                }
+                Act::Supersede { winner, loser } => self.replace_with(winner, loser, now),
             };
             if ok {
                 recorded += 1;
             }
         }
-        Ok(recorded)
+        recorded
+    }
+
+    /// Close `loser`, because `winner` stands in its place, and link the two.
+    fn replace_with(&self, winner: MemoryId, loser: MemoryId, now: u64) -> bool {
+        let at = match (self.get_memory(loser), self.get_memory(winner)) {
+            (Ok(l), Ok(w)) => l.replaced_at(&w, now),
+            _ => now,
+        };
+        let _ = self.invalidate_memory(loser, at);
+        self.relate(MemoryEdge {
+            source: winner,
+            target: loser,
+            edge_type: EdgeType::Supersedes,
+            weight: 1.0,
+            created_at: now,
+            valid_from: Some(at),
+            valid_until: None,
+            label: None,
+        })
+        .is_ok()
+    }
+
+    /// Whether the caller asked to decide contradictions on their own.
+    fn flags_contradictions(&self) -> bool {
+        self.cognitive_config.inference_config.contradiction_policy == ContradictionPolicy::Flag
+    }
+
+    /// Settle memories that were left standing against each other: up to
+    /// `max_checks` pairs linked by a `Contradicts` edge, oldest first.
+    ///
+    /// The judge reads each pair again and says which one to believe. The other
+    /// one is closed and kept as history. When both can be true after all, or
+    /// one of them is no longer current, only the link goes. A pair whose call
+    /// failed stays for the next time. Under [`ContradictionPolicy::Flag`] this
+    /// does nothing. Returns `(settled, failed)`.
+    ///
+    /// Link removals are not logged: call [`Self::save_rechecked`] when
+    /// `settled` is not zero. After a crash before that the links are back, and
+    /// the next call removes them again without asking the judge.
+    pub async fn settle_conflicts_with_llm<J: LlmJudge>(
+        &self,
+        judge: J,
+        max_checks: usize,
+    ) -> MenteResult<(usize, usize)> {
+        if self.flags_contradictions() {
+            return Ok((0, 0));
+        }
+        let mut open: Vec<(u64, MemoryId, MemoryId)> = self
+            .graph()
+            .conflict_edges()
+            .into_iter()
+            .filter(|(_, _, kind, _)| *kind == EdgeType::Contradicts)
+            .map(|(a, b, _, _)| {
+                let said = |id| self.get_memory(id).map_or(0, |n| n.created_at);
+                (said(a).max(said(b)), a, b)
+            })
+            .collect();
+        open.sort();
+
+        let svc = CognitiveLlmService::new(judge);
+        let (mut asked, mut settled, mut failed) = (0usize, 0usize, 0usize);
+        for (_, a, b) in open {
+            let mut stands = None;
+            if let Some((x, y)) = self.current_pair(a, b) {
+                if asked == max_checks {
+                    continue;
+                }
+                asked += 1;
+                match svc
+                    .detect_contradiction(&conflict_summary(&x), &conflict_summary(&y))
+                    .await
+                {
+                    Ok(verdict) => stands = which_stands(&verdict, &x, &y),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "settling a contradiction failed");
+                        failed += 1;
+                        continue;
+                    }
+                }
+            }
+            for (from, to) in [(a, b), (b, a)] {
+                self.graph()
+                    .remove_edge_of_type(from, to, EdgeType::Contradicts);
+            }
+            if let Some((winner, loser)) = stands {
+                self.replace_with(winner, loser, now_micros());
+            }
+            settled += 1;
+        }
+        Ok((settled, failed))
     }
 
     /// One-time cleanup: remove the conflict edges the old write-time heuristic
@@ -737,6 +841,30 @@ impl MenteDb {
         }
         false
     }
+}
+
+/// `(winner, loser)` of two memories after a verdict, or None when both stay:
+/// they fit together, or the one to believe is only a suggestion, a plan or
+/// someone else's view.
+fn which_stands(
+    verdict: &ContradictionVerdict,
+    a: &MemoryNode,
+    b: &MemoryNode,
+) -> Option<(MemoryId, MemoryId)> {
+    let named = match verdict {
+        ContradictionVerdict::Compatible { .. } => return None,
+        ContradictionVerdict::Supersedes { winner, .. } => parse_id(winner),
+        ContradictionVerdict::Contradicts { stands, .. } => stands.as_deref().and_then(parse_id),
+    };
+    let version = |n: &MemoryNode| (n.effective_time(), n.created_at);
+    let (winner, loser) = match named {
+        Some(id) if id == a.id => (a, b),
+        Some(id) if id == b.id => (b, a),
+        // The judge named neither: the later one is what was said last.
+        _ if version(a) > version(b) => (a, b),
+        _ => (b, a),
+    };
+    winner.may_replace(loser).then_some((winner.id, loser.id))
 }
 
 /// Whether two texts are the same words in the same order, ignoring case and
@@ -1055,54 +1183,195 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn detect_conflicts_flags_contradiction_via_judge() {
-        let (db, path) = open_db("conflict");
+    fn pair(db: &MenteDb, one: &str, other: &str) -> (MemoryId, MemoryId) {
         let agent = AgentId(uuid::Uuid::new_v4());
-        let a = store(
-            &db,
-            agent,
-            "User prefers tabs for indentation",
-            &["scope:global"],
-        );
-        let b = store(
-            &db,
-            agent,
-            "User prefers spaces for indentation",
-            &["scope:global"],
-        );
+        let a = store(db, agent, one, &["scope:global"]);
+        let b = store(db, agent, other, &["scope:global"]);
+        (a, b)
+    }
 
-        // Loose bands so the hash-embedding neighbor qualifies as a candidate
-        // (hash similarity is not semantic). The judge says they contradict.
-        let params = ConflictDetectionParams {
+    fn disagree(db: &MenteDb, a: MemoryId, b: MemoryId) {
+        db.relate(MemoryEdge {
+            source: a,
+            target: b,
+            edge_type: EdgeType::Contradicts,
+            weight: 1.0,
+            created_at: now_micros(),
+            valid_from: None,
+            valid_until: None,
+            label: None,
+        })
+        .unwrap();
+    }
+
+    fn linked(db: &MenteDb, from: MemoryId, to: MemoryId, kind: EdgeType) -> bool {
+        db.graph()
+            .read_graph()
+            .outgoing(from)
+            .iter()
+            .any(|(t, e)| *t == to && e.edge_type == kind)
+    }
+
+    /// Loose bands, so that the neighbor found by a hash is judged at all.
+    fn any_pair() -> ConflictDetectionParams {
+        ConflictDetectionParams {
             check_floor: -1.0,
             near_identical: 1.0,
             ..Default::default()
-        };
-        let judge = MockLlmJudge::new(r#"{"verdict":"contradicts","reason":"tabs vs spaces"}"#);
-        let recorded = db
-            .detect_conflicts_with_llm(&[b], judge, &params, 8)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_contradiction_is_settled_and_never_left_open() {
+        // The judge believes the older one, then names none, so the later stands.
+        for named in [true, false] {
+            let (db, path) = open_db("conflict");
+            let (a, b) = pair(
+                &db,
+                "User prefers tabs for indentation",
+                "User prefers spaces for indentation",
+            );
+            let verdict = if named {
+                format!(r#"{{"verdict":"contradicts","standing_id":"{a}","reason":"exact"}}"#)
+            } else {
+                r#"{"verdict":"contradicts","reason":"tabs vs spaces"}"#.to_string()
+            };
+            let (winner, loser) = if named { (a, b) } else { (b, a) };
+            let recorded = db
+                .detect_conflicts_with_llm(&[b], MockLlmJudge::new(verdict), &any_pair(), 8)
+                .await
+                .unwrap();
+            assert_eq!(recorded, 1);
+            assert!(db.get_memory(loser).unwrap().is_invalidated());
+            assert!(!db.get_memory(winner).unwrap().is_invalidated());
+            assert!(linked(&db, winner, loser, EdgeType::Supersedes));
+            assert_eq!(db.conflict_edge_counts().0, 0, "nothing left to decide");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_decides_alone_still_gets_both() {
+        let (mut db, path) = open_db("flag");
+        db.cognitive_config.inference_config.contradiction_policy = ContradictionPolicy::Flag;
+        let (a, b) = pair(
+            &db,
+            "User prefers tabs for indentation",
+            "User prefers spaces for indentation",
+        );
+        let verdict = r#"{"verdict":"contradicts","reason":"tabs vs spaces"}"#;
+        for expected in [1, 0] {
+            let recorded = db
+                .detect_conflicts_with_llm(&[b], MockLlmJudge::new(verdict), &any_pair(), 8)
+                .await
+                .unwrap();
+            assert_eq!(recorded, expected, "judged once");
+        }
+        assert!(linked(&db, b, a, EdgeType::Contradicts));
+        let settled = db
+            .settle_conflicts_with_llm(MockLlmJudge::new(verdict), 8)
             .await
             .unwrap();
-        assert_eq!(recorded, 1, "one contradiction edge expected");
+        assert_eq!(settled, (0, 0));
+        assert!(linked(&db, b, a, EdgeType::Contradicts));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
 
-        let has_edge = {
-            let g = db.graph().read_graph();
-            g.outgoing(b)
-                .iter()
-                .any(|(t, e)| *t == a && e.edge_type == EdgeType::Contradicts)
-        };
-        assert!(has_edge, "expected a Contradicts edge b -> a");
-
-        // Idempotent: the pair already carries a conflict edge, so a second sweep
-        // records nothing.
-        let judge2 = MockLlmJudge::new(r#"{"verdict":"contradicts","reason":"x"}"#);
-        let again = db
-            .detect_conflicts_with_llm(&[b], judge2, &params, 8)
+    #[tokio::test]
+    async fn old_contradictions_are_settled_and_stay_settled() {
+        let (db, path) = open_db("settle");
+        let (a, b) = pair(&db, "The office is on floor 3", "The office is on floor 5");
+        disagree(&db, a, b);
+        let failed = db
+            .settle_conflicts_with_llm(MockLlmJudge::new("no answer"), 8)
             .await
             .unwrap();
-        assert_eq!(again, 0, "existing conflict edge must not be re-judged");
+        assert_eq!(failed, (0, 1));
+        assert!(
+            linked(&db, a, b, EdgeType::Contradicts),
+            "tried again later"
+        );
 
+        let verdict = format!(r#"{{"verdict":"contradicts","standing_id":"{a}","reason":"x"}}"#);
+        let settled = db
+            .settle_conflicts_with_llm(MockLlmJudge::new(verdict), 8)
+            .await
+            .unwrap();
+        assert_eq!(settled, (1, 0));
+        db.save_rechecked().unwrap();
+        drop(db);
+
+        let db =
+            MenteDb::open_with_embedder(&path, Box::new(HashEmbeddingProvider::new(256))).unwrap();
+        assert!(db.get_memory(b).unwrap().is_invalidated());
+        assert!(!db.get_memory(a).unwrap().is_invalidated());
+        assert!(linked(&db, a, b, EdgeType::Supersedes));
+        assert!(!linked(&db, a, b, EdgeType::Contradicts));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn a_suspicion_alone_closes_nothing() {
+        let (db, path) = open_db("suspect");
+        let (moved, database) = pair(
+            &db,
+            "TaskPilot runs on AWS in Dublin",
+            "TaskPilot uses Postgres",
+        );
+        let fits = MockLlmJudge::new(r#"{"verdict":"compatible","reason":"place and database"}"#);
+        let pairs = [(database, moved)];
+        assert_eq!(db.judge_suspected_conflicts(&pairs, fits).await.unwrap(), 0);
+        assert!(!db.get_memory(moved).unwrap().is_invalidated());
+
+        let yes = || {
+            MockLlmJudge::new(format!(
+                r#"{{"verdict":"supersedes","superseding_id":"{database}","reason":"x"}}"#
+            ))
+        };
+        assert_eq!(
+            db.judge_suspected_conflicts(&pairs, yes()).await.unwrap(),
+            1
+        );
+        assert!(db.get_memory(moved).unwrap().is_invalidated());
+        assert_eq!(
+            db.judge_suspected_conflicts(&pairs, yes()).await.unwrap(),
+            0
+        );
+
+        let (_, stranger) = pair(&db, "one", "another");
+        let foreign = [(database, stranger)];
+        assert_eq!(
+            db.judge_suspected_conflicts(&foreign, yes()).await.unwrap(),
+            0
+        );
+        assert!(!db.get_memory(stranger).unwrap().is_invalidated());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn what_fits_together_or_is_over_needs_no_verdict() {
+        let (db, path) = open_db("fits");
+        let (a, b) = pair(
+            &db,
+            "Ana works at the hospital",
+            "Ben works at the hospital",
+        );
+        disagree(&db, a, b);
+        let (c, d) = pair(&db, "The office is on floor 3", "The office is on floor 5");
+        disagree(&db, c, d);
+        db.invalidate_memory(c, now_micros()).unwrap();
+        // One call allowed: the pair that is over costs none.
+        let judge = MockLlmJudge::new(r#"{"verdict":"compatible","reason":"two people"}"#);
+        let settled = db.settle_conflicts_with_llm(judge, 1).await.unwrap();
+        assert_eq!(settled, (2, 0));
+        assert_eq!(db.conflict_edge_counts(), (0, 0));
+        for id in [a, b, d] {
+            assert!(!db.get_memory(id).unwrap().is_invalidated());
+        }
         drop(db);
         let _ = std::fs::remove_dir_all(&path);
     }

@@ -76,7 +76,12 @@ pub enum ContradictionVerdict {
     /// The memories are compatible and can coexist.
     Compatible { reason: String },
     /// The memories directly contradict each other.
-    Contradicts { reason: String },
+    Contradicts {
+        /// Which of the two to believe. Missing when the judge named none.
+        #[serde(rename = "standing_id", default)]
+        stands: Option<String>,
+        reason: String,
+    },
     /// One memory supersedes the other (includes direction).
     Supersedes {
         #[serde(rename = "superseding_id")]
@@ -199,11 +204,14 @@ Given two memories A and B, determine their relationship:
 - "contradicts": They directly contradict each other and cannot both be true.
 - "supersedes": One replaces the other due to a change over time (not a logical contradiction but a temporal update).
 
+They can both be true when they are about different people, things, projects, places, times or situations, or when one adds to the other or is an exception to it. Then the answer is "compatible", however alike they sound.
+
 For "supersedes", include which memory wins using its ID.
+For "contradicts", include which one to believe, using its ID: nobody else will decide it. Weigh which was said later, which corrects the other, which is more exact, and which is more certain.
 
 Respond with ONLY a JSON object. Examples:
 {"verdict": "compatible", "reason": "These describe different topics"}
-{"verdict": "contradicts", "reason": "Cannot prefer both PostgreSQL and MySQL as primary database"}
+{"verdict": "contradicts", "standing_id": "<id of the one to believe>", "reason": "The office cannot be on both floors, and A was said later and as a correction"}
 {"verdict": "supersedes", "superseding_id": "<id of winner>", "reason": "Memory B reflects a more recent decision"}"#;
 
     pub const FACT_CHECK_SYSTEM: &str = r#"You compare a text an AI agent is writing with facts stored in its long term memory.
