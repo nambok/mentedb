@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.52.0](https://github.com/nambok/mentedb/compare/mentedb-v0.51.1...mentedb-v0.52.0) - 2026-12-24
+
+### Added
+
+- return a plausible match instead of nothing, and the closest rules of a mode ([#594](https://github.com/nambok/mentedb/pull/594))
+
 ## [0.51.0](https://github.com/nambok/mentedb/compare/mentedb-v0.50.2...mentedb-v0.51.0) - 2026-12-24
 
 ### Added
