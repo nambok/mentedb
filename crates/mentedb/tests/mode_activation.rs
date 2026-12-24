@@ -216,6 +216,41 @@ fn mode_rules_respect_cap_and_gate_zero_disables() {
     assert_eq!(mode_count, 2, "mode_rules_max must cap: {got:?}");
 }
 
+/// A mode can hold more rules than fit. Those closest to the message come, not
+/// those stored first.
+#[test]
+fn the_closest_rules_of_a_mode_come_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with_gate(dir.path(), 0.4, 2);
+    for (i, near) in [0.0f32, 0.1, 0.9, 0.2, 0.7].into_iter().enumerate() {
+        let mut embedding = axis(0, 0.5);
+        embedding[1] = near;
+        embedding[2 + i] = (0.75 + 0.81 - near * near).max(0.0).sqrt();
+        db.store(directive(&format!("Rule {i}"), "go-change", embedding))
+            .unwrap();
+    }
+    let mut example = directive("Finish a Go change", "unused", axis(1, 1.0));
+    example.tags = vec!["mode-exemplar:go-change".into()];
+    db.store(example).unwrap();
+    for i in 0..12 {
+        let node = MemoryNode::new(
+            AgentId::nil(),
+            MemoryType::Semantic,
+            format!("Topical fact {i} about payment retries"),
+            axis(7, 1.0),
+        );
+        db.store(node).unwrap();
+    }
+    let mut turn = axis(7, 0.8);
+    turn[1] = 0.6;
+    let rules: Vec<String> = inject(&db, &turn, 12)
+        .into_iter()
+        .filter(|(r, _)| *r == SelectionReason::ModeRule)
+        .map(|(_, content)| content)
+        .collect();
+    assert_eq!(rules, ["Rule 2", "Rule 4"]);
+}
+
 #[test]
 fn exemplars_drive_activation_and_never_inject() {
     let dir = tempfile::tempdir().unwrap();
