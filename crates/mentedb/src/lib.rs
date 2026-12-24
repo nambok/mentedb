@@ -27,9 +27,8 @@
 //! ## Feature Highlights
 //!
 //! - **Unified `process_turn`** pipeline: single call handles context retrieval,
-//!   pain signals, episodic storage, write inference, action detection, sentiment,
-//!   phantom tracking, trajectory, speculative caching, fact extraction, and
-//!   auto-maintenance (decay / archival / consolidation)
+//!   pain signals, episodic storage, write inference, phantom
+//!   tracking, trajectory, speculative caching, and auto-maintenance (decay / archival / consolidation)
 //! - Seven cognitive features: interference detection, pain signals, phantom tracking,
 //!   speculative caching, stream monitoring, trajectory tracking, write inference
 //! - HNSW vector index with hybrid search (vector + tags + temporal + salience)
@@ -127,10 +126,10 @@ pub mod reranker;
 /// Field updates, supersession, paged listing, per call hybrid recall options
 /// and batched access statistics: the primitives a hosting server needs.
 pub mod hosting;
-pub use asked::{Asked, AskedConfig};
 pub use hosting::{HybridOptions, MemoryPage, MemoryPatch};
 pub use in_view::{Correction, InView, ViewChange};
 pub use intentions::IntentionConfig;
+pub use opening::OpeningConfig;
 pub use situations::SituationConfig;
 pub use use_links::{InjectionOutcome, UseLinkConfig};
 
@@ -141,11 +140,11 @@ pub(crate) mod mmr;
 /// Memories that come up in the situations they are for.
 pub mod situations;
 
-/// Questions about the memories themselves: what was done last, what is known
-/// about the user.
-pub mod asked;
 /// Things to do later, and when they come up.
 pub mod intentions;
+/// Questions about the memories themselves: what was done last, what is known
+/// about the user.
+pub mod opening;
 
 /// What a reader was told that is no longer so.
 pub mod in_view;
@@ -492,8 +491,8 @@ pub struct CognitiveConfig {
     pub situations: SituationConfig,
     /// When things to do later come up.
     pub intentions: IntentionConfig,
-    /// Questions about the memories themselves (see [`asked`]).
-    pub asked: AskedConfig,
+    /// What a new session opens with (see [`opening`]).
+    pub opening: OpeningConfig,
     /// How memories used together bring each other along.
     pub use_links: UseLinkConfig,
     /// When injection and turn recall return nothing instead of a weak match.
@@ -696,7 +695,7 @@ impl Default for CognitiveConfig {
             passages: PassageConfig::default(),
             situations: SituationConfig::default(),
             intentions: IntentionConfig::default(),
-            asked: AskedConfig::default(),
+            opening: OpeningConfig::default(),
             use_links: UseLinkConfig::default(),
             abstention: AbstentionConfig::default(),
             project_scope_penalty: 0.5,
@@ -5237,10 +5236,8 @@ impl MenteDb {
     // Cognitive Engine: Phantom Tracking
     // -----------------------------------------------------------------------
 
-    /// Detect phantom memories — entities referenced in content but not stored.
-    ///
-    /// Scans content for entity mentions that don't exist in the known entities
-    /// list, flagging them as knowledge gaps that should be filled.
+    /// Registered names that `content` mentions and `known_entities` lacks,
+    /// flagged as knowledge gaps to fill.
     pub fn detect_phantoms(
         &self,
         content: &str,
@@ -5424,17 +5421,22 @@ impl MenteDb {
     // Cognitive Engine: Memory Compression
     // -----------------------------------------------------------------------
 
-    /// Compress a memory's content, extracting key facts and removing filler.
-    ///
-    /// Returns a compressed representation with the original ID, compressed text,
-    /// compression ratio, and extracted key facts.
+    /// Shorten a memory to the sentences that carry what it says, judged by
+    /// how close each is to the memory's embedding. Without an embedder every
+    /// sentence stays.
     pub fn compress_memory(&self, memory: &MemoryNode) -> CompressedMemory {
-        self.compressor.compress(memory)
+        let sentences = MemoryCompressor::sentences(&memory.content);
+        let vectors = self
+            .embedder
+            .as_deref()
+            .and_then(|e| embed_exactly(e, &sentences).ok())
+            .unwrap_or_default();
+        self.compressor.compress(memory, &vectors)
     }
 
     /// Compress a batch of memories.
     pub fn compress_memories(&self, memories: &[MemoryNode]) -> Vec<CompressedMemory> {
-        self.compressor.compress_batch(memories)
+        memories.iter().map(|m| self.compress_memory(m)).collect()
     }
 
     /// Estimate token count for a text string.

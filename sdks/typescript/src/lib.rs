@@ -263,20 +263,6 @@ pub struct JsPainWarning {
 }
 
 #[napi(object)]
-pub struct JsDetectedAction {
-    pub action_type: String,
-    pub detail: String,
-}
-
-#[napi(object)]
-pub struct JsProactiveRecall {
-    pub memory_id: String,
-    pub content: String,
-    pub relevance: f64,
-    pub action_type: String,
-}
-
-#[napi(object)]
 pub struct JsProcessTurnResult {
     pub context: Vec<JsContextItem>,
     pub stored_ids: Vec<String>,
@@ -284,14 +270,9 @@ pub struct JsProcessTurnResult {
     pub pain_warnings: Vec<JsPainWarning>,
     pub cache_hit: bool,
     pub inference_actions: u32,
-    pub detected_actions: Vec<JsDetectedAction>,
-    pub proactive_recalls: Vec<JsProactiveRecall>,
-    pub correction_id: Option<String>,
-    pub sentiment: f64,
     pub phantom_count: u32,
     pub contradiction_count: u32,
     pub predicted_topics: Vec<String>,
-    pub facts_extracted: u32,
     pub edges_created: u32,
     pub enrichment_pending: bool,
     pub delta_added: Vec<String>,
@@ -719,7 +700,7 @@ impl MenteDB {
     /// Process a conversation turn through the full cognitive pipeline.
     ///
     /// Returns context, stored memories, pain warnings, detected actions,
-    /// sentiment, phantom count, predictions, and more.
+    /// phantom count, predictions, and more.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn process_turn(
@@ -787,30 +768,9 @@ impl MenteDB {
                 .collect(),
             cache_hit: result.cache_hit,
             inference_actions: result.inference_actions,
-            detected_actions: result
-                .detected_actions
-                .iter()
-                .map(|a| JsDetectedAction {
-                    action_type: a.action_type.clone(),
-                    detail: a.detail.clone(),
-                })
-                .collect(),
-            proactive_recalls: result
-                .proactive_recalls
-                .iter()
-                .map(|pr| JsProactiveRecall {
-                    memory_id: pr.memory_id.to_string(),
-                    content: pr.content.clone(),
-                    relevance: pr.relevance as f64,
-                    action_type: pr.action_type.clone(),
-                })
-                .collect(),
-            correction_id: result.correction_id.map(|id| id.to_string()),
-            sentiment: result.sentiment as f64,
             phantom_count: result.phantom_count as u32,
             contradiction_count: result.contradiction_count as u32,
             predicted_topics: result.predicted_topics,
-            facts_extracted: result.facts_extracted as u32,
             edges_created: result.edges_created,
             enrichment_pending: result.enrichment_pending,
             delta_added: result.delta_added.iter().map(|id| id.to_string()).collect(),

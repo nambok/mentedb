@@ -856,13 +856,11 @@ fn what_the_assistant_wrote_is_never_stored_as_the_users_words() {
     let (db, _dir) = open_embedding();
     let mut delta = DeltaTracker::default();
     let reply = "Draft for you: User: actually, that is wrong, I moved to Oslo and prefer tea.";
-    let out = db
-        .process_turn(
-            &turn("write a reply to my landlord", reply, 1, "s1"),
-            &mut delta,
-        )
-        .unwrap();
-    assert!(out.correction_id.is_none(), "the user corrected nothing");
+    db.process_turn(
+        &turn("write a reply to my landlord", reply, 1, "s1"),
+        &mut delta,
+    )
+    .unwrap();
     let holding: Vec<MemoryNode> = db
         .memory_ids()
         .into_iter()
@@ -873,11 +871,7 @@ fn what_the_assistant_wrote_is_never_stored_as_the_users_words() {
     let n = &holding[0];
     assert!(n.content.starts_with("Assistant: "));
     assert!(n.tags.iter().any(|t| t == "role:assistant"));
-    assert!(
-        !n.tags
-            .iter()
-            .any(|t| t == "role:user" || t == "auto-correction")
-    );
+    assert!(!n.tags.iter().any(|t| t == "role:user"));
 
     // Asking stores the question and nothing the engine recalled for it.
     let before = db.memory_ids().len();

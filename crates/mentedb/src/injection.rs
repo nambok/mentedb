@@ -36,9 +36,9 @@ use mentedb_core::types::{AgentId, MemoryId, UserId};
 use mentedb_storage::PageId;
 
 use crate::MenteDb;
-use crate::asked::{Asked, AskedScope};
 use crate::hosting::HybridOptions;
 use crate::intentions::IntentionScope;
+use crate::opening::OpeningScope;
 use crate::recall::RecallRequest;
 use crate::use_links::InjectionOutcome;
 
@@ -239,7 +239,7 @@ pub enum SelectionReason {
     /// Something to do later whose moment the message tells of.
     Moment,
     /// Among the last things done, which is what the message asks for (see
-    /// [`crate::asked`]).
+    /// [`crate::opening`]).
     LastWork,
     /// Among what is known about the user, which is what the message asks for.
     AboutUser,
@@ -1036,34 +1036,26 @@ impl MenteDb {
                 },
             });
         }
-        // A question about the memories themselves is answered from all of
-        // them, whatever resembles it.
-        let asking = message.or(query.query_text).filter(|_| {
-            // The vector of a blended query is not that of the message.
-            message.is_none() || message == query.query_text
+        // A new session opens with the latest work and what matters most.
+        let mut held = excluded.clone();
+        held.extend(result.iter().map(|c| c.node.id));
+        let opening = self.opening(&OpeningScope {
+            agent: query.agent_id,
+            user: query.user_id,
+            session: query.session_id,
+            excluded: &held,
         });
-        if let Some(asked) = asking.and_then(|m| self.asked(m, query.embedding)) {
-            let mut held = excluded.clone();
-            held.extend(result.iter().map(|c| c.node.id));
-            let answers = self.answers_to(
-                asked,
-                &AskedScope {
-                    agent: query.agent_id,
-                    user: query.user_id,
-                    session: query.session_id,
-                    excluded: &held,
-                },
-            );
-            for node in answers {
+        for (nodes, reason) in [
+            (opening.last_work, SelectionReason::LastWork),
+            (opening.about_user, SelectionReason::AboutUser),
+        ] {
+            for node in nodes {
                 woken += 1;
                 selected.retain(|c| c.node.id != node.id);
                 result.push(InjectionCandidate {
                     node,
                     score: 1.0,
-                    reason: match asked {
-                        Asked::LastWork => SelectionReason::LastWork,
-                        Asked::AboutMe => SelectionReason::AboutUser,
-                    },
+                    reason,
                 });
             }
         }

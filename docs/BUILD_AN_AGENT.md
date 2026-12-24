@@ -164,7 +164,6 @@ result = db.process_turn(
 for memory in result.context:
     print(memory.content)
 
-# result.facts_extracted     -> facts learned this turn (rule based)
 # result.contradiction_count -> conflicts with existing beliefs
 db.close()
 ```
@@ -205,7 +204,6 @@ db.processTurn("I switched from Postgres to SQLite for side projects", "Noted.",
 const result = db.processTurn("what database am I using for side projects?", undefined, 1);
 for (const memory of result.context) console.log(memory.content);
 
-// result.factsExtracted      -> facts learned this turn (rule based)
 // result.contradictionCount  -> conflicts with existing beliefs
 db.close();
 ```
@@ -327,20 +325,24 @@ field you use most is `context`. The rest is signal you can act on or ignore.
 | Field | What it is |
 |-------|------------|
 | `context` | Memories relevant to this turn, attention-ordered. Prepend to your next prompt. |
-| `facts_extracted` | Simple facts pulled from this turn by rules ("X uses Y", "X prefers Y"). |
 | `contradiction_count` | New information that conflicts with an existing belief. |
 | `pain_warnings` | Things that went wrong in similar past contexts. |
 | `stored_ids` | Memory IDs written this turn. |
 | `predicted_topics` | Where the conversation is likely heading (from trajectory analysis). |
 
 These are the embedded SDK names (Python and Rust). Node returns them in
-camelCase (`factsExtracted`, `contradictionCount`). The REST payloads use
+camelCase (`storedIds`, `contradictionCount`). The REST payloads use
 snake_case but differ slightly: the self-hosted server reports `contradictions`
 and `pain_warnings` as counts (see
 [`POST /process_turn`](./SERVER_API.md#post-process_turn)); the cloud reports
 the conflict count as `contradictions` too, returns `pain_warnings` as a list,
-and reports what it stored as `stored` / `memories_stored` rather than
-`facts_extracted`.
+and reports what it stored as `stored` / `memories_stored`.
+
+## A new conversation picks up where the last one ended
+
+Pass a `session_id` for each conversation. The first message of a new session
+brings back the latest work and what matters most about the user, whatever that
+message says. So "what was I working on?" has its answer in `context` already.
 
 ## Next steps
 

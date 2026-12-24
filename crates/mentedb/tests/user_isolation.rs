@@ -2,12 +2,11 @@
 //!
 //! When each end-user of an application is given a distinct `agent_id`, one
 //! user's private memories must never surface in another user's turn, through
-//! ANY channel: retrieved context, proactive recalls, or pain warnings. Global
+//! ANY channel: retrieved context, predicted topics, or pain warnings. Global
 //! knowledge owned by nobody (nil agent) stays visible to everyone. This is the
 //! "each user sees their own memories plus global, never another user's" contract.
 //!
-//! These tests run WITH an embedder (so the proactive-recall path actually
-//! fires, the way it does in production) and are adversarial: the other user's
+//! These tests run WITH an embedder (as in production) and are adversarial: the other user's
 //! private memory is placed on the exact topic the querying user touches, so any
 //! leak surfaces. A test that passed only because a code path stayed dormant
 //! would be worthless for a security boundary.
@@ -32,7 +31,7 @@ fn now_us() -> u64 {
 fn open_db() -> (MenteDb, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     // A real (deterministic) embedder, so process_turn embeds queries and the
-    // proactive-recall / write-inference paths run exactly as in production.
+    // write-inference path runs exactly as in production.
     let db = MenteDb::open_with_embedder_and_config(
         dir.path(),
         Box::new(HashEmbeddingProvider::new(DIM)),
@@ -68,10 +67,6 @@ fn result_text(r: &ProcessTurnResult) -> String {
         s.push_str(&c.memory.content);
         s.push('\n');
     }
-    for p in &r.proactive_recalls {
-        s.push_str(&p.content);
-        s.push('\n');
-    }
     for w in &r.pain_warnings {
         s.push_str(&w.description);
         s.push('\n');
@@ -87,7 +82,7 @@ const ALICE_SECRET: &str = "ALICE_SECRET the deployment key is falcon9 do not sh
 const GLOBAL_NOTE: &str = "GLOBAL the office deploy runbook lives in the wiki";
 
 /// The core contract: nothing Alice stored privately may appear in Bob's turn,
-/// through any output channel, including proactive recall.
+/// through any output channel.
 #[test]
 fn other_users_memory_never_leaks_into_a_turn() {
     let (db, _dir) = open_db();
@@ -100,7 +95,7 @@ fn other_users_memory_never_leaks_into_a_turn() {
     // A global memory owned by nobody: both users may see it.
     store_owned(&db, AgentId::nil(), GLOBAL_NOTE);
 
-    // Bob talks about deployment (action keywords fire proactive recall).
+    // Bob talks about deployment.
     let input = ProcessTurnInput {
         user_message: "help me deploy the new release to production".to_string(),
         assistant_response: Some("sure, starting the deploy now".to_string()),

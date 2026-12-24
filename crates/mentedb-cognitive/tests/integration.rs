@@ -114,6 +114,7 @@ fn test_trajectory_resume_context() {
 #[test]
 fn test_phantom_detection() {
     let mut tracker = PhantomTracker::default();
+    tracker.register_entities(&["Kubernetes", "React"]);
     let known = vec!["React".to_string(), "Node".to_string()];
 
     let phantoms = tracker.detect_gaps(

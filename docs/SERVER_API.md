@@ -957,7 +957,7 @@ memories, tagged `role:user` and `role:assistant`: `stored_ids` holds both, and
 | `assistant_response` | string | no | |
 | `turn_id` | number | no (`0`) | |
 | `project_context` | string | no | |
-| `session_id` | string | no | |
+| `session_id` | string | no | One per conversation. The first message of a new session also brings the latest work and what matters most about the user. |
 | `agent_id` | UUID | no | Must match a token bound to an agent, which is used when it is left out. Without either the turn is stored for every agent and recalls only memories that belong to no agent. |
 | `user_id` | UUID | no | Without it the turn is stored for every user and recalls only memories that belong to no user. |
 | `store` | bool | no (`true`) | `false` runs only the read half: recall, pain warnings and the delta. Nothing is written to the database. The response then has `"stored": false`, empty `stored_ids`, `null` `episodic_id`, and no extraction counts, and it adds `pinned_ids`, `omitted_pins` and `abstained` as in [`POST /context`](#post-context). |
@@ -979,7 +979,6 @@ curl -X POST http://localhost:6677/v1/process_turn \
   "stored_ids": ["..."],
   "episodic_id": "...",
   "contradictions": 1,
-  "facts_extracted": 2,
   "edges_created": 3,
   "inference_actions": 1,
   "pain_warnings": 0,

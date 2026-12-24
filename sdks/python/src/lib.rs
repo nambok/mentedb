@@ -2576,9 +2576,8 @@ impl MenteDB {
     /// Process a conversation turn through the full cognitive pipeline.
     ///
     /// Returns a dict with: context, stored_ids, episodic_id, pain_warnings,
-    /// cache_hit, inference_actions, detected_actions, proactive_recalls,
-    /// correction_id, sentiment, phantom_count, contradiction_count,
-    /// predicted_topics, facts_extracted, edges_created.
+    /// cache_hit, inference_actions, phantom_count, contradiction_count,
+    /// predicted_topics, edges_created.
     #[pyo3(signature = (user_message, assistant_response=None, turn_id=0, project_context=None, agent_id=None, session_id=None, user_id=None))]
     #[allow(clippy::too_many_arguments)]
     fn process_turn(
@@ -2662,39 +2661,9 @@ impl MenteDB {
         dict.set_item("pain_warnings", pain_list)?;
         dict.set_item("cache_hit", result.cache_hit)?;
         dict.set_item("inference_actions", result.inference_actions)?;
-        let actions_list: Vec<Py<PyAny>> = result
-            .detected_actions
-            .iter()
-            .map(|a| {
-                let d = pyo3::types::PyDict::new(py);
-                d.set_item("action_type", &a.action_type).unwrap();
-                d.set_item("detail", &a.detail).unwrap();
-                d.into_any().unbind()
-            })
-            .collect();
-        dict.set_item("detected_actions", actions_list)?;
-        let recalls_list: Vec<Py<PyAny>> = result
-            .proactive_recalls
-            .iter()
-            .map(|pr| {
-                let d = pyo3::types::PyDict::new(py);
-                d.set_item("memory_id", pr.memory_id.to_string()).unwrap();
-                d.set_item("content", &pr.content).unwrap();
-                d.set_item("relevance", pr.relevance).unwrap();
-                d.set_item("action_type", &pr.action_type).unwrap();
-                d.into_any().unbind()
-            })
-            .collect();
-        dict.set_item("proactive_recalls", recalls_list)?;
-        dict.set_item(
-            "correction_id",
-            result.correction_id.map(|id| id.to_string()),
-        )?;
-        dict.set_item("sentiment", result.sentiment)?;
         dict.set_item("phantom_count", result.phantom_count)?;
         dict.set_item("contradiction_count", result.contradiction_count)?;
         dict.set_item("predicted_topics", result.predicted_topics)?;
-        dict.set_item("facts_extracted", result.facts_extracted)?;
         dict.set_item("edges_created", result.edges_created)?;
         dict.set_item(
             "delta_added",

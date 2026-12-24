@@ -152,7 +152,8 @@ fn demonstrate_phantom_detection() {
     let config = PhantomConfig::default();
     let mut tracker = PhantomTracker::new(config);
 
-    // Content that references entities not in our known set.
+    // Names worth knowing about, and a text that mentions them.
+    tracker.register_entities(&["PostgreSQL", "MVCC"]);
     let content = "We should use the PostgreSQL wire protocol for compatibility. \
                    The MVCC implementation from Dr. Smith's paper handles \
                    write skew anomalies correctly.";
