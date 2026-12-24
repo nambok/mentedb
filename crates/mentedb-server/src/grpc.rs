@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use mentedb_cognitive::stream::{CognitionStream, StreamAlert};
 use mentedb_core::edge::EdgeType;
+use mentedb_core::error::MenteError;
 use mentedb_core::memory::{AttributeValue, MemoryType};
 use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status as Origin};
 use mentedb_core::{MemoryEdge, MemoryNode};
@@ -297,7 +298,10 @@ impl MemoryService for MemoryServiceImpl {
         let agent = grpc_scope(&caller)?;
         let window = db.recall_scoped(&req.query, agent, None).map_err(|e| {
             error!("gRPC recall failed: {e}");
-            Status::internal(format!("recall failed: {e}"))
+            match e {
+                MenteError::Query(msg) => Status::invalid_argument(format!("query error: {msg}")),
+                e => Status::internal(format!("recall failed: {e}")),
+            }
         })?;
 
         let memory_count: usize = window.blocks.iter().map(|b| b.memories.len()).sum();
@@ -396,15 +400,7 @@ impl MemoryService for MemoryServiceImpl {
         let node = db
             .get_memory(id)
             .map_err(|_| Status::not_found(format!("memory {id} not found")))?;
-        if let Some(a) = &agent
-            && !a.admin
-            && let Ok(Some(tid)) = a.agent()
-            && node.agent_id != tid
-        {
-            return Err(Status::permission_denied(
-                "memory belongs to a different agent",
-            ));
-        }
+        check_grpc_owner(&agent, &node)?;
         let mut opts = mentedb::EraseOptions {
             include_sources: req.include_sources,
             ..Default::default()
@@ -505,15 +501,7 @@ impl MemoryService for MemoryServiceImpl {
             .db
             .get_memory(id)
             .map_err(|_| Status::not_found(format!("memory {id} not found")))?;
-        if let Some(a) = &agent
-            && !a.admin
-            && let Ok(Some(tid)) = a.agent()
-            && node.agent_id != tid
-        {
-            return Err(Status::permission_denied(
-                "memory belongs to a different agent",
-            ));
-        }
+        check_grpc_owner(&agent, &node)?;
         Ok(Response::new(pb::GetProvenanceResponse {
             provenance: node.provenance.as_ref().map(provenance_to_proto),
         }))
@@ -523,11 +511,19 @@ impl MemoryService for MemoryServiceImpl {
         &self,
         request: Request<pb::RelateRequest>,
     ) -> Result<Response<pb::RelateResponse>, Status> {
-        authenticate_grpc_request(&self.state, &request, true)?;
+        let caller = authenticate_grpc_request(&self.state, &request, true)?;
         let req = request.into_inner();
         let source = MemoryId(parse_uuid_field(&req.source, "source")?);
         let target = MemoryId(parse_uuid_field(&req.target, "target")?);
         let edge_type = parse_edge_type_str(&req.edge_type)?;
+        for id in [source, target] {
+            let node = self
+                .state
+                .db
+                .get_memory(id)
+                .map_err(|_| Status::not_found(format!("memory {id} not found")))?;
+            check_grpc_owner(&caller, &node)?;
+        }
         let weight = if req.weight == 0.0 { 1.0 } else { req.weight };
 
         let now = std::time::SystemTime::now()
@@ -607,6 +603,17 @@ fn grpc_scope(caller: &Option<AuthenticatedAgent>) -> Result<Option<AgentId>, St
             .agent()
             .map_err(|_| Status::unauthenticated("bad token agent_id")),
         _ => Ok(None),
+    }
+}
+
+/// Refuse a memory owned by another agent than the one the token is bound to.
+#[allow(clippy::result_large_err)]
+fn check_grpc_owner(caller: &Option<AuthenticatedAgent>, node: &MemoryNode) -> Result<(), Status> {
+    match grpc_scope(caller)? {
+        Some(agent) if node.agent_id != agent => Err(Status::permission_denied(
+            "memory belongs to a different agent",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1275,6 +1282,47 @@ mod tests {
             svc.store(r).await.unwrap_err().code(),
             tonic::Code::PermissionDenied
         );
+    }
+    #[tokio::test]
+    async fn an_edge_needs_both_memories_to_be_the_callers() {
+        let (s, _t) = make_auth_test_state("s");
+        let svc = MemoryServiceImpl { state: s };
+        let (one, two) = (AgentId::new(), AgentId::new());
+        let token = |a: AgentId| crate::auth::create_token("s", &a.to_string(), false, 1);
+        let mut ids = Vec::new();
+        for (agent, text) in [(one, "mine"), (one, "also mine"), (two, "theirs")] {
+            let mut r = store_request(agent, &token(agent));
+            r.get_mut().content = text.into();
+            ids.push(svc.store(r).await.unwrap().into_inner().id);
+        }
+        let relate = |source: &str, target: &str| {
+            let mut r = Request::new(pb::RelateRequest {
+                source: source.into(),
+                target: target.into(),
+                edge_type: "supersedes".into(),
+                ..Default::default()
+            });
+            r.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {}", token(one)).parse().unwrap(),
+            );
+            svc.relate(r)
+        };
+        for (source, target) in [(&ids[0], &ids[2]), (&ids[2], &ids[0])] {
+            assert_eq!(
+                relate(source, target).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        assert!(relate(&ids[0], &ids[1]).await.is_ok());
+    }
+    #[tokio::test]
+    async fn a_statement_recall_cannot_run_is_an_invalid_argument() {
+        let (state, _tmp) = make_test_state();
+        let svc = MemoryServiceImpl { state };
+        let query = format!("FORGET {}", MemoryId::new());
+        let err = svc.recall(Request::new(pb::RecallRequest { query })).await;
+        assert_eq!(err.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
     #[tokio::test]
     async fn a_token_bound_to_an_agent_reads_and_forgets_only_its_own() {

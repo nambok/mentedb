@@ -106,11 +106,13 @@ class MenteDB:
         when: str | None = None,
         due: int | None = None,
         expires: int | None = None,
+        user_id: str | None = None,
     ) -> str:
         """Store a memory and return its UUID.
 
         Without ``agent_id`` the memory belongs to no agent and every agent
-        sees it. Pass one to keep it private to that agent.
+        sees it, and without ``user_id`` every user does. Pass one to keep it
+        private to that agent or user.
 
         Optionally set created_at (microsecond timestamp) to place the memory
         at a specific point in time for temporal filtering.
@@ -149,7 +151,7 @@ class MenteDB:
         return self._db.store(
             content, memory_type, embedding, agent_id, tags, created_at,
             session_id, source, source_ref, event_time, situations,
-            said_by, status, when, due, expires,
+            said_by, status, when, due, expires, user_id,
         )
 
     def intentions(self, closed: bool = False, agent_id: str | None = None) -> list[dict]:
@@ -200,9 +202,14 @@ class MenteDB:
         """
         return self._db.record_outcome(shown, reply, used)
 
-    def recall(self, query: str):
-        """Recall memories using an MQL query string."""
-        return self._db.recall(query)
+    def recall(self, query: str, agent_id: str | None = None,
+               user_id: str | None = None):
+        """Recall memories using an MQL query string.
+
+        ``agent_id`` and ``user_id`` limit it to their own memories and shared
+        ones; left out, it reads everybody's.
+        """
+        return self._db.recall(query, agent_id, user_id)
 
     def ingest_agent_file(self, content: str, agent_id: str | None = None,
                           source_tag: str | None = None,
@@ -337,7 +344,8 @@ class MenteDB:
     def get_memory(self, memory_id: str):
         """Retrieve a single memory by its UUID.
 
-        The dict includes ``provenance``: ``session_id``, ``source``,
+        The dict includes its owners, ``agent_id`` and ``user_id`` (all zeros
+        when it belongs to none), and ``provenance``: ``session_id``, ``source``,
         ``source_ref``, ``written_by``, ``written_at``, ``derived_from``,
         ``said_by`` and ``status``, or None for a memory written before provenance existed.
         """
@@ -401,6 +409,7 @@ class MenteDB:
         conversation: str,
         provider: str | None = None,
         agent_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict:
         """Extract memories from a conversation using the LLM pipeline and store them.
 
@@ -409,7 +418,7 @@ class MenteDB:
 
         Returns a dict with memories_stored, rejected_low_quality, stored_ids, etc.
         """
-        return self._db.ingest(conversation, provider, agent_id)
+        return self._db.ingest(conversation, provider, agent_id, user_id)
 
     def extract(
         self,

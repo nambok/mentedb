@@ -247,11 +247,25 @@ impl<'a> Parser<'a> {
         let mut edge_filter = None;
         if self.at(TokenKind::Where) {
             self.advance();
-            // edge_type = <type>
-            self.expect(TokenKind::EdgeType)?;
+            if !self.at(TokenKind::EdgeType) {
+                let tok = self.peek();
+                return Err(MenteError::Query(format!(
+                    "TRAVERSE takes only WHERE edge_type = <type>, found '{}' at position {}",
+                    tok.lexeme, tok.position
+                )));
+            }
+            self.advance();
             self.expect(TokenKind::Eq)?;
             let et = self.parse_edge_type()?;
             edge_filter = Some(vec![et]);
+        }
+        // Anything left over would be dropped without a word.
+        if !self.at(TokenKind::Eof) {
+            let tok = self.peek();
+            return Err(MenteError::Query(format!(
+                "TRAVERSE takes only WHERE edge_type = <type>, found '{}' at position {}",
+                tok.lexeme, tok.position
+            )));
         }
 
         Ok(Statement::Traverse(TraverseStatement {

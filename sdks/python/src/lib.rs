@@ -14,7 +14,7 @@ use mentedb_cognitive::trajectory::{
 use mentedb_context::DeltaTracker;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::MemoryType;
-use mentedb_core::types::{AgentId, Embedding, MemoryId, Timestamp};
+use mentedb_core::types::{AgentId, Embedding, MemoryId, Timestamp, UserId};
 use mentedb_core::{MemoryEdge, MemoryNode};
 use mentedb_embedding::bedrock_provider::{BedrockEmbeddingConfig, BedrockEmbeddingProvider};
 use mentedb_embedding::candle_provider::CandleEmbeddingProvider;
@@ -44,6 +44,11 @@ fn parse_uuid(s: &str) -> PyResult<Uuid> {
 
 fn parse_agent_id(s: &str) -> PyResult<AgentId> {
     Ok(AgentId(parse_uuid(s)?))
+}
+
+/// The user a write belongs to; nil, which every user sees, when none is named.
+fn parse_owner_user(s: Option<&str>) -> PyResult<UserId> {
+    s.map_or(Ok(UserId::nil()), |s| Ok(UserId(parse_uuid(s)?)))
 }
 
 fn parse_memory_id(s: &str) -> PyResult<MemoryId> {
@@ -316,8 +321,8 @@ impl MenteDB {
     ///
     /// `session_id`, `source` (chat, file, api, mcp, import, or another
     /// name; default api) and `source_ref` are recorded as the memory's
-    /// provenance, once, on its first write. Without `agent_id` the memory
-    /// is shared: every agent sees it. `event_time` (microseconds) is
+    /// provenance, once, on its first write. Without `agent_id` every agent
+    /// sees the memory, and without `user_id` every user does. `event_time` (microseconds) is
     /// when what it says happened or became true; it decides which of two
     /// values of a fact is the current one. `situations` says when the memory
     /// would matter, in a few short texts. `said_by` (user, assistant, other)
@@ -326,7 +331,7 @@ impl MenteDB {
     /// moment, in words) or `due` (microseconds) make it something to do
     /// later, until `expires`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None, said_by=None, status=None, when=None, due=None, expires=None))]
+    #[pyo3(signature = (content, memory_type, embedding=None, agent_id=None, tags=None, created_at=None, session_id=None, source=None, source_ref=None, event_time=None, situations=None, said_by=None, status=None, when=None, due=None, expires=None, user_id=None))]
     fn store(
         &self,
         content: &str,
@@ -345,6 +350,7 @@ impl MenteDB {
         when: Option<String>,
         due: Option<u64>,
         expires: Option<u64>,
+        user_id: Option<&str>,
     ) -> PyResult<String> {
         let db = self
             .db
@@ -355,6 +361,7 @@ impl MenteDB {
             Some(s) => parse_agent_id(s)?,
             None => AgentId::nil(),
         };
+        let uid = parse_owner_user(user_id)?;
 
         let mt = parse_memory_type(memory_type)?;
         let unknown = |field: &str, v: &str| {
@@ -378,7 +385,7 @@ impl MenteDB {
             }
         };
 
-        let mut node = MemoryNode::new(aid, mt, content.to_string(), emb);
+        let mut node = MemoryNode::new(aid, mt, content.to_string(), emb).with_user_id(uid);
         if let Some(t) = tags {
             node.tags = t;
         }
@@ -406,14 +413,23 @@ impl MenteDB {
         Ok(id.to_string())
     }
 
-    /// Recall memories using an MQL query string.
-    fn recall(&self, query: &str) -> PyResult<RecallResult> {
+    /// Recall memories using an MQL query string, limited to what `agent_id`
+    /// and `user_id` may see: their own memories and shared ones.
+    #[pyo3(signature = (query, agent_id=None, user_id=None))]
+    fn recall(
+        &self,
+        query: &str,
+        agent_id: Option<&str>,
+        user_id: Option<&str>,
+    ) -> PyResult<RecallResult> {
+        let agent = agent_id.map(parse_uuid).transpose()?.map(AgentId);
+        let user = user_id.map(parse_uuid).transpose()?.map(UserId);
         let db = self
             .db
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
 
-        let window = db.recall(query).map_err(to_pyerr)?;
+        let window = db.recall_scoped(query, agent, user).map_err(to_pyerr)?;
 
         // Build a text representation from the context blocks.
         let mut text = String::new();
@@ -3917,6 +3933,8 @@ impl MenteDB {
             dict.set_item("id", node.id.to_string())?;
             dict.set_item("content", &node.content)?;
             dict.set_item("memory_type", format!("{:?}", node.memory_type))?;
+            dict.set_item("agent_id", node.agent_id.to_string())?;
+            dict.set_item("user_id", node.user_id.to_string())?;
             let tags: Vec<&str> = node.tags.iter().map(|s| s.as_str()).collect();
             dict.set_item("tags", tags)?;
             dict.set_item("created_at", node.created_at)?;
@@ -3935,12 +3953,13 @@ impl MenteDB {
     ///
     /// Requires `MENTEDB_LLM_PROVIDER` and `MENTEDB_LLM_API_KEY` env vars to be set,
     /// or pass `provider` ("openai", "anthropic", "ollama") explicitly.
-    #[pyo3(signature = (conversation, provider=None, agent_id=None))]
+    #[pyo3(signature = (conversation, provider=None, agent_id=None, user_id=None))]
     fn ingest(
         &self,
         conversation: &str,
         provider: Option<&str>,
         agent_id: Option<&str>,
+        user_id: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let db = self
             .db
@@ -3967,6 +3986,7 @@ impl MenteDB {
             Some(s) => parse_agent_id(s)?,
             None => AgentId::nil(),
         };
+        let uid = parse_owner_user(user_id)?;
 
         // Collect all texts to embed (extracted memories + user turns)
         let mut embed_texts: Vec<String> = Vec::new();
@@ -4077,7 +4097,7 @@ impl MenteDB {
         // Store all memories with pre-computed embeddings
         let mut stored_ids = Vec::with_capacity(entries.len());
         for (entry, emb) in entries.into_iter().zip(embeddings.into_iter()) {
-            let mut node = MemoryNode::new(aid, entry.mt, entry.content, emb);
+            let mut node = MemoryNode::new(aid, entry.mt, entry.content, emb).with_user_id(uid);
             node.tags = entry.tags;
             node.salience = entry.salience;
             node.confidence = entry.confidence;

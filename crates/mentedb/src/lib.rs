@@ -3397,9 +3397,27 @@ impl MenteDb {
             return Vec::new();
         }
 
-        let actions = self
-            .write_inference
-            .infer_on_write(new_memory, &existing, &[]);
+        // A memory may be linked to a shared one, but only its own owner's
+        // memories are its copies or can be corrected by it: a shared one
+        // still holds for everybody else.
+        let (own, shared): (Vec<MemoryNode>, Vec<MemoryNode>) = existing
+            .into_iter()
+            .partition(|m| m.agent_id == new_memory.agent_id && m.user_id == new_memory.user_id);
+        let mut actions = self.write_inference.infer_on_write(new_memory, &own, &[]);
+        actions.extend(
+            self.write_inference
+                .infer_on_write(new_memory, &shared, &[])
+                .into_iter()
+                .filter(|a| {
+                    matches!(
+                        a,
+                        InferredAction::CreateEdge {
+                            edge_type: EdgeType::Related,
+                            ..
+                        }
+                    )
+                }),
+        );
 
         let action_count = actions.len();
         let (links, others): (Vec<_>, Vec<_>) = actions
@@ -4644,8 +4662,20 @@ impl MenteDb {
                 scored.truncate(k);
                 Ok(scored)
             }
-            QueryPlan::GraphTraversal { start, depth, .. } => {
-                let (ids, _edges) = self.graph.get_context_subgraph(*start, *depth);
+            QueryPlan::GraphTraversal {
+                start,
+                depth,
+                edge_types,
+            } => {
+                let ids: Vec<MemoryId> = if edge_types.is_empty() {
+                    self.graph.get_context_subgraph(*start, *depth).0
+                } else {
+                    let graph = self.graph.graph();
+                    mentedb_graph::bfs_filtered(&graph, *start, *depth, edge_types)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect()
+                };
                 let scored: Vec<ScoredMemory> = self
                     .pages_of(&ids)
                     .into_iter()
@@ -4674,7 +4704,22 @@ impl MenteDb {
                     score: 1.0,
                 }])
             }
-            _ => Ok(vec![]),
+            // Queries only read. An empty result here would look like success.
+            QueryPlan::EdgeInsert { .. } => Err(MenteError::Query(
+                "RELATE cannot run as a query and linked nothing: use relate \
+                 (POST /v1/edges on the server)"
+                    .into(),
+            )),
+            QueryPlan::Delete { .. } => Err(MenteError::Query(
+                "FORGET cannot run as a query and deleted nothing: use forget \
+                 (DELETE /v1/memories/{id} on the server)"
+                    .into(),
+            )),
+            QueryPlan::Consolidate { .. } => Err(MenteError::Query(
+                "CONSOLIDATE cannot run as a query and merged nothing: use \
+                 consolidate_cluster (POST /v1/consolidate on the server)"
+                    .into(),
+            )),
         }
     }
 

@@ -453,7 +453,7 @@ mod rest_endpoints {
     }
 
     #[tokio::test]
-    async fn create_edge_with_nonexistent_nodes_returns_500() {
+    async fn create_edge_with_nonexistent_nodes_returns_404() {
         let (app, _tmp) = build_test_app_no_auth();
         // These UUIDs do not correspond to stored memories.
         let edge_payload = json!({
@@ -467,7 +467,7 @@ mod rest_endpoints {
             .body(Body::from(serde_json::to_vec(&edge_payload).unwrap()))
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
