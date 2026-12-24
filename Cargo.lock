@@ -2549,7 +2549,7 @@ dependencies = [
  "bytemuck",
  "mentedb-core",
  "parking_lot 0.13.0",
- "rand 0.9.5",
+ "rand 0.10.5",
  "roaring",
  "serde",
  "serde_json",
