@@ -96,6 +96,24 @@ pub(crate) const PARAPHRASE_PAIRS: &[(&str, &str)] = &[
     ),
 ];
 
+/// A question for each of [`PARAPHRASE_PAIRS`], worded the way people ask. A
+/// short question is less similar to its answer than one statement is to
+/// another, so how a match looks has to be measured on questions.
+pub(crate) const QUESTIONS: &[&str] = &[
+    "What theme do I like?",
+    "When do we meet in the morning?",
+    "Which database are we on?",
+    "Who runs payments?",
+    "When do we release?",
+    "What can I not eat?",
+    "How many calls can a client make?",
+    "What do I drink?",
+    "When does the error budget start over?",
+    "What language is the app in?",
+    "Where do we keep notes?",
+    "How do I get to work?",
+];
+
 /// Sentence pairs with no semantic relationship. Their cosine distribution is
 /// the embedder's noise floor.
 pub(crate) const UNRELATED_PAIRS: &[(&str, &str)] = &[
@@ -182,6 +200,23 @@ pub struct EmbedderCalibration {
     /// Standard deviation of the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise_std_dev: Option<f32>,
+    /// How similar questions are to what answers them, and to what does not.
+    /// None in a calibration stored before it was measured, like the noise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<QuestionLevel>,
+}
+
+/// The cosines this embedder gives a question.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct QuestionLevel {
+    /// Mean cosine to a statement that answers it.
+    pub answer_mean: f32,
+    /// Standard deviation of the same.
+    pub answer_std_dev: f32,
+    /// Mean cosine to an unrelated statement.
+    pub noise_mean: f32,
+    /// Standard deviation of the same.
+    pub noise_std_dev: f32,
 }
 
 impl EmbedderCalibration {
@@ -205,12 +240,37 @@ fn noise_level(vectors: &[Vec<f32>]) -> NoiseLevel {
                 .map(move |j| cosine(&vectors[2 * i], &vectors[unrelated + 2 * j + 1]))
         })
         .collect();
+    level(&sims)
+}
+
+/// Mean and standard deviation.
+fn level(sims: &[f32]) -> NoiseLevel {
     let n = sims.len().max(1) as f32;
     let mean = sims.iter().sum::<f32>() / n;
     let variance = sims.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n;
     NoiseLevel {
         mean,
         std_dev: variance.sqrt(),
+    }
+}
+
+/// How questions compare with both wordings of their answer, and with
+/// statements about something else.
+fn question_level(vectors: &[Vec<f32>], questions: &[Vec<f32>]) -> QuestionLevel {
+    let unrelated = PARAPHRASE_PAIRS.len() * 2;
+    let mut answers = Vec::new();
+    let mut others = Vec::new();
+    for (i, q) in questions.iter().enumerate() {
+        answers.extend([2 * i, 2 * i + 1].map(|a| cosine(q, &vectors[a])));
+        others
+            .extend((0..UNRELATED_PAIRS.len()).map(|j| cosine(q, &vectors[unrelated + 2 * j + 1])));
+    }
+    let (answer, noise) = (level(&answers), level(&others));
+    QuestionLevel {
+        answer_mean: answer.mean,
+        answer_std_dev: answer.std_dev,
+        noise_mean: noise.mean,
+        noise_std_dev: noise.std_dev,
     }
 }
 
@@ -245,8 +305,9 @@ pub fn calibrate(embedder: &dyn EmbeddingProvider) -> MenteResult<EmbedderCalibr
         .iter()
         .chain(UNRELATED_PAIRS.iter())
         .flat_map(|(a, b)| [*a, *b])
+        .chain(QUESTIONS.iter().copied())
         .collect();
-    let vectors = embedder.embed_batch(&texts)?;
+    let mut vectors = embedder.embed_batch(&texts)?;
     if vectors.len() != texts.len() {
         return Err(MenteError::Index(format!(
             "calibration embed returned {} vectors for {} probes",
@@ -255,6 +316,7 @@ pub fn calibrate(embedder: &dyn EmbeddingProvider) -> MenteResult<EmbedderCalibr
         )));
     }
 
+    let questions = vectors.split_off(texts.len() - QUESTIONS.len());
     let pair_cosines = |offset: usize, count: usize| -> Vec<f32> {
         (0..count)
             .map(|i| cosine(&vectors[offset + 2 * i], &vectors[offset + 2 * i + 1]))
@@ -284,6 +346,7 @@ pub fn calibrate(embedder: &dyn EmbeddingProvider) -> MenteResult<EmbedderCalibr
         topical_floor: unrelated_p95,
         noise_mean: Some(noise.mean),
         noise_std_dev: Some(noise.std_dev),
+        questions: Some(question_level(&vectors, &questions)),
     })
 }
 
@@ -311,13 +374,16 @@ pub fn load_or_calibrate(
         .ok()
         .and_then(|raw| serde_json::from_str::<EmbedderCalibration>(&raw).ok())
         .filter(|c| c.probe_version == PROBE_VERSION && c.dimensions == embedder.dimensions());
-    if let Some(cal) = stored.as_ref().filter(|c| c.noise().is_some()) {
+    if let Some(cal) = stored
+        .as_ref()
+        .filter(|c| c.noise().is_some() && c.questions.is_some())
+    {
         return Ok(cal.clone());
     }
     let cal = match (calibrate(embedder), stored) {
         (Ok(cal), _) => cal,
-        // The stored thresholds still hold when only the newer noise level
-        // could not be measured.
+        // The stored thresholds still hold when only the newer levels could
+        // not be measured.
         (Err(_), Some(stored)) => return Ok(stored),
         (Err(e), None) => return Err(e),
     };

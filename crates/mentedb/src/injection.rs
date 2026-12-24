@@ -889,7 +889,7 @@ impl MenteDb {
         if cfg.mode_trigger_gate > 0.0 && !query.embedding.is_empty() {
             let now = now_us();
             let mut mode_rules: Vec<(f32, MemoryNode)> = Vec::new();
-            let mut mode_candidates: Vec<(f32, MemoryId, String)> = Vec::new();
+            let mut mode_candidates: Vec<(f32, f32, MemoryId, String)> = Vec::new();
             for tag in self.index.bitmap.tags_with_prefix("trigger:") {
                 mode_tags += 1;
                 let trigger = tag.trim_start_matches("trigger:");
@@ -935,7 +935,7 @@ impl MenteDb {
                     if excluded.contains(&mid)
                         || result.iter().any(|c| c.node.id == mid)
                         || selected.iter().any(|c| c.node.id == mid)
-                        || mode_candidates.iter().any(|(_, id, _)| *id == mid)
+                        || mode_candidates.iter().any(|(_, _, id, _)| *id == mid)
                     {
                         continue;
                     }
@@ -948,15 +948,16 @@ impl MenteDb {
                     {
                         continue;
                     }
-                    mode_candidates.push((activation, mid, tag.clone()));
+                    let closeness = cosine_similarity(query.embedding, &probe.embedding);
+                    mode_candidates.push((activation, closeness, mid, tag.clone()));
                 }
             }
-            // Strongest mode first (stable, so rules keep their index order
-            // within a mode), then load only until the cap is filled. A rule
+            // Strongest mode first and, within a mode, the rule closest to the
+            // message, then load only until the cap is filled. A rule
             // whose stored tags no longer carry the trigger is skipped, as
             // before.
-            mode_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (activation, mid, tag) in mode_candidates {
+            mode_candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
+            for (activation, _, mid, tag) in mode_candidates {
                 if mode_rules.len() >= cfg.mode_rules_max {
                     break;
                 }

@@ -167,6 +167,19 @@ impl Default for AbstentionConfig {
     }
 }
 
+/// How well the best candidate of a search fits.
+enum Fit {
+    /// Better than unrelated memories would: return everything found.
+    Clear,
+    /// It may be the answer. Return the best half and let the reader judge.
+    Plausible,
+    /// Nothing worth returning.
+    None,
+}
+
+/// The chance at which unrelated memories alone would do as well.
+const EVEN_CHANCE: f32 = 0.5;
+
 /// The cosine the best of `n` unrelated memories exceeds with probability
 /// `chance`.
 pub fn noise_ceiling(noise: NoiseLevel, n: usize, chance: f32) -> f32 {
@@ -576,23 +589,28 @@ impl MenteDb {
         sort_candidates(&mut candidates);
 
         let mut similarity_bar = None;
+        let mut limit = req.k;
         if opts.may_abstain && !candidates.is_empty() {
-            let (stands_out, bar) = self.stands_out(
+            let (fit, bar) = self.best_fit(
                 &candidates,
                 req,
                 matches.terms.as_ref(),
                 cfg.abstention.chance,
             );
             similarity_bar = bar;
-            if !stands_out {
-                Self::record_latency(&self.search_latency_us, started.elapsed());
-                return Ok(RecallOutcome {
-                    hits: Vec::new(),
-                    woken: apart,
-                    abstained: true,
-                    similarity_bar,
-                    spread_share: scale.spread_share(),
-                });
+            match fit {
+                Fit::Clear => {}
+                Fit::Plausible => limit = req.k.div_ceil(2),
+                Fit::None => {
+                    Self::record_latency(&self.search_latency_us, started.elapsed());
+                    return Ok(RecallOutcome {
+                        hits: Vec::new(),
+                        woken: apart,
+                        abstained: true,
+                        similarity_bar,
+                        spread_share: scale.spread_share(),
+                    });
+                }
             }
         }
 
@@ -617,11 +635,11 @@ impl MenteDb {
                 .iter()
                 .map(|c| Some(c.node.embedding.as_slice()).filter(|e| !e.is_empty()))
                 .collect();
-            let picked = mmr::mmr_select(&rel, &emb, mmr_lambda, req.k);
+            let picked = mmr::mmr_select(&rel, &emb, mmr_lambda, limit);
             let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
             candidates = picked.into_iter().filter_map(|i| slots[i].take()).collect();
         } else {
-            candidates.truncate(req.k);
+            candidates.truncate(limit);
         }
         // Relevance first: the results were chosen without salience, which
         // now only orders them.
@@ -787,9 +805,10 @@ impl MenteDb {
         let top = cfg.from_top.min(candidates.len());
         let strong = candidates[..top].iter().filter(|c| {
             c.node.use_links.is_some()
-                && self
-                    .stands_out(std::slice::from_ref(c), req, terms, cfg.chance)
-                    .0
+                && matches!(
+                    self.best_fit(std::slice::from_ref(c), req, terms, cfg.chance),
+                    (Fit::Clear, _)
+                )
         });
         let claims = self.partners_of(strong.map(|c| (&c.node, c.hit.score)));
         if claims.is_empty() {
@@ -836,26 +855,33 @@ impl MenteDb {
         (!view.is_open()).then(|| view.ids().copied().collect())
     }
 
-    /// Whether any candidate matches better than unrelated memories would,
-    /// and the similarity bar used.
-    fn stands_out(
+    /// How well the best candidate fits, and the similarity a clear match
+    /// needs: more than the best of this many unrelated memories would have.
+    ///
+    /// Many a right answer to a short question stays below that, the more so
+    /// the larger the store. So below it, a match that is as similar as
+    /// answers to questions usually are still counts as plausible.
+    fn best_fit(
         &self,
         candidates: &[Candidate],
         req: &RecallRequest<'_>,
         terms: Option<&QueryTerms>,
         chance: f32,
-    ) -> (bool, Option<f32>) {
+    ) -> (Fit, Option<f32>) {
         let cfg = &self.cognitive_config.abstention;
         let Some(noise) = cfg.noise.or_else(|| self.calibration.as_ref()?.noise()) else {
-            return (true, None);
+            return (Fit::Clear, None);
         };
         let searched = self.index.owners.totals(req.scope());
-        let bar = noise_ceiling(noise, searched.memories + searched.passages, chance);
-        let similar = candidates
-            .iter()
-            .any(|c| c.hit.situation.is_some() || c.hit.similarity.is_some_and(|s| s >= bar));
-        if similar {
-            return (true, Some(bar));
+        let searched = searched.memories + searched.passages;
+        let bar = noise_ceiling(noise, searched, chance);
+        let reaches = |bar: f32| {
+            candidates
+                .iter()
+                .any(|c| c.hit.similarity.is_some_and(|s| s >= bar))
+        };
+        if candidates.iter().any(|c| c.hit.situation.is_some()) || reaches(bar) {
+            return (Fit::Clear, Some(bar));
         }
         let ids: Vec<MemoryId> = candidates.iter().map(|c| c.hit.id).collect();
         let by_words = terms.is_some_and(|terms| {
@@ -864,7 +890,30 @@ impl MenteDb {
                     || e.expected_by_chance <= cfg.keyword_expected_max
             })
         });
-        (by_words, Some(bar))
+        if by_words {
+            return (Fit::Clear, Some(bar));
+        }
+        let measured = self
+            .calibration
+            .as_ref()
+            .filter(|_| cfg.noise.is_none())
+            .and_then(|c| c.questions);
+        let plausible = match measured {
+            Some(q) => {
+                let noise = NoiseLevel {
+                    mean: q.noise_mean,
+                    std_dev: q.noise_std_dev,
+                };
+                noise_ceiling(noise, searched, EVEN_CHANCE).min(q.answer_mean - q.answer_std_dev)
+            }
+            None => noise_ceiling(noise, searched, EVEN_CHANCE),
+        };
+        let fit = if reaches(plausible) {
+            Fit::Plausible
+        } else {
+            Fit::None
+        };
+        (fit, Some(bar))
     }
 
     /// Where two candidates state the same fact with different values, place

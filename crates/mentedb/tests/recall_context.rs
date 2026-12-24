@@ -428,7 +428,7 @@ fn a_query_nothing_answers_injects_only_pins() {
 // unrelated ones reaches by chance.
 #[test]
 fn the_bar_rises_with_the_number_of_memories() {
-    let abstained = |n: usize| {
+    let returned = |n: usize| {
         let (db, _dir) = open_with(quiet_config());
         let nodes = (0..n)
             .map(|i| {
@@ -443,13 +443,49 @@ fn the_bar_rises_with_the_number_of_memories() {
                 may_abstain: true,
                 ..Default::default()
             },
-            ..RecallRequest::new(&q, 3)
+            ..RecallRequest::new(&q, 4)
         })
         .unwrap()
-        .abstained
+        .hits
+        .len()
     };
-    assert!(!abstained(10));
-    assert!(abstained(400));
+    // Clear, then plausible, then lost among them.
+    assert_eq!(returned(10), 4);
+    assert_eq!(returned(400), 2);
+    assert_eq!(returned(1_500), 0);
+}
+
+// Between a clear match and none there is one that may be the answer. The best
+// half of what was asked for comes back then, best first.
+#[test]
+fn a_plausible_match_returns_the_best_half() {
+    let (db, _dir) = open_with(quiet_config());
+    // Among ten memories a clear match needs about 0.31, and unrelated ones
+    // reach 0.22 half of the time.
+    let nodes = (0..10)
+        .map(|i| {
+            let e = v(0.28 - 0.01 * i as f32, 1 + i);
+            node(MemoryType::Semantic, &format!("subject{i} detail{i}"), e)
+        })
+        .collect();
+    let ids = db.store_batch(nodes).unwrap();
+    let q = query();
+    let search = |k: usize, may_abstain: bool| {
+        db.recall_detailed(&RecallRequest {
+            options: HybridOptions {
+                may_abstain,
+                ..Default::default()
+            },
+            ..RecallRequest::new(&q, k)
+        })
+        .unwrap()
+    };
+    let out = search(6, true);
+    assert!(!out.abstained);
+    let found: Vec<MemoryId> = out.hits.iter().map(|h| h.id).collect();
+    assert_eq!(found, ids[..3]);
+    assert_eq!(search(1, true).hits.len(), 1);
+    assert_eq!(search(6, false).hits.len(), 6);
 }
 
 #[test]
