@@ -523,6 +523,9 @@ Translates AST statements into `QueryPlan` variants:
 | `RELATE ... AS ...` | `EdgeInsert` |
 | `CONSOLIDATE ...` | `Consolidate` |
 
+The engine only runs the plans that read. It answers the last three with an
+error that names the call to use instead.
+
 ### mentedb-context
 
 Assembles the final context window that gets sent to the LLM. This is where
@@ -1156,7 +1159,7 @@ the embedder:
 
 `mentedb-server` uses the gossip and placement parts: with `MENTEDB_SHARDING=1`
 plus `MENTEDB_NODE_ADDR` and `MENTEDB_SEEDS`, nodes find each other on
-`/v1/cluster/gossip` and forward each request to the agent's owner (the agent
+`/v1/cluster/gossip`, signed with their shared token secret, and forward each request to the agent's owner (the agent
 id comes from the token's `agent_id` claim). This is separate from `mentedb-replication`, which
 replicates one dataset with Raft and is not wired into the server.
 

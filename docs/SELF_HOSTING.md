@@ -730,6 +730,13 @@ with auth on and give each agent an agent bound token. Requests without a token,
 and tokens scoped to databases with no `agent_id`, are not spread by agent.
 `/metrics` reports `mentedb_cluster_live_nodes`.
 
+Set the same token secret (`--jwt-secret` / `MENTEDB_JWT_SECRET`) on every node:
+they sign their gossip with it and refuse a node that does not. Servers that
+check tokens with a public key need the secret as well. When upgrading a running
+cluster, nodes on the older version cannot join the upgraded ones by themselves,
+so finish the upgrade on every node. With auth off gossip is open to anyone who
+can reach the port, and the server warns about it at start.
+
 ## Environment variable reference
 
 Command line flags, where they exist, win over the variable, except for

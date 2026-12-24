@@ -210,3 +210,136 @@ fn extraction_config_quality_threshold() {
     config.quality_threshold = 0.9;
     assert!((config.quality_threshold - 0.9).abs() < f32::EPSILON);
 }
+
+// -----------------------------------------------------------------------
+// What is extracted belongs to the user the conversation belongs to
+// -----------------------------------------------------------------------
+
+const AGENT: &str = "00000000-0000-0000-0000-000000000001";
+const USER: &str = "00000000-0000-0000-0000-0000000000a1";
+const FACT: &str = "The office door code is 4711";
+
+/// A local stand in for the LLM that always extracts [`FACT`].
+async fn fake_llm() -> ExtractionConfig {
+    let reply = json!({
+        "memories": [{ "content": FACT, "memory_type": "correction", "confidence": 0.95 }],
+        "entities": [],
+    });
+    let body = json!({ "choices": [{ "message": { "content": reply.to_string() } }] });
+    let app = axum::Router::new().fallback(move || async move { axum::Json(body) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    ExtractionConfig {
+        api_url: format!("http://{addr}/v1/chat/completions"),
+        ..mock_extraction_config()
+    }
+}
+
+/// A state with an embedder, so copies and corrections are looked for, and
+/// the extraction worker running.
+async fn extracting_state() -> (Arc<AppState>, TempDir) {
+    let (state, tmp) = test_state(Some(fake_llm().await), true);
+    let named = tmp.path().join("with-embedder");
+    std::fs::create_dir_all(&named).unwrap();
+    let embedder: Arc<dyn mentedb_embedding::EmbeddingProvider> =
+        Arc::new(mentedb_embedding::HashEmbeddingProvider::new(384));
+    let databases = Arc::new(
+        mentedb_server::databases::Databases::open(
+            &named,
+            Some(embedder),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let state = AppState {
+        db: databases.default_db(),
+        databases,
+        extraction_tx: Some(mentedb_server::extraction_queue::spawn_worker().0),
+        ..(*state).clone()
+    };
+    (Arc::new(state), tmp)
+}
+
+async fn post(app: &axum::Router, uri: &str, body: Value) -> Value {
+    let req = Request::post(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(status.is_success(), "{status}: {json}");
+    json
+}
+
+/// The memories that say [`FACT`], oldest first.
+fn facts(state: &AppState) -> Vec<mentedb_core::MemoryNode> {
+    let mut found: Vec<_> = state
+        .db
+        .memory_ids()
+        .into_iter()
+        .filter_map(|id| state.db.get_memory(id).ok())
+        .filter(|m| m.content == FACT)
+        .collect();
+    found.sort_by_key(|m| m.created_at);
+    found
+}
+
+#[tokio::test]
+async fn extracted_facts_keep_their_user_and_leave_other_owners_alone() {
+    for ingest in [true, false] {
+        let (state, _tmp) = extracting_state().await;
+        let app = routes::build_router(state.clone());
+        // The same words, owned by the agent for every user.
+        post(
+            &app,
+            "/v1/memories",
+            json!({ "agent_id": AGENT, "memory_type": "semantic", "content": FACT }),
+        )
+        .await;
+        let conversation = "User: the door code is 4711\nAssistant: noted";
+        if ingest {
+            post(
+                &app,
+                "/v1/ingest",
+                json!({ "agent_id": AGENT, "user_id": USER, "conversation": conversation }),
+            )
+            .await;
+        } else {
+            post(
+                &app,
+                "/v1/memories",
+                json!({
+                    "agent_id": AGENT,
+                    "user_id": USER,
+                    "memory_type": "episodic",
+                    "content": conversation,
+                }),
+            )
+            .await;
+            for _ in 0..200 {
+                if facts(&state).len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        let facts = facts(&state);
+        assert_eq!(facts.len(), 2, "ingest {ingest}: not a copy of the other");
+        assert!(facts[0].user_id.is_nil());
+        assert_eq!(facts[1].user_id.to_string(), USER);
+        assert_eq!(facts[1].agent_id.to_string(), AGENT);
+        assert_eq!(facts[0].valid_until, None, "still holds for other users");
+        assert_eq!(facts[0].confidence, 1.0);
+        assert!(
+            state
+                .db
+                .supersession_history(facts[1].id, 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

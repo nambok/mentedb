@@ -121,4 +121,35 @@ describe('MenteDB TypeScript SDK', () => {
 
     db.close();
   });
+
+  it('should keep the memories of agents and users apart', () => {
+    const db = new MenteDB(TEST_DIR);
+    const [agent, ann, bob] = ['01', 'a1', 'a2'].map(
+      (n) => `00000000-0000-0000-0000-0000000000${n}`,
+    );
+    const nobody = '00000000-0000-0000-0000-000000000000';
+    const vec = Array.from({ length: 384 }, (_, i) => Math.sin(i + 1));
+    const store = (content: string, agentId?: string, userId?: string) =>
+      db.store({ content, memoryType: MemoryType.Semantic, embedding: vec, agentId, userId });
+    const shared = store('The office opens at nine');
+    const anns = store('The locker code of Ann is 1111', agent, ann);
+    const bobs = store('The locker code of Bob is 2222', agent, bob);
+
+    expect(db.getMemory(shared)).toMatchObject({ agentId: nobody, userId: nobody });
+    expect(db.getMemory(anns)).toMatchObject({ agentId: agent, userId: ann });
+
+    const seen = db.search(vec, 10, { agentId: agent, userId: ann }).map((h) => h.id);
+    expect(seen.sort()).toEqual([shared, anns].sort());
+    const mql = 'RECALL memories LIMIT 10';
+    expect(db.recall(mql, agent, ann).memoryCount).toBe(2);
+    expect(db.recall(mql).memoryCount).toBe(3);
+
+    const turn = db.processTurn(
+      'what is the locker code', undefined, 0, undefined, agent, undefined, ann,
+    );
+    expect(turn.context.map((c) => c.id)).not.toContain(bobs);
+    expect(db.getMemory(turn.storedIds[0])).toMatchObject({ agentId: agent, userId: ann });
+
+    db.close();
+  });
 });

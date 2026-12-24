@@ -394,6 +394,73 @@ impl TokenVerifier {
     }
 }
 
+/// How the nodes of a cluster prove to each other that they belong to it.
+#[derive(Clone)]
+pub enum NodeAuth {
+    /// Auth is off on this server, so gossip is open too.
+    Open,
+    /// Nodes share the token secret and sign with it.
+    Shared {
+        secret: String,
+        verifier: Arc<TokenVerifier>,
+    },
+    /// Tokens are checked with a public key and there is no shared secret, so
+    /// no node can sign: nobody is let in.
+    NoSecret,
+}
+
+impl NodeAuth {
+    /// How long a node's token is good for. Each exchange signs a new one.
+    const TOKEN_SECS: u64 = 60;
+
+    /// From the server's token settings.
+    pub fn new(verifier: Option<&TokenVerifier>, secret: Option<&str>) -> Self {
+        match (verifier, secret.filter(|s| !s.is_empty())) {
+            (None, _) => Self::Open,
+            (Some(_), None) => Self::NoSecret,
+            (Some(v), Some(secret)) => Self::Shared {
+                secret: secret.to_string(),
+                verifier: Arc::new(
+                    TokenVerifier::shared_secret(secret)
+                        .with_issuer_audience(v.issuer.clone(), v.audience.clone()),
+                ),
+            },
+        }
+    }
+
+    /// A short lived admin token for one exchange with a peer.
+    pub fn token(&self) -> Option<String> {
+        let Self::Shared { secret, verifier } = self else {
+            return None;
+        };
+        let opts = TokenOptions {
+            iss: verifier.issuer.clone(),
+            aud: verifier.audience.clone(),
+            ..TokenOptions::default()
+        };
+        Some(sign_token(secret, "", true, Self::TOKEN_SECS, opts))
+    }
+
+    /// Whether a request comes from a node of this cluster.
+    pub fn authorize(&self, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+        let refused = |why: &str| Err(ApiError::Unauthorized(why.into()));
+        let verifier = match self {
+            Self::Open => return Ok(()),
+            Self::NoSecret => return refused("nodes need a shared token secret"),
+            Self::Shared { verifier, .. } => verifier,
+        };
+        let token = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        match token {
+            None => refused("missing or invalid Authorization header"),
+            Some(t) if verifier.verify(t)?.admin => Ok(()),
+            Some(_) => refused("not a token of this cluster's nodes"),
+        }
+    }
+}
+
 /// Request body for the token generation endpoint.
 #[derive(Deserialize)]
 pub struct TokenRequest {
@@ -469,7 +536,17 @@ pub fn create_token_with(
     expiry_hours: u64,
     opts: TokenOptions,
 ) -> String {
-    let exp = jsonwebtoken::get_current_timestamp() as usize + (expiry_hours as usize * 3600);
+    sign_token(secret, agent_id, admin, expiry_hours * 3600, opts)
+}
+
+fn sign_token(
+    secret: &str,
+    agent_id: &str,
+    admin: bool,
+    expiry_secs: u64,
+    opts: TokenOptions,
+) -> String {
+    let exp = (jsonwebtoken::get_current_timestamp() + expiry_secs) as usize;
     let claims = Claims {
         agent_id: agent_id.to_string(),
         admin,
@@ -619,15 +696,24 @@ pub async fn auth_middleware(
         None => return next.run(request).await,
     };
 
-    // Allow health, token, metrics, and peer-to-peer gossip endpoints without auth.
+    // Nodes sign their gossip: whoever can add a node is sent other callers'
+    // requests, tokens included.
     let path = request.uri().path();
+    if path == crate::cluster::GOSSIP_PATH
+        && let Some(cluster) = &state.cluster
+    {
+        return match cluster.authorize(request.headers()) {
+            Ok(()) => next.run(request).await,
+            Err(e) => e.into_response(),
+        };
+    }
+    // Allow health, token and metrics endpoints without auth.
     if path == "/v1/health"
         || path == "/v1/ready"
         || path == "/v1/live"
         || path == "/v1/auth/token"
         || path == "/metrics"
         || path == "/console"
-        || path == crate::cluster::GOSSIP_PATH
     {
         return next.run(request).await;
     }

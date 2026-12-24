@@ -489,6 +489,7 @@ async fn erase_session(
 // ---------------------------------------------------------------------------
 
 /// The chain of older facts this memory replaced, newest predecessor first.
+/// Versions the caller may not see are left out.
 async fn history(
     agent: Caller,
     Extension(limits): Limits,
@@ -503,6 +504,7 @@ async fn history(
         limits.max_history_depth,
     );
     let node = load_owned(&agent, &db, id)?;
+    let owner = token_agent(&agent)?;
     let handle = db.handle.clone();
     let chain = tokio::task::spawn_blocking(move || handle.supersession_history(id, depth))
         .await
@@ -510,7 +512,11 @@ async fn history(
         .map_err(|e| engine_error("history", e))?;
     Ok(Json(json!({
         "memory": memory_node_to_json(&node),
-        "history": chain.iter().map(memory_node_to_json).collect::<Vec<_>>(),
+        "history": chain
+            .iter()
+            .filter(|n| visible(owner, n))
+            .map(memory_node_to_json)
+            .collect::<Vec<_>>(),
     })))
 }
 

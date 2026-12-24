@@ -32,7 +32,7 @@ const result = db.processTurn(
   "Noted! TypeScript is great for type-safe backends.",
   0 // turn_id
   // optional: projectContext, agentId, sessionId (tags stored turns so
-  // injection recall can exclude the requesting session)
+  // injection recall can exclude the requesting session), userId
 );
 
 console.log(result.context);     // relevant memories
@@ -133,17 +133,17 @@ See [the memory tool guide](../../docs/MEMORY_TOOL.md) and
 | Method | Description |
 |--------|-------------|
 | `new MenteDB(dataDir)` | Open or create a database at the given path. |
-| `store(options)` | Store a memory. Returns its UUID string. `situations` says when it would matter. `when` (a moment in words) or `due` (a time) make it something to do later |
-| `intentions(closed?, agentId?)` | The things to do later that are still open, with `closed` also the others |
+| `store(options)` | Store a memory. Returns its UUID string. Without `agentId` every agent sees it, and without `userId` every user does. `situations` says when it would matter. `when` (a moment in words) or `due` (a time) make it something to do later |
+| `intentions(closed?, agentId?, userId?)` | The things to do later that are still open, with `closed` also the others |
 | `changeIntention(memoryId, change)` | Mark one `done`, `cancelled`, `moved` or `waiting` |
 | `recordOutcome(options)` | Report which memories a prompt was given and what was answered, so memories used together bring each other along |
-| `recall(query)` | Recall memories via an MQL query. Returns `RecallResult`. |
-| `search(embedding, k)` | Vector similarity search. Returns `SearchResult[]`, each with its cosine as `score` and `similarity`. |
+| `recall(query, agentId?, userId?)` | Recall memories via an MQL query. Returns `RecallResult`. The ids limit it to their own memories and shared ones. |
+| `search(embedding, k, filter?)` | Vector similarity search, narrowed by `sessionId`, `source`, `agentId` and `userId`. Returns `SearchResult[]`, each with its cosine as `score` and `similarity`. |
 | `searchHybrid(embedding, k, options?)` | Vector and keyword search ranked by relevance. `score` orders the results, `similarity` is the cosine. |
 | `relate(source, target, edgeType?, weight?)` | Create a typed edge between two memories. |
-| `processTurn(userMessage, assistantResponse?, turnId?, projectContext?, agentId?, sessionId?)` | **Primary API.** Process a conversation turn through the full cognitive pipeline. Returns `ProcessTurnResult` (context, stored ids, actions, sentiment, predictions, and more). |
+| `processTurn(userMessage, assistantResponse?, turnId?, projectContext?, agentId?, sessionId?, userId?)` | **Primary API.** Process a conversation turn through the full cognitive pipeline. Returns `ProcessTurnResult` (context, stored ids, actions, sentiment, predictions, and more). |
 | `forget(memoryId)` | Remove a memory by ID. |
-| `ingest(conversation, provider?, agentId?)` | **Deprecated** — use `processTurn` instead. Extract and store memories from a conversation via LLM. |
+| `ingest(conversation, provider?, agentId?, userId?)` | **Deprecated** — use `processTurn` instead. Extract and store memories from a conversation via LLM. |
 | `close()` | Flush and close the database. |
 
 ### `CognitionStream`
@@ -179,6 +179,7 @@ interface StoreOptions {
   memoryType?: MemoryType;
   embedding?: number[];
   agentId?: string;
+  userId?: string;
   tags?: string[];
 }
 

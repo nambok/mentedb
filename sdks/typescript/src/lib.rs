@@ -12,7 +12,7 @@ use mentedb_context::DeltaTracker;
 use mentedb_core::MemoryEdge;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::memory::{MemoryNode, MemoryType};
-use mentedb_core::types::{AgentId, MemoryId};
+use mentedb_core::types::{AgentId, MemoryId, UserId};
 use mentedb_extraction::{
     ExtractionConfig, ExtractionPipeline, HttpExtractionProvider, LlmProvider,
     map_extraction_type_to_memory_type,
@@ -53,6 +53,18 @@ fn parse_edge_type(s: &str) -> Result<EdgeType> {
 
 fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|e| Error::from_reason(format!("Invalid UUID: {e}")))
+}
+
+/// The owners a call names. A write without one is shared; a read without one
+/// is open on that side.
+fn parse_owners(
+    agent_id: Option<String>,
+    user_id: Option<String>,
+) -> Result<(Option<AgentId>, Option<UserId>)> {
+    Ok((
+        agent_id.map(|s| parse_uuid(&s).map(AgentId)).transpose()?,
+        user_id.map(|s| parse_uuid(&s).map(UserId)).transpose()?,
+    ))
 }
 
 fn mente_err(e: mentedb_core::MenteError) -> Error {
@@ -142,6 +154,7 @@ pub struct JsMemory {
     pub content: String,
     pub memory_type: String,
     pub agent_id: String,
+    pub user_id: String,
     pub tags: Vec<String>,
     /// Microseconds since the Unix epoch.
     pub created_at: f64,
@@ -176,6 +189,7 @@ fn memory_to_js(node: &MemoryNode) -> JsMemory {
         content: node.content.clone(),
         memory_type: format!("{:?}", node.memory_type).to_lowercase(),
         agent_id: node.agent_id.to_string(),
+        user_id: node.user_id.to_string(),
         tags: node.tags.clone(),
         created_at: node.created_at as f64,
         event_time: node.event_time.map(|v| v as f64),
@@ -323,7 +337,8 @@ impl MenteDB {
     /// (user, assistant, other) is whose word it is and `status` (stated,
     /// planned, suggested, quoted, rejected) how it was meant. `when` (a
     /// moment, in words) or `due` (microseconds) make it something to do
-    /// later, until `expires`.
+    /// later, until `expires`. Without `agent_id` every agent sees the
+    /// memory, and without `user_id` every user does.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -343,6 +358,7 @@ impl MenteDB {
         when: Option<String>,
         due: Option<i64>,
         expires: Option<i64>,
+        user_id: Option<String>,
     ) -> Result<String> {
         let mt = parse_memory_type(&memory_type)?;
         let unknown = |field: &str, v: &str| Error::from_reason(format!("unknown {field}: {v}"));
@@ -354,12 +370,11 @@ impl MenteDB {
             .transpose()?;
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
 
-        let aid = match agent_id {
-            Some(ref s) => AgentId(parse_uuid(s)?),
-            None => AgentId::nil(),
-        };
+        let (agent, user) = parse_owners(agent_id, user_id)?;
+        let aid = agent.unwrap_or_else(AgentId::nil);
 
-        let mut node = MemoryNode::new(aid, mt, content, emb);
+        let mut node =
+            MemoryNode::new(aid, mt, content, emb).with_user_id(user.unwrap_or_else(UserId::nil));
         if let Some(t) = tags {
             node.tags = t;
         }
@@ -430,9 +445,10 @@ impl MenteDB {
         &self,
         closed: Option<bool>,
         agent_id: Option<String>,
+        user_id: Option<String>,
     ) -> Result<Vec<JsMemory>> {
-        let agent = agent_id.map(|s| parse_uuid(&s).map(AgentId)).transpose()?;
-        let found = self.inner.intentions(agent, None, closed.unwrap_or(false));
+        let (agent, user) = parse_owners(agent_id, user_id)?;
+        let found = self.inner.intentions(agent, user, closed.unwrap_or(false));
         Ok(found.iter().map(memory_to_js).collect())
     }
 
@@ -491,10 +507,20 @@ impl MenteDB {
         serde_json::to_string(&receipt).map_err(|e| Error::from_reason(e.to_string()))
     }
 
-    /// Recall memories using an MQL query string.
+    /// Recall memories using an MQL query string, limited to what `agent_id`
+    /// and `user_id` may see: their own memories and shared ones.
     #[napi]
-    pub fn recall(&self, query: String) -> Result<RecallResult> {
-        let window = self.inner.recall(&query).map_err(mente_err)?;
+    pub fn recall(
+        &self,
+        query: String,
+        agent_id: Option<String>,
+        user_id: Option<String>,
+    ) -> Result<RecallResult> {
+        let (agent, user) = parse_owners(agent_id, user_id)?;
+        let window = self
+            .inner
+            .recall_scoped(&query, agent, user)
+            .map_err(mente_err)?;
         let text = window
             .blocks
             .iter()
@@ -512,7 +538,8 @@ impl MenteDB {
     }
 
     /// Vector similarity search returning the top-k results, optionally
-    /// narrowed to memories written in `session_id` and/or from `source`.
+    /// narrowed to memories written in `session_id` and/or from `source`, and
+    /// to what `agent_id` and `user_id` may see.
     #[napi]
     pub fn search(
         &self,
@@ -520,12 +547,17 @@ impl MenteDB {
         k: u32,
         session_id: Option<String>,
         source: Option<String>,
+        agent_id: Option<String>,
+        user_id: Option<String>,
     ) -> Result<Vec<SearchResult>> {
+        let (agent, user) = parse_owners(agent_id, user_id)?;
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
         let filter = provenance_filter(session_id, source);
         let out = self
             .inner
             .recall_detailed(&mentedb::RecallRequest {
+                agent,
+                user,
                 order: mentedb::RecallOrder::Similarity,
                 options: mentedb::HybridOptions {
                     provenance: (!filter.is_empty()).then_some(&filter),
@@ -548,8 +580,7 @@ impl MenteDB {
     ) -> Result<Vec<SearchResult>> {
         let emb: Vec<f32> = embedding.iter().map(|&v| v as f32).collect();
         let o = options.unwrap_or_default();
-        let agent = o.agent_id.as_deref().map(parse_uuid).transpose()?;
-        let user = o.user_id.as_deref().map(parse_uuid).transpose()?;
+        let (agent, user) = parse_owners(o.agent_id, o.user_id)?;
         let tags: Vec<&str> = o.tags.iter().flatten().map(String::as_str).collect();
         let out = self
             .inner
@@ -557,8 +588,8 @@ impl MenteDB {
                 query_text: o.query.as_deref(),
                 at: o.as_of.and_then(|v| u64::try_from(v).ok()),
                 tags: (!tags.is_empty()).then_some(tags.as_slice()),
-                agent: agent.map(AgentId),
-                user: user.map(mentedb_core::types::UserId),
+                agent,
+                user,
                 current_project: o.project.as_deref(),
                 options: mentedb::HybridOptions {
                     record_access: true,
@@ -643,7 +674,11 @@ impl MenteDB {
         conversation: String,
         provider: Option<String>,
         agent_id: Option<String>,
+        user_id: Option<String>,
     ) -> Result<IngestResult> {
+        let (agent, user) = parse_owners(agent_id, user_id)?;
+        let aid = agent.unwrap_or_else(AgentId::nil);
+        let uid = user.unwrap_or_else(UserId::nil);
         let config = build_ts_extraction_config(provider.as_deref())?;
 
         let http_provider = HttpExtractionProvider::new(config.clone())
@@ -659,15 +694,11 @@ impl MenteDB {
         let quality_passed = pipeline.filter_quality(&all_memories);
         let rejected_low_quality = (total - quality_passed.len()) as u32;
 
-        let aid = match agent_id {
-            Some(ref s) => AgentId(parse_uuid(s)?),
-            None => AgentId::nil(),
-        };
-
         let mut stored_ids = Vec::new();
         for memory in &quality_passed {
             let mt = map_extraction_type_to_memory_type(&memory.memory_type);
-            let mut node = MemoryNode::new(aid, mt, memory.content.clone(), vec![]);
+            let mut node =
+                MemoryNode::new(aid, mt, memory.content.clone(), vec![]).with_user_id(uid);
             node.tags = memory.tags.clone();
             node.salience = memory.confidence;
             node.confidence = memory.confidence;
