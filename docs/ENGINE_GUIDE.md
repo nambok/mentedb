@@ -21,7 +21,7 @@ A model that keeps its context need not be sent a memory twice. Pass the ids it 
 
 Memories used together bring each other along. Pass the reply, or the ids it used, to `record_outcome`: after two replies that drew on the same two memories, finding one brings the other. Being found by the same search teaches nothing, and a memory used with everything is linked to nothing. Set `CognitiveConfig::use_links` to change it, or `enabled` to false to turn it off.
 
-Context recall (`recall_for_injection`, `process_turn`) may find nothing relevant. The bar follows the size of the store: with n memories, a match must be more similar than the best of n unrelated ones would be by chance, or share the query's words. A weaker match brings only the best half or quarter of what was asked for, and one that hardly any answer would be as weak as brings nothing. Direct searches always return their best matches unless `may_abstain` is set.
+Context recall (`recall_for_injection`, `process_turn`) may find nothing relevant. The bar follows the size of the store: with n memories, a match must be more similar than the best of n unrelated ones would be by chance, or share the query's words. A weaker match brings only the best half or quarter of what was asked for, and one that hardly any answer would be as weak as brings nothing. Past messages never push facts out: a fact takes the place of the message it was drawn from, and part of the places are for facts. Direct searches always return their best matches unless `may_abstain` is set.
 
 ## What happens when a memory is stored (automatic)
 
