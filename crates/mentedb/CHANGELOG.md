@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.2](https://github.com/nambok/mentedb/compare/mentedb-v0.53.1...mentedb-v0.53.2) - 2026-12-25
+
+### Fixed
+
+- past messages no longer push facts out of recall ([#603](https://github.com/nambok/mentedb/pull/603))
+
 ## [0.53.1](https://github.com/nambok/mentedb/compare/mentedb-v0.53.0...mentedb-v0.53.1) - 2026-12-25
 
 ### Fixed
