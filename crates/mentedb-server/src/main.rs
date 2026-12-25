@@ -23,7 +23,6 @@ use mentedb_extraction::{ExtractionConfig, LlmProvider};
 use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
@@ -601,7 +600,8 @@ async fn main() -> Result<()> {
         extraction_config.clone(),
     );
 
-    let auth_mode = if verifier.is_some() {
+    let needs_token = verifier.is_some();
+    let auth_mode = if needs_token {
         "enabled"
     } else {
         "disabled (development mode)"
@@ -661,7 +661,7 @@ async fn main() -> Result<()> {
         ))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive());
+        .layer(hosting::cors(needs_token));
 
     println!("MenteDB v{}", env!("CARGO_PKG_VERSION"));
     println!("Data directory: {}", data_dir.display());

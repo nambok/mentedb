@@ -60,6 +60,44 @@ def _capture(reply):
     return captured, fake_urlopen
 
 
+def test_a_redirect_does_not_get_the_key():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(("first", self.headers.get("Authorization")))
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        def do_GET(self):
+            seen.append(("redirected", self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"content": "ok"}')
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        MemoryTool(url, token="t").execute({"command": "view", "path": "/memories"})
+        MenteDBClient("k", base_url=url)._post("/x", {})
+    finally:
+        server.shutdown()
+    assert seen == [
+        ("first", "Bearer t"),
+        ("redirected", None),
+        ("first", "Bearer k"),
+        ("redirected", None),
+    ]
+
+
 def test_tool_definition():
     assert MEMORY_TOOL_DEFINITION == {"type": "memory_20250818", "name": "memory"}
     assert MemoryTool.TOOL is MEMORY_TOOL_DEFINITION

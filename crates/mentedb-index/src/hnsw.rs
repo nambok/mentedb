@@ -9,7 +9,7 @@ use std::collections::{BinaryHeap, HashSet};
 use ahash::HashMap;
 use parking_lot::RwLock;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use mentedb_core::MenteError;
@@ -436,7 +436,7 @@ struct HnswInner {
     in_degree: Vec<Vec<u32>>,
     /// Source of node levels. Not persisted: a loaded index draws fresh
     /// entropy, a new one uses `HnswConfig::seed` when set.
-    #[serde(skip, default = "StdRng::from_os_rng")]
+    #[serde(skip, default = "rand::make_rng")]
     level_rng: StdRng,
 }
 
@@ -505,7 +505,7 @@ impl HnswIndex {
                 in_degree: Vec::new(),
                 level_rng: match config.seed {
                     Some(seed) => StdRng::seed_from_u64(seed),
-                    None => StdRng::from_os_rng(),
+                    None => rand::make_rng(),
                 },
             }),
         }

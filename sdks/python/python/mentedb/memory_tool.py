@@ -128,15 +128,15 @@ class MemoryTool:
         if self.user_id is not None:
             payload["user_id"] = self.user_id
 
-        headers = {"Content-Type": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(
             f"{self.base_url}{self.path}",
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
-            headers=headers,
+            headers={"Content-Type": "application/json"},
         )
+        if self.token:
+            # A redirect does not take the token along to another address.
+            req.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))

@@ -429,6 +429,10 @@ serve the default database only. See the
 
 ## Tokens and scopes
 
+With auth off, web pages may call the server only from this machine
+(`localhost`, `127.0.0.1`, `[::1]`). Turn auth on to call it from a page on
+another address.
+
 With auth on, every request carries `Authorization: Bearer <token>`, except
 health, readiness, `/metrics`, `/console` and the token endpoint, which are
 open, and the admin routes, which take the admin key instead. A token is a JWT
