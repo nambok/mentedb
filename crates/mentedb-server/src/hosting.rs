@@ -29,6 +29,8 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -940,9 +942,64 @@ where
         .map_err(|e| ApiError::Internal(format!("enrichment task failed: {e}")))
 }
 
+/// Which web pages may call the server from a browser. With tokens, any page
+/// that has one. Without them only pages of this machine: any site open in the
+/// browser could otherwise read the memories of a server running beside it.
+pub fn cors(needs_token: bool) -> CorsLayer {
+    if needs_token {
+        return CorsLayer::permissive();
+    }
+    CorsLayer::permissive().allow_origin(AllowOrigin::predicate(|origin, _| {
+        origin.to_str().is_ok_and(is_this_machine)
+    }))
+}
+
+fn is_this_machine(origin: &str) -> bool {
+    let Some((_, host)) = origin.split_once("://") else {
+        return false;
+    };
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next(),
+        None => host.split(':').next(),
+    };
+    matches!(name, Some("localhost" | "127.0.0.1" | "::1"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn without_tokens_only_pages_of_this_machine_may_call() {
+        use tower::ServiceExt;
+        let allowed = async |needs_token: bool, origin: &str| {
+            let app = axum::Router::<()>::new()
+                .route("/", axum::routing::get(|| async {}))
+                .layer(cors(needs_token));
+            let req = axum::http::Request::builder()
+                .header("origin", origin)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            res.headers().contains_key("access-control-allow-origin")
+        };
+        for origin in [
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "http://[::1]:80",
+        ] {
+            assert!(allowed(false, origin).await, "{origin}");
+        }
+        for origin in [
+            "https://example.com",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com:80",
+            "null",
+        ] {
+            assert!(!allowed(false, origin).await, "{origin}");
+            assert!(allowed(true, origin).await, "{origin}");
+        }
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
