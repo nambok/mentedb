@@ -428,11 +428,11 @@ fn a_query_nothing_answers_injects_only_pins() {
 // unrelated ones reaches by chance.
 #[test]
 fn the_bar_rises_with_the_number_of_memories() {
-    let returned = |n: usize| {
+    let returned = |n: usize, best: f32| {
         let (db, _dir) = open_with(quiet_config());
         let nodes = (0..n)
             .map(|i| {
-                let e = v(if i == 0 { 0.35 } else { 0.05 }, 1 + i % 60);
+                let e = v(if i == 0 { best } else { 0.05 }, 1 + i % 60);
                 node(MemoryType::Semantic, &format!("subject{i} detail{i}"), e)
             })
             .collect();
@@ -449,10 +449,13 @@ fn the_bar_rises_with_the_number_of_memories() {
         .hits
         .len()
     };
-    // Clear, then plausible, then lost among them.
-    assert_eq!(returned(10), 4);
-    assert_eq!(returned(400), 2);
-    assert_eq!(returned(1_500), 0);
+    // Clear, then plausible, then faint.
+    assert_eq!(returned(10, 0.35), 4);
+    assert_eq!(returned(400, 0.35), 2);
+    assert_eq!(returned(1_500, 0.35), 1);
+    // A weaker one is faint among fewer, then lost among them.
+    assert_eq!(returned(400, 0.32), 1);
+    assert_eq!(returned(1_500, 0.32), 0);
 }
 
 // Between a clear match and none there is one that may be the answer. The best
@@ -486,6 +489,46 @@ fn a_plausible_match_returns_the_best_half() {
     assert_eq!(found, ids[..3]);
     assert_eq!(search(1, true).hits.len(), 1);
     assert_eq!(search(6, false).hits.len(), 6);
+}
+
+// A right answer to a short question is often no more similar than the best of
+// many unrelated memories. The reader gets the best few then, not nothing.
+#[test]
+fn a_faint_match_returns_the_best_few() {
+    let (db, _dir) = open_with(quiet_config());
+    // The best of sixty unrelated memories is above 0.28 half of the time and
+    // above 0.23 nearly always.
+    let nodes = (0..60)
+        .map(|i| {
+            let e = v(0.25 - 0.004 * i as f32, 1 + i);
+            node(MemoryType::Semantic, &format!("subject{i} detail{i}"), e)
+        })
+        .collect();
+    let ids = db.store_batch(nodes).unwrap();
+    let q = query();
+    let out = db
+        .recall_detailed(&RecallRequest {
+            options: HybridOptions {
+                may_abstain: true,
+                ..Default::default()
+            },
+            ..RecallRequest::new(&q, 10)
+        })
+        .unwrap();
+    assert!(!out.abstained);
+    let found: Vec<MemoryId> = out.hits.iter().map(|h| h.id).collect();
+    assert_eq!(found, ids[..3]);
+
+    // Injection chooses from a larger pool and returns as small a share.
+    let out = db
+        .recall_for_injection_report(&InjectionQuery {
+            max_items: 8,
+            ..injection(&q, "kestrel migration")
+        })
+        .unwrap();
+    assert!(!out.abstained);
+    assert_eq!(out.items.len(), 2);
+    assert!(out.items.iter().any(|c| c.node.id == ids[0]));
 }
 
 #[test]

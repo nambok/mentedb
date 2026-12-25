@@ -407,11 +407,19 @@ hit carries its true cosine beside the score. Everything that compares with a
 similarity threshold (write inference, duplicate checks, conflict detection,
 consolidation, the speculative cache) uses that cosine.
 
-For context recall the core may return nothing. `noise_ceiling` gives the
-cosine the best of n unrelated memories would exceed with probability 0.5, from
-the mean and spread of unrelated pairs measured once per embedder at
-calibration; a match counts when it is above that, or when its words cover the
-query. Without a calibrated embedder recall never abstains.
+For context recall the core returns less the weaker the best match is, because
+a cosine alone cannot tell a right answer to a short question from a chance
+match, and the model that reads the result can. `noise_ceiling` gives the cosine
+the best of n unrelated memories would exceed with a given probability, from
+levels measured once per embedder at calibration:
+
+- above it at 0.05, or when the words cover the query: everything found;
+- above it at 0.5, or at most one standard deviation below the usual answer to
+  a question: the best half of what was asked for;
+- above it at 0.95, or at most two below: the best quarter;
+- below all of these: nothing.
+
+Without a calibrated embedder recall never abstains.
 
 ### mentedb-graph
 

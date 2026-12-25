@@ -22,8 +22,9 @@
 //!   validity: an expired or replaced pin is not injected. The report form
 //!   ([`MenteDb::recall_for_injection_report`]) also bounds their total size
 //!   and names every pin it left out.
-//! - Silence is an answer: when no candidate stands out from what unrelated
-//!   memories would score, no relevant memories are returned.
+//! - Silence is an answer: when no candidate is as similar as answers are, no
+//!   relevant memories are returned, and only the best few when the best one
+//!   is weak.
 //! - Outcome learning: `record_injection_outcome` tracks shown vs used per
 //!   memory; chronically ignored memories are demoted at selection time and
 //!   used ones are reinforced.
@@ -562,6 +563,7 @@ impl MenteDb {
             })
             .unwrap_or_default();
         let abstained = recalled.abstained;
+        let max_items = recalled.share_of(query.max_items);
         let hits = &recalled.hits;
 
         let t_hybrid = t_start.elapsed();
@@ -736,7 +738,7 @@ impl MenteDb {
         // deliberately de clusters the head, hiding the very signal cluster
         // completion needs.
         let dominant_section: Option<String> = if cfg.cluster_dominant_fraction > 0.0 {
-            let head = scored.len().min(query.max_items.max(3));
+            let head = scored.len().min(max_items.max(3));
             let mut counts: HashMap<String, usize> = HashMap::new();
             for (node, _) in &scored[..head] {
                 for tag in &node.tags {
@@ -779,7 +781,7 @@ impl MenteDb {
         let mut selected: Vec<InjectionCandidate> = Vec::new();
         let mut episodic_count = 0usize;
 
-        while selected.len() < query.max_items && !remaining.is_empty() {
+        while selected.len() < max_items && !remaining.is_empty() {
             let mut best_idx: Option<usize> = None;
             let mut best_value = f32::NEG_INFINITY;
             for (idx, (node, score)) in remaining.iter().enumerate() {

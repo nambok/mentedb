@@ -129,7 +129,10 @@ pub struct NoiseLevel {
 /// Instead the bar rises with the number of memories searched: with `n`
 /// memories it is the cosine the best of `n` unrelated ones would exceed with
 /// probability `chance`. A match below the bar still counts when its words
-/// carry it. Recall comes back empty only when no result passes either test.
+/// carry it. Below the bar fewer results come back the weaker the best one is
+/// (see [`RecallOutcome::share_of`]), since a cosine alone cannot tell a right
+/// answer to a short question from a chance match and the reader can. Recall
+/// comes back empty only when even that is ruled out.
 /// The comparison uses the cosine, never the ranking score, which says how
 /// matches compare with each other and nothing about how good the best one is.
 ///
@@ -173,12 +176,28 @@ enum Fit {
     Clear,
     /// It may be the answer. Return the best half and let the reader judge.
     Plausible,
+    /// Weak, but answers do look like this at times. Return the best quarter.
+    Faint,
     /// Nothing worth returning.
     None,
 }
 
+impl Fit {
+    /// The part of the results asked for that is returned: one in this many.
+    fn one_in(&self) -> usize {
+        match self {
+            Fit::Plausible => 2,
+            Fit::Faint => 4,
+            Fit::Clear | Fit::None => 1,
+        }
+    }
+}
+
 /// The chance at which unrelated memories alone would do as well.
 const EVEN_CHANCE: f32 = 0.5;
+/// How sure it is that unrelated memories alone would do as well before a
+/// match counts as nothing.
+const NEARLY_SURE: f32 = 0.95;
 
 /// The cosine the best of `n` unrelated memories exceeds with probability
 /// `chance`.
@@ -292,6 +311,8 @@ pub struct RecallOutcome {
     pub similarity_bar: Option<f32>,
     /// See [`RecallOutcome::fraction_of_best`].
     pub(crate) spread_share: f32,
+    /// True when the best match is weak and only the best quarter came back.
+    pub(crate) faint: bool,
 }
 
 impl RecallOutcome {
@@ -300,6 +321,16 @@ impl RecallOutcome {
     /// that multiplies them (to favour one source, say) multiplies this.
     pub fn fraction_of_best(&self, score: f32) -> f32 {
         (1.0 - self.spread_share * (1.0 - score)).max(0.0)
+    }
+
+    /// How many of `max` results a caller that recalls a larger pool and
+    /// chooses from it should return: a quarter when the best match is weak.
+    pub fn share_of(&self, max: usize) -> usize {
+        if self.faint {
+            max.div_ceil(Fit::Faint.one_in())
+        } else {
+            max
+        }
     }
 }
 
@@ -590,6 +621,7 @@ impl MenteDb {
 
         let mut similarity_bar = None;
         let mut limit = req.k;
+        let mut faint = false;
         if opts.may_abstain && !candidates.is_empty() {
             let (fit, bar) = self.best_fit(
                 &candidates,
@@ -598,20 +630,19 @@ impl MenteDb {
                 cfg.abstention.chance,
             );
             similarity_bar = bar;
-            match fit {
-                Fit::Clear => {}
-                Fit::Plausible => limit = req.k.div_ceil(2),
-                Fit::None => {
-                    Self::record_latency(&self.search_latency_us, started.elapsed());
-                    return Ok(RecallOutcome {
-                        hits: Vec::new(),
-                        woken: apart,
-                        abstained: true,
-                        similarity_bar,
-                        spread_share: scale.spread_share(),
-                    });
-                }
+            if matches!(fit, Fit::None) {
+                Self::record_latency(&self.search_latency_us, started.elapsed());
+                return Ok(RecallOutcome {
+                    hits: Vec::new(),
+                    woken: apart,
+                    abstained: true,
+                    similarity_bar,
+                    spread_share: scale.spread_share(),
+                    faint: false,
+                });
             }
+            limit = req.k.div_ceil(fit.one_in());
+            faint = matches!(fit, Fit::Faint);
         }
 
         if by_score {
@@ -664,6 +695,7 @@ impl MenteDb {
             abstained: false,
             similarity_bar,
             spread_share: scale.spread_share(),
+            faint,
         })
     }
 
@@ -860,7 +892,8 @@ impl MenteDb {
     ///
     /// Many a right answer to a short question stays below that, the more so
     /// the larger the store. So below it, a match that is as similar as
-    /// answers to questions usually are still counts as plausible.
+    /// answers to questions usually are still counts as plausible, and one
+    /// that only few answers fall below as faint.
     fn best_fit(
         &self,
         candidates: &[Candidate],
@@ -898,18 +931,23 @@ impl MenteDb {
             .as_ref()
             .filter(|_| cfg.noise.is_none())
             .and_then(|c| c.questions);
-        let plausible = match measured {
+        // Reached by unrelated memories alone with this chance, or by all but
+        // the answers this many deviations below the usual one.
+        let level = |chance: f32, deviations: f32| match measured {
             Some(q) => {
                 let noise = NoiseLevel {
                     mean: q.noise_mean,
                     std_dev: q.noise_std_dev,
                 };
-                noise_ceiling(noise, searched, EVEN_CHANCE).min(q.answer_mean - q.answer_std_dev)
+                noise_ceiling(noise, searched, chance)
+                    .min(q.answer_mean - deviations * q.answer_std_dev)
             }
-            None => noise_ceiling(noise, searched, EVEN_CHANCE),
+            None => noise_ceiling(noise, searched, chance),
         };
-        let fit = if reaches(plausible) {
+        let fit = if reaches(level(EVEN_CHANCE, 1.0)) {
             Fit::Plausible
+        } else if reaches(level(NEARLY_SURE, 2.0)) {
+            Fit::Faint
         } else {
             Fit::None
         };
@@ -1325,5 +1363,65 @@ mod tests {
         let large = noise_ceiling(noise, 100_000, 0.5);
         assert!(small > 0.1 && large > small, "{small} {large}");
         assert!(noise_ceiling(noise, 100, 0.05) > small);
+    }
+
+    /// The noise of a large store passes the level of right answers. A match
+    /// that answers do reach then still comes back, however large it is.
+    #[test]
+    fn a_large_store_does_not_silence_what_answers_look_like() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = MenteDb::open(dir.path()).unwrap();
+        db.calibration = Some(crate::calibration::EmbedderCalibration {
+            model: "test".into(),
+            dimensions: 64,
+            probe_version: crate::calibration::PROBE_VERSION,
+            paraphrase_p25: 0.7,
+            unrelated_p95: 0.2,
+            dedup_cosine: 0.65,
+            topical_floor: 0.2,
+            noise_mean: Some(0.05),
+            noise_std_dev: Some(0.08),
+            questions: Some(crate::calibration::QuestionLevel {
+                answer_mean: 0.44,
+                answer_std_dev: 0.17,
+                noise_mean: 0.05,
+                noise_std_dev: 0.08,
+            }),
+        });
+        let at = |cos: f32, axis: usize| {
+            let mut e = vec![0.0f32; 64];
+            e[0] = cos;
+            e[axis] = (1.0 - cos * cos).sqrt();
+            e
+        };
+        let nodes = (0..2_000)
+            .map(|i| {
+                MemoryNode::new(
+                    AgentId::nil(),
+                    MemoryType::Semantic,
+                    format!("subject{i} detail{i}"),
+                    at(if i == 0 { 0.15 } else { 0.02 }, 1 + i % 63),
+                )
+            })
+            .collect();
+        let ids = db.store_batch(nodes).unwrap();
+        let mut query = vec![0.0f32; 64];
+        query[0] = 1.0;
+        let search = |query: &[f32]| {
+            db.recall_detailed(&RecallRequest {
+                options: HybridOptions {
+                    may_abstain: true,
+                    ..Default::default()
+                },
+                ..RecallRequest::new(query, 10)
+            })
+            .unwrap()
+        };
+        let out = search(&query);
+        assert_eq!(out.hits.len(), 3);
+        assert_eq!(out.hits[0].id, ids[0]);
+        // No answer is this far off.
+        query.iter_mut().for_each(|x| *x = -*x);
+        assert!(search(&query).abstained);
     }
 }
