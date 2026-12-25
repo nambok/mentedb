@@ -889,3 +889,34 @@ fn messages_alone_fill_the_result() {
     let messages = past_messages(&db, 0.6);
     assert_eq!(context_search(&db, 10), messages[..10]);
 }
+
+// In a conversation nearly every message may name the same person. A later
+// message that shares only that name with the question is not news on it.
+#[test]
+fn sharing_only_a_common_name_does_not_make_a_message_newer_news() {
+    let (db, _dir) = open_with(quiet_config());
+    let start = now() - DAY_US;
+    let told = |i: u64, text: String, cos: f32, axis: usize| {
+        let mut n = node(MemoryType::Episodic, &text, v(cos, axis));
+        n.created_at = start + i * 60_000_000;
+        put(&db, n)
+    };
+    let answer = told(0, "Maria swims at the lake".into(), 0.9, 1);
+    for i in 1..30 {
+        told(
+            i,
+            format!("Maria mentioned errand {i}"),
+            0.87,
+            1 + i as usize,
+        );
+    }
+    let q = query();
+    let hits = db
+        .recall_detailed(&RecallRequest {
+            query_text: Some("Which exercise does Maria enjoy?"),
+            ..RecallRequest::new(&q, 10)
+        })
+        .unwrap()
+        .hits;
+    assert_eq!(hits[0].id, answer);
+}
