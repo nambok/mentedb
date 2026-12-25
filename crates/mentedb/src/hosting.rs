@@ -61,7 +61,8 @@ pub struct HybridOptions<'a> {
     /// Memories to consider beside what the search finds. They get no head
     /// start: each is scored and filtered like any other candidate.
     pub candidates: Option<&'a [MemoryId]>,
-    /// Return nothing when no match stands out from unrelated memories (see
+    /// Return fewer memories the weaker the best match is, and nothing when
+    /// hardly any answer would be as weak (see
     /// `CognitiveConfig::abstention`). Off for explicit searches by default.
     pub may_abstain: bool,
     /// Nobody asked: the result is context for a prompt. Memories woken by

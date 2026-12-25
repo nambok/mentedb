@@ -793,7 +793,7 @@ optionally scoped. Read.
 | `relevance_first` | bool | `false` | Choose the top `k` on relevance alone, then let decayed salience order just those. By default decayed salience is blended in before the cut, with a weight small enough to settle only near ties. |
 | `salience_weight` | number | server setting (`0.05`) | Share of the score taken by decayed salience, `0` to `1`. |
 | `context_boost` | bool or object | server setting | `false` turns off the small lift for turns beside a match. An object sets it: `neighbor_weight` (`0.10`), `session_weight` (`0.05`), `max_boost` (`0.15`), `expand_top` (`3`), `max_per_session` (`3`). |
-| `may_abstain` | bool | `false` | Return nothing when no memory stands out from what unrelated ones would score. |
+| `may_abstain` | bool | `false` | Return only the best half or quarter of `k` when the best match is weak, and nothing when hardly any answer would match so weakly. |
 
 One of `query` or `embedding` is required. When the server runs with
 `MENTEDB_REFRESH_ACCESS_ON_SEARCH` on, the returned memories count as accessed
