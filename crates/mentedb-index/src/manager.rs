@@ -71,7 +71,9 @@ pub struct FusionConfig {
     pub magnitude_aware: bool,
     /// Weight on the vector similarity leg (magnitude aware path).
     pub w_vector: f32,
-    /// Weight on the BM25 keyword leg (magnitude aware path).
+    /// Weight on the BM25 keyword leg (magnitude aware path). The keyword part
+    /// only reaches 1 when a memory holds every word asked for, so it weighs
+    /// more than the vector part, whose best match always does.
     pub w_bm25: f32,
     /// Weight on the salience recorded at index time. Zero by default: the
     /// engine applies salience once, at recall, as a bounded tie breaker
@@ -84,22 +86,23 @@ impl Default for FusionConfig {
         Self {
             magnitude_aware: true,
             w_vector: 1.0,
-            w_bm25: 1.0,
+            w_bm25: 1.5,
             w_salience: 0.0,
         }
     }
 }
 
 /// What counts as a full step from the best vector match to the worst, in
-/// cosine, on the magnitude aware path. The step is the spread of the matches
-/// found, held between these limits.
+/// cosine, on the magnitude aware path. The step follows how far apart the
+/// embedder places unrelated texts, held between these limits. It does not
+/// follow the matches found: in a large store those lie close together, and
+/// small differences between them would decide.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimilaritySpread {
     /// Keeps a pool of nearly equal matches from being stretched until noise
     /// looks like a decisive gap.
     pub min: f32,
-    /// Keeps one far away candidate from squeezing the differences between
-    /// the good ones.
+    /// Keeps the differences between good matches from being squeezed.
     pub max: f32,
 }
 
@@ -109,10 +112,12 @@ impl Default for SimilaritySpread {
     }
 }
 
-/// Fraction of the ideal keyword score (every query term present once in a
-/// document of average length) below which the best keyword match is not
-/// treated as a full match.
-const KEYWORD_FULL_MATCH_SHARE: f32 = 0.5;
+/// How much less than its share a partial keyword match counts. In a large
+/// store some memory always holds one or two of the words by chance.
+const KEYWORD_SHARE_POWER: f32 = 1.5;
+
+/// A full step of similarity, in spreads of the cosines of unrelated texts.
+const SPREADS_PER_STEP: f32 = 6.0;
 
 /// Largest filtered candidate set scanned directly instead of filtered out of
 /// a global search.
@@ -909,7 +914,7 @@ impl IndexManager {
         } else {
             // A first ranking picks the pool. The caller ranks it again once
             // it knows which of these it may use.
-            let scale = scale_of(&self.spread, all.iter(), terms.as_ref());
+            let scale = scale_of(self.similarity_step(), all.iter(), terms.as_ref());
             let mut keyed: Vec<(f32, Match)> = all
                 .into_iter()
                 .map(|m| (self.rank(&m, &scale).relevance, m))
@@ -930,7 +935,7 @@ impl IndexManager {
     /// The scale of a search, leaving out the matches `dropped` names.
     pub fn scale(&self, matches: &Matches, dropped: impl Fn(MemoryId) -> bool) -> RankScale {
         scale_of(
-            &self.spread,
+            self.similarity_step(),
             matches
                 .found
                 .iter()
@@ -1046,6 +1051,12 @@ impl IndexManager {
         fair
     }
 
+    /// The gap in cosine that counts as a full step of relevance.
+    fn similarity_step(&self) -> f32 {
+        let low = self.spread.min.max(f32::EPSILON);
+        (SPREADS_PER_STEP * self.cosine_noise).clamp(low, self.spread.max.max(low))
+    }
+
     /// Put one match on a scale.
     pub fn rank(&self, m: &Match, scale: &RankScale) -> RankedHit {
         let relevance = if self.fusion.magnitude_aware {
@@ -1059,7 +1070,10 @@ impl IndexManager {
             }
             if scale.keyword_full > 0.0 {
                 weight += self.fusion.w_bm25;
-                sum += self.fusion.w_bm25 * (m.keyword / scale.keyword_full).clamp(0.0, 1.0);
+                sum += self.fusion.w_bm25
+                    * (m.keyword / scale.keyword_full)
+                        .clamp(0.0, 1.0)
+                        .powf(KEYWORD_SHARE_POWER);
             }
             if weight > 0.0 { sum / weight } else { 0.0 }
         } else {
@@ -1093,33 +1107,26 @@ fn closeness(gap: f32, spread: f32) -> f32 {
     }
 }
 
-/// The scale the given matches of one search span.
+/// The scale the given matches of one search are ranked on.
 fn scale_of<'a>(
-    spread: &SimilaritySpread,
+    similarity_step: f32,
     matches: impl Iterator<Item = &'a Match>,
     terms: Option<&QueryTerms>,
 ) -> RankScale {
     let mut best: Option<f32> = None;
-    let mut worst = f32::INFINITY;
-    let mut keyword_best = 0.0f32;
+    let mut worded = false;
     for m in matches {
         if let Some(s) = m.fair.filter(|_| m.near) {
             best = Some(best.map_or(s, |b| b.max(s)));
-            worst = worst.min(s);
         }
-        keyword_best = keyword_best.max(m.keyword);
+        worded |= m.keyword > 0.0;
     }
-    let low = spread.min.max(f32::EPSILON);
-    let high = spread.max.max(low);
     RankScale {
         best_similarity: best,
-        similarity_spread: best.map_or(low, |b| (b - worst).clamp(low, high)),
-        keyword_full: match terms {
-            Some(t) if keyword_best > 0.0 => {
-                keyword_best.max(KEYWORD_FULL_MATCH_SHARE * t.ideal_score())
-            }
-            _ => 0.0,
-        },
+        similarity_spread: similarity_step,
+        keyword_full: terms
+            .filter(|_| worded)
+            .map_or(0.0, QueryTerms::ideal_score),
     }
 }
 
@@ -1334,6 +1341,50 @@ mod tests {
             let h = mgr.rank(&m, &out.scale);
             assert!(out.hits.contains(&h), "same scale, same score: {h:?}");
         }
+    }
+
+    // In a crowded store the best matches lie close together. A small lead in
+    // cosine must not outweigh holding every word asked for.
+    #[test]
+    fn holding_every_word_beats_a_slightly_closer_partial_match() {
+        let mgr = IndexManager::default();
+        let at = |c: f32, text: &str| MemoryNode {
+            content: text.into(),
+            ..make_node(vec![c, (1.0 - c * c).sqrt()], vec![], 0.5, 1)
+        };
+        let whole = at(0.55, "The harbour ferry timetable changed");
+        let part = at(0.70, "The harbour restaurant was lovely");
+        mgr.index_memory(&whole);
+        mgr.index_memory(&part);
+        for i in 0..200 {
+            mgr.index_memory(&at(0.5 + 0.0002 * i as f32, "Something else entirely"));
+        }
+        let r = mgr.hybrid_search_with_query(
+            &[1.0, 0.0],
+            Some("harbour ferry timetable"),
+            None,
+            None,
+            10,
+        );
+        assert_eq!(r[0].0, whole.id);
+    }
+
+    // The same two memories get the same scores whatever else is stored.
+    #[test]
+    fn the_similarity_step_does_not_follow_the_matches_found() {
+        let gap = |others: &[f32]| {
+            let mgr = IndexManager::default();
+            let unit = |c: f32| make_node(vec![c, (1.0 - c * c).sqrt()], vec![], 0.5, 1);
+            let (a, b) = (unit(0.9), unit(0.8));
+            mgr.index_memory(&a);
+            mgr.index_memory(&b);
+            for c in others {
+                mgr.index_memory(&unit(*c));
+            }
+            let r = mgr.hybrid_search(&[1.0, 0.0], None, None, 10);
+            r[0].1 - r[1].1
+        };
+        assert!((gap(&[]) - gap(&[0.5, 0.1])).abs() < 1e-5);
     }
 
     // Candidates a hair apart must not be stretched to opposite ends.

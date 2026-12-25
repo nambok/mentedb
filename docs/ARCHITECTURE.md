@@ -379,17 +379,19 @@ tag, temporal, and validity filters, and fuses the two legs by magnitude
 (`FusionConfig`):
 
 ```
-V = 1 - (best_cosine - cosine) / spread     clamped to 0..1
-B = bm25 / full_match                       clamped to 0..1
+V = 1 - (best_cosine - cosine) / step       clamped to 0..1
+B = (bm25 / full_match) ^ 1.5               clamped to 0..1
 relevance = (w_vector * V + w_bm25 * B) / (weights of the legs that ran)
 ```
 
-`spread` is the cosine range of the pool, kept between 0.2 and 0.5, so nearly
-equal matches are not stretched apart. `full_match` is the best BM25 score, or
-half of what a memory holding every query term would score when that is higher,
-so a lone weak keyword hit does not count as a full match. Reciprocal Rank
-Fusion (k = 60) is available with `magnitude_aware: false` through
-`MenteDb::set_fusion`.
+`step` is six times the spread of cosines the embedder gives unrelated texts,
+kept between 0.2 and 0.5. It does not follow the matches found: in a large store
+those lie close together, and small differences would decide. `full_match` is
+what a memory holding every query term would score, so in a large store, where
+some memory always holds one of the words by chance, a partial match does not
+count as a full one. The keyword part rarely comes near 1, so it weighs half
+again as much as the vector part. Reciprocal Rank Fusion (k = 60) is available
+with `magnitude_aware: false` through `MenteDb::set_fusion`.
 
 The recall core above it (`recall.rs` in the `mentedb` crate) is the one path
 every search takes. It drops memories that are replaced, not valid at the asked
