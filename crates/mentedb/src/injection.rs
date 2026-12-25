@@ -319,7 +319,7 @@ pub(crate) struct PinSelection {
     pub(crate) omitted: Vec<OmittedPin>,
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
@@ -564,6 +564,8 @@ impl MenteDb {
             .unwrap_or_default();
         let abstained = recalled.abstained;
         let max_items = recalled.share_of(query.max_items);
+        // A past message never takes the place of a fact (see `places`).
+        let for_facts = crate::places::for_facts(max_items, max_items < query.max_items);
         let hits = &recalled.hits;
 
         let t_hybrid = t_start.elapsed();
@@ -643,19 +645,27 @@ impl MenteDb {
         // The head is trusted as ranked: a decisive gap inside it separates the
         // best match from other good ones, not matches from noise.
         let head = knee_cutoff(&scores, cfg.knee_gap_ratio).max(cfg.tail_min_keep);
+        // Facts have a head of their own, so messages cannot fill it.
         let mut place = 0usize;
+        let mut facts = 0usize;
         candidates.retain(|(node, _, _)| {
             place += 1;
-            place <= head || linked.contains(&node.id)
+            facts += usize::from(!node.is_raw_turn());
+            place <= head
+                || linked.contains(&node.id)
+                || (!node.is_raw_turn() && facts <= cfg.tail_min_keep)
         });
 
         // Semantic tail gate: beyond the trusted head, weak-cosine candidates
         // vanish instead of being carried to MMR, which would otherwise fill
         // max_items however irrelevant the tail. Silence beats plausible noise.
         let mut idx = 0usize;
+        let mut facts = 0usize;
         candidates.retain(|(node, _, cos)| {
-            let keep = linked.contains(&node.id) || passes_tail_gate(idx, *cos, best_cos, &cfg);
+            let rank = if node.is_raw_turn() { idx } else { facts };
+            let keep = linked.contains(&node.id) || passes_tail_gate(rank, *cos, best_cos, &cfg);
             idx += 1;
+            facts += usize::from(!node.is_raw_turn());
             keep
         });
 
@@ -780,13 +790,29 @@ impl MenteDb {
         let mut remaining: Vec<(MemoryNode, f32)> = scored;
         let mut selected: Vec<InjectionCandidate> = Vec::new();
         let mut episodic_count = 0usize;
+        // Cut short by a weak match, the result may grow by the facts missing
+        // from it. Otherwise messages leave the places of facts free.
+        let facts = remaining.iter().filter(|(n, _)| !n.is_raw_turn()).count();
+        let max_messages = if max_items < query.max_items {
+            max_items
+        } else {
+            max_items - for_facts.min(facts)
+        };
+        let (mut held_facts, mut held_messages) = (0usize, 0usize);
 
-        while selected.len() < max_items && !remaining.is_empty() {
+        while !remaining.is_empty() && selected.len() < query.max_items {
+            let full = selected.len() >= max_items;
+            if full && held_facts >= for_facts {
+                break;
+            }
             let mut best_idx: Option<usize> = None;
             let mut best_value = f32::NEG_INFINITY;
             for (idx, (node, score)) in remaining.iter().enumerate() {
                 if node.memory_type == MemoryType::Episodic && episodic_count >= query.max_episodic
                 {
+                    continue;
+                }
+                if node.is_raw_turn() && (full || held_messages >= max_messages) {
                     continue;
                 }
                 let redundancy = selected
@@ -806,6 +832,11 @@ impl MenteDb {
             let (node, score) = remaining.remove(idx);
             if node.memory_type == MemoryType::Episodic {
                 episodic_count += 1;
+            }
+            if node.is_raw_turn() {
+                held_messages += 1;
+            } else {
+                held_facts += 1;
             }
             selected.push(InjectionCandidate {
                 node,

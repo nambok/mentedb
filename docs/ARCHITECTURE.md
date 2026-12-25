@@ -421,6 +421,13 @@ levels measured once per embedder at calibration:
 
 Without a calibrated embedder recall never abstains.
 
+Past messages resemble a new one more than the facts drawn from them do, so
+ranked together they would take all the places of a short result. In context
+recall a fact changes places with the message it was drawn from when that
+message ranks higher, and facts have part of the places: half when a weak match cut the
+result short, a quarter otherwise. What a memory is and where it came from
+decide this, never its wording. A message no fact was drawn from keeps its rank.
+
 ### mentedb-graph
 
 Stores the knowledge graph in CSR (Compressed Sparse Row) and CSC (Compressed

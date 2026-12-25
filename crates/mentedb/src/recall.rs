@@ -545,6 +545,10 @@ impl MenteDb {
         if boosting && boost.neighbor_weight > 0.0 {
             extra.extend(self.adjacent_turns(candidates.iter().take(boost.expand_top)));
         }
+        // A fact worded unlike the question is found through its message.
+        if opts.unasked && by_score {
+            extra.extend(self.drawn_from(candidates.iter().take(req.k)).take(pool));
+        }
         if !extra.is_empty() {
             let mut seen: HashSet<MemoryId> = candidates.iter().map(|c| c.hit.id).collect();
             extra.retain(|id| {
@@ -654,6 +658,9 @@ impl MenteDb {
                 (at, now),
             );
             candidates.extend(more);
+            if opts.unasked {
+                self.facts_for_their_messages(&mut candidates);
+            }
             sort_candidates(&mut candidates);
         }
         if by_score {
@@ -669,6 +676,10 @@ impl MenteDb {
             let picked = mmr::mmr_select(&rel, &emb, mmr_lambda, limit);
             let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
             candidates = picked.into_iter().filter_map(|i| slots[i].take()).collect();
+            candidates.extend(slots.into_iter().flatten());
+        }
+        if opts.unasked {
+            crate::places::cut(&mut candidates, limit, req.k, |c| c.node.is_raw_turn());
         } else {
             candidates.truncate(limit);
         }
@@ -1192,6 +1203,50 @@ impl MenteDb {
             .into_iter()
             .filter_map(|id| self.get_memory(id).ok())
             .find(|n| n.tags == node.tags)
+    }
+
+    /// Memories drawn from the messages among `from`.
+    fn drawn_from<'c>(
+        &self,
+        from: impl Iterator<Item = &'c Candidate>,
+    ) -> impl Iterator<Item = MemoryId> {
+        let graph = self.graph.graph();
+        let mut out = Vec::new();
+        for c in from.filter(|c| c.node.is_raw_turn()) {
+            for id in [c.hit.id, paired_turn_id(c.hit.id)] {
+                let edges = graph.incoming(id).into_iter();
+                out.extend(
+                    edges
+                        .filter(|(_, e)| e.edge_type == EdgeType::Derived)
+                        .map(|(source, _)| source),
+                );
+            }
+        }
+        out.into_iter()
+    }
+
+    /// Let the best fact drawn from a message change places with it where the
+    /// message ranks higher (see [`crate::places`]).
+    fn facts_for_their_messages(&self, candidates: &mut [Candidate]) {
+        let nodes: Vec<&MemoryNode> = candidates.iter().map(|c| &c.node).collect();
+        let mut restated = crate::places::restated(&nodes, |id| self.get_memory(id).ok());
+        let scores: Vec<f32> = candidates.iter().map(|c| c.hit.score).collect();
+        restated.sort_by(|a, b| scores[b.fact].total_cmp(&scores[a.fact]));
+        let mut stood_for: HashSet<usize> = HashSet::new();
+        for r in restated {
+            if !stood_for.insert(r.message) {
+                continue;
+            }
+            let own = scores[r.fact];
+            let other = r.other_half.map_or(f32::MIN, |m| scores[m]);
+            let place = scores[r.message].max(other);
+            if place >= own {
+                candidates[r.fact].hit.score = place.next_up();
+            }
+            if scores[r.message] > own {
+                candidates[r.message].hit.score = own;
+            }
+        }
     }
 
     /// The turns directly before and after each of `from`.

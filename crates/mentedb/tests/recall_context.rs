@@ -796,3 +796,96 @@ fn a_database_from_the_previous_release_works_without_migration() {
         "The deploy pipeline runs on every merge to main"
     );
 }
+
+/// Thirty past messages of falling similarity, the first at `best`.
+fn past_messages(db: &MenteDb, best: f32) -> Vec<MemoryId> {
+    (0..30)
+        .map(|i| {
+            let e = v(best - 0.002 * i as f32, 1 + i);
+            say(db, "earlier", &format!("subject{i} detail{i}"), e)
+        })
+        .collect()
+}
+
+fn context_search(db: &MenteDb, k: usize) -> Vec<MemoryId> {
+    let q = query();
+    let out = db
+        .recall_detailed(&RecallRequest {
+            options: HybridOptions {
+                may_abstain: true,
+                unasked: true,
+                ..Default::default()
+            },
+            ..RecallRequest::new(&q, k)
+        })
+        .unwrap();
+    out.hits.iter().map(|h| h.id).collect()
+}
+
+fn injected(db: &MenteDb, max_items: usize) -> Vec<MemoryId> {
+    let q = query();
+    let out = db
+        .recall_for_injection_report(&InjectionQuery {
+            max_items,
+            max_episodic: max_items,
+            ..injection(&q, "kestrel migration")
+        })
+        .unwrap();
+    out.items.iter().map(|c| c.node.id).collect()
+}
+
+// Past messages resemble a new one more than a fact does. They may not take
+// all the places, whether a weak match cuts the result short or not.
+#[test]
+fn past_messages_do_not_push_a_fact_out() {
+    for best in [0.27, 0.6] {
+        let (db, _dir) = open_with(quiet_config());
+        past_messages(&db, best);
+        let fact = put(
+            &db,
+            node(MemoryType::Semantic, "falcon notes", v(best - 0.04, 40)),
+        );
+        let found = context_search(&db, 10);
+        assert!(found.len() > 1 && found.len() <= 10, "{found:?}");
+        assert!(found.contains(&fact), "best {best}");
+        let found = injected(&db, 8);
+        assert!(found.len() > 1 && found.len() <= 8, "{found:?}");
+        assert!(found.contains(&fact), "injected, best {best}");
+    }
+}
+
+// A fact changes places with the message it was drawn from. The other messages of the same extraction hold what no fact
+// says, so they stay.
+#[test]
+fn a_fact_stands_for_the_message_it_was_drawn_from() {
+    let (db, _dir) = open_with(quiet_config());
+    let messages = past_messages(&db, 0.6);
+    let mut near = v(0.45, 1);
+    near[40] = 0.3;
+    let fact = node(MemoryType::Semantic, "falcon notes", near);
+    let id = fact.id;
+    db.store_enrichment_memories(vec![fact], &messages[..3])
+        .unwrap();
+    let found = context_search(&db, 10);
+    assert_eq!(found[0], id);
+    assert!(!found.contains(&messages[0]));
+    assert_eq!(found[1..3], messages[1..3]);
+
+    // Nor does a fact take the place of a message it was extracted beside when
+    // its own message is too far off to be found.
+    let far = say(&db, "earlier", "osprey ledger", v(-0.5, 50));
+    let mut near = v(-0.4, 50);
+    near[41] = 0.1;
+    let fact = node(MemoryType::Semantic, "heron ledger", near);
+    db.store_enrichment_memories(vec![fact], &[messages[3], far])
+        .unwrap();
+    assert!(context_search(&db, 10).contains(&messages[3]));
+}
+
+// Without facts there is nothing to keep places for.
+#[test]
+fn messages_alone_fill_the_result() {
+    let (db, _dir) = open_with(quiet_config());
+    let messages = past_messages(&db, 0.6);
+    assert_eq!(context_search(&db, 10), messages[..10]);
+}
