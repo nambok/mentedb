@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.1](https://github.com/nambok/mentedb/compare/mentedb-v0.53.0...mentedb-v0.53.1) - 2026-12-25
+
+### Fixed
+
+- return the best few memories when the best match is weak ([#600](https://github.com/nambok/mentedb/pull/600))
+
 ## [0.53.0](https://github.com/nambok/mentedb/compare/mentedb-v0.52.0...mentedb-v0.53.0) - 2026-12-24
 
 ### Added
