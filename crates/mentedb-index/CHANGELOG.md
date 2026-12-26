@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.4](https://github.com/nambok/mentedb/compare/mentedb-index-v0.53.3...mentedb-index-v0.53.4) - 2026-12-26
+
+### Fixed
+
+- a shared common name does not make a message newer news ([#608](https://github.com/nambok/mentedb/pull/608))
+
 ## [0.53.3](https://github.com/nambok/mentedb/compare/mentedb-index-v0.53.2...mentedb-index-v0.53.3) - 2026-12-25
 
 ### Fixed
