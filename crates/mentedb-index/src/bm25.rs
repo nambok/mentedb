@@ -108,6 +108,11 @@ impl QueryTerms {
         let unheld = ((self.docs as f32 + 0.5) / 0.5 + 1.0).ln();
         self.terms.iter().map(move |t| t.idf / unheld)
     }
+
+    /// How many memories hold each of [`QueryTerms::words`], in the same order.
+    pub fn holders(&self) -> impl Iterator<Item = usize> + '_ {
+        self.terms.iter().map(|t| t.held_by)
+    }
 }
 
 /// BM25 full-text search index.

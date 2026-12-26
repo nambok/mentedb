@@ -45,6 +45,9 @@ const VERSION_WINDOW: usize = 32;
 /// In a conversation every message may name the same person, which says nothing
 /// about its subject.
 const SUBJECT_WORD_RARITY: f32 = 0.4;
+/// Words held by no more memories than this always tell. In a store of a few
+/// memories nothing is rare, least of all the subject two versions share.
+const SUBJECT_WORD_HOLDERS: usize = 5;
 /// Strongest candidates looked through for two values of one sentence. Of
 /// those that start alike, at most `VERSION_WINDOW` are compared pairwise.
 const SENTENCE_WINDOW: usize = 256;
@@ -1069,7 +1072,7 @@ impl MenteDb {
     ///
     /// Vectors alone cannot tell "Ben works at Meta" from news about Ana, so
     /// the newer must also hold every word the question shares with the older,
-    /// and one of those must be rare in the store.
+    /// and one of those must be rare in the store, or held by a handful.
     /// Without a question in words nothing moves.
     fn newest_on_subject_first(
         &self,
@@ -1081,12 +1084,14 @@ impl MenteDb {
         if asked.is_empty() {
             return;
         }
-        let rare: Vec<bool> = terms
+        let telling: Vec<bool> = terms
             .iter()
-            .flat_map(|t| t.rarity())
-            .map(|r| r >= SUBJECT_WORD_RARITY)
+            .flat_map(|t| t.rarity().zip(t.holders()))
+            .map(|(rarity, held_by)| {
+                rarity >= SUBJECT_WORD_RARITY || held_by <= SUBJECT_WORD_HOLDERS
+            })
             .collect();
-        let names_subject = |held: &[bool]| held.iter().zip(&rare).any(|(h, r)| *h && *r);
+        let names_subject = |held: &[bool]| held.iter().zip(&telling).any(|(h, t)| *h && *t);
         let floor = self.same_subject_floor();
         let apart = self.cognitive_config.subject_version_min_apart_us.max(1);
         let window = candidates.len().min(VERSION_WINDOW);
