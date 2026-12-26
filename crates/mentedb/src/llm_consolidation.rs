@@ -838,7 +838,11 @@ impl MenteDb {
             let (Ok(n), Ok(o)) = (self.get_memory(*newer), self.get_memory(*older)) else {
                 return false;
             };
-            n.agent_id == o.agent_id && n.user_id == o.user_id
+            // Something to do later is over when someone says so.
+            n.agent_id == o.agent_id
+                && n.user_id == o.user_id
+                && n.intention.is_none()
+                && o.intention.is_none()
         });
         pairs
     }
