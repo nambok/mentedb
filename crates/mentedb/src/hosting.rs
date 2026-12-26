@@ -328,7 +328,8 @@ impl MenteDb {
                 created_at: at,
                 valid_from: Some(at),
                 valid_until: None,
-                label: None,
+                // Asked for, so there is nothing left to judge.
+                label: Some("asked for".to_string()),
             })?;
         }
         Ok(new_id)

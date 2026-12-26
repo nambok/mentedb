@@ -605,7 +605,7 @@ impl WriteInferenceEngine {
                     && let Ok(verdict) = llm.detect_contradiction(&old_summary, &new_summary).await
                 {
                     match verdict {
-                        ContradictionVerdict::Contradicts { stands, reason } => {
+                        ContradictionVerdict::Contradicts { stands, reason, .. } => {
                             let old_stands = stands == Some(existing.id.to_string());
                             let (loser, newer) = if old_stands {
                                 (new_memory, existing)
@@ -631,7 +631,7 @@ impl WriteInferenceEngine {
                                 }
                             }
                         }
-                        ContradictionVerdict::Supersedes { winner, reason } => {
+                        ContradictionVerdict::Supersedes { winner, reason, .. } => {
                             let winner_is_new = winner == new_memory.id.to_string();
                             let (loser, newer) = if winner_is_new {
                                 (existing, new_memory)

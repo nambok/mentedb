@@ -80,12 +80,21 @@ pub enum ContradictionVerdict {
         /// Which of the two to believe. Missing when the judge named none.
         #[serde(rename = "standing_id", default)]
         stands: Option<String>,
+        /// What the other one says that still holds and this one does not say.
+        #[serde(default)]
+        still_true: Option<String>,
+        #[serde(default)]
         reason: String,
     },
     /// One memory supersedes the other (includes direction).
     Supersedes {
         #[serde(rename = "superseding_id")]
         winner: String,
+        /// What the replaced one says that still holds and the winner does not
+        /// say.
+        #[serde(default)]
+        still_true: Option<String>,
+        #[serde(default)]
         reason: String,
     },
 }
@@ -196,23 +205,25 @@ Respond with ONLY a JSON object. Examples:
 {"verdict": "invalidate", "reason": "The user changed jobs, old employment is outdated"}
 {"verdict": "update", "merged_content": "Project migrated from React to Vue in Q2", "reason": "The new memory adds temporal context to the old one"}"#;
 
-    pub const CONTRADICTION_SYSTEM: &str = r#"You are a contradiction detector for an AI agent's long term memory system.
+    pub const CONTRADICTION_SYSTEM: &str = r#"You keep the long term memory of an AI agent free of outdated facts, without losing any that still hold.
 
-Given two memories A and B, determine their relationship:
+You get two memories, A and B. Decide whether one of them has to go because of the other:
 
-- "compatible": They can both be true at the same time.
-- "contradicts": They directly contradict each other and cannot both be true.
-- "supersedes": One replaces the other due to a change over time (not a logical contradiction but a temporal update).
+- "compatible": Both can be true at the same time. This is so when they are about different people, things, projects, places, times, events or situations, when one adds to the other, gives an example of it or is an exception to it, or when they only share a subject. However alike they sound, both stay.
+- "supersedes": They speak of the same property of the same thing, and it changed over time: what one says was so before, what the other says is so now.
+- "contradicts": They speak of the same property of the same thing and cannot both be true, because one of them is mistaken.
 
-They can both be true when they are about different people, things, projects, places, times or situations, or when one adds to the other or is an exception to it. Then the answer is "compatible", however alike they sound.
+What happened at one time does not replace what holds in general, and a new amount, date or step does not replace a different amount, date or step.
 
 For "supersedes", include which memory wins using its ID.
 For "contradicts", include which one to believe, using its ID: nobody else will decide it. Weigh which was said later, which corrects the other, which is more exact, and which is more certain.
 
+The memory that does not win is forgotten as a whole. So for both verdicts, go through it statement by statement and write into "still_true" everything it says that still holds and that the winner does not say, as one text that makes sense on its own, in its own words, without the outdated part. Leave "still_true" empty when nothing remains.
+
 Respond with ONLY a JSON object. Examples:
 {"verdict": "compatible", "reason": "These describe different topics"}
-{"verdict": "contradicts", "standing_id": "<id of the one to believe>", "reason": "The office cannot be on both floors, and A was said later and as a correction"}
-{"verdict": "supersedes", "superseding_id": "<id of winner>", "reason": "Memory B reflects a more recent decision"}"#;
+{"verdict": "contradicts", "standing_id": "<id of the one to believe>", "still_true": "", "reason": "The office cannot be on both floors, and A was said later and as a correction"}
+{"verdict": "supersedes", "superseding_id": "<id of winner>", "still_true": "Mia's desk is by the window and she shares the room with Paul", "reason": "Mia moved to another floor, which says nothing about her desk or Paul"}"#;
 
     pub const FACT_CHECK_SYSTEM: &str = r#"You compare a text an AI agent is writing with facts stored in its long term memory.
 

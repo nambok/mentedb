@@ -18,7 +18,7 @@ use mentedb_cognitive::llm::{
 };
 use mentedb_cognitive::write_inference::ContradictionPolicy;
 use mentedb_core::edge::EdgeType;
-use mentedb_core::error::MenteResult;
+use mentedb_core::error::{MenteError, MenteResult};
 use mentedb_core::memory::MemoryType;
 use mentedb_core::types::{AgentId, MemoryId, UserId};
 use mentedb_core::{MemoryEdge, MemoryNode};
@@ -413,7 +413,31 @@ impl MenteDb {
         if max_checks == 0 {
             return Ok(0);
         }
+        let svc = CognitiveLlmService::new(judge);
 
+        // A correction closed the memory most like it as it was written, which
+        // nobody has read yet.
+        let mut unread = Vec::new();
+        if !self.flags_contradictions() {
+            unread = self.unread_replacements(candidate_ids);
+            unread.truncate(max_checks);
+            self.reread_replacements(&unread, &svc).await?;
+        }
+        let left = max_checks - unread.len();
+        self.detect_conflicts(candidate_ids, &svc, params, left, &unread)
+            .await
+    }
+
+    /// [`Self::detect_conflicts_with_llm`] without the pairs in `read`, which
+    /// were judged just now.
+    async fn detect_conflicts<J: LlmJudge>(
+        &self,
+        candidate_ids: &[MemoryId],
+        svc: &CognitiveLlmService<J>,
+        params: &ConflictDetectionParams,
+        max_checks: usize,
+        read: &[(MemoryId, MemoryId)],
+    ) -> MenteResult<usize> {
         // Phase 1: gather unordered candidate pairs. Read-only; no lock is held
         // across the later awaits because get_memory/nearest/graph each
         // take and release their own lock.
@@ -424,7 +448,7 @@ impl MenteDb {
         };
         let mut found: Vec<(f32, MemoryNode, MemoryNode)> = Vec::new();
         let mut seen: std::collections::HashSet<(MemoryId, MemoryId)> =
-            std::collections::HashSet::new();
+            read.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
         for &cid in candidate_ids {
             let Ok(node) = self.get_memory(cid) else {
                 continue;
@@ -482,7 +506,7 @@ impl MenteDb {
         found.truncate(max_checks);
         let pairs: Vec<(MemoryNode, MemoryNode)> =
             found.into_iter().map(|(_, a, b)| (a, b)).collect();
-        Ok(self.judge_pairs(&pairs, judge).await)
+        Ok(self.judge_pairs(&pairs, svc).await)
     }
 
     /// Judge pairs somebody already suspects, `(newer, older)`: an extractor
@@ -502,7 +526,9 @@ impl MenteDb {
             .filter(|(a, b)| a != b && !self.has_conflict_edge(*a, *b))
             .filter_map(|(a, b)| self.current_pair(*a, *b))
             .collect();
-        Ok(self.judge_pairs(&pairs, judge).await)
+        Ok(self
+            .judge_pairs(&pairs, &CognitiveLlmService::new(judge))
+            .await)
     }
 
     /// Both memories, if they are current, belong to the same agent and user,
@@ -519,9 +545,8 @@ impl MenteDb {
     async fn judge_pairs<J: LlmJudge>(
         &self,
         pairs: &[(MemoryNode, MemoryNode)],
-        judge: J,
+        svc: &CognitiveLlmService<J>,
     ) -> usize {
-        let svc = CognitiveLlmService::new(judge);
         let flag = self.flags_contradictions();
         enum Act {
             Contradict {
@@ -529,10 +554,7 @@ impl MenteDb {
                 b: MemoryId,
                 reason: String,
             },
-            Supersede {
-                winner: MemoryId,
-                loser: MemoryId,
-            },
+            Supersede(Replacement),
         }
         let mut acts: Vec<Act> = Vec::new();
         for (a, b) in pairs {
@@ -551,8 +573,8 @@ impl MenteDb {
                     })
                 }
                 verdict => {
-                    if let Some((winner, loser)) = which_stands(&verdict, a, b) {
-                        acts.push(Act::Supersede { winner, loser });
+                    if let Some(r) = which_stands(&verdict, a, b) {
+                        acts.push(Act::Supersede(r));
                     }
                 }
             }
@@ -574,7 +596,7 @@ impl MenteDb {
                         label: Some(reason),
                     })
                     .is_ok(),
-                Act::Supersede { winner, loser } => self.replace_with(winner, loser, now),
+                Act::Supersede(r) => self.replace_with(&r, now),
             };
             if ok {
                 recorded += 1;
@@ -583,24 +605,75 @@ impl MenteDb {
         recorded
     }
 
-    /// Close `loser`, because `winner` stands in its place, and link the two.
-    fn replace_with(&self, winner: MemoryId, loser: MemoryId, now: u64) -> bool {
-        let at = match (self.get_memory(loser), self.get_memory(winner)) {
-            (Ok(l), Ok(w)) => l.replaced_at(&w, now),
-            _ => now,
+    /// Close the loser of `r`, because the winner stands in its place, and link
+    /// the two. What still holds of it is stored first, as a memory of its own;
+    /// if that fails, nothing is closed.
+    fn replace_with(&self, r: &Replacement, now: u64) -> bool {
+        let (Ok(winner), Ok(loser)) = (self.get_memory(r.winner), self.get_memory(r.loser)) else {
+            return false;
         };
-        let _ = self.invalidate_memory(loser, at);
+        // Something else took its place while the judge was reading.
+        if loser.is_invalidated() || self.keep_rest(&loser, &r.still_true).is_err() {
+            return false;
+        }
+        let at = loser.replaced_at(&winner, now);
+        let _ = self.invalidate_memory(loser.id, at);
+        self.relate(judged_edge(r, at, now)).is_ok()
+    }
+
+    /// Store what still holds of `old`, a memory that was or will be closed.
+    /// It is as old as `old` and came from it. Returns its id, or None when
+    /// nothing remains or a current memory says it in the same words.
+    fn keep_rest(&self, old: &MemoryNode, rest: &str) -> MenteResult<Option<MemoryId>> {
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let embedding = self.embed_text(rest)?.unwrap_or_default();
+        if embedding.is_empty() {
+            return Err(MenteError::Storage(
+                "what still holds of a replaced memory cannot be embedded".to_string(),
+            ));
+        }
+        let now = now_micros();
+        let known = self
+            .nearest(&embedding, 5, Some(old.agent_id), Some(old.user_id))?
+            .into_iter()
+            .filter(|(id, _)| *id != old.id)
+            .filter_map(|(id, _)| self.get_memory(id).ok())
+            .any(|n| {
+                n.agent_id == old.agent_id
+                    && n.user_id == old.user_id
+                    && !n.stands_alone()
+                    && same_words(&n.content, rest)
+                    && self.is_active_at(&n, now)
+            });
+        if known {
+            return Ok(None);
+        }
+        // Stored as a correction it would close the memory most like it.
+        let kind = match old.memory_type {
+            MemoryType::Correction => MemoryType::Semantic,
+            kind => kind,
+        };
+        let mut node = MemoryNode::new(old.agent_id, kind, rest.to_string(), embedding)
+            .with_user_id(old.user_id);
+        node.tags = old.tags.clone();
+        node.created_at = old.created_at;
+        node.event_time = old.event_time;
+        self.stamp_derived(&mut node, &[old.id]);
+        let id = node.id;
+        self.store(node)?;
         self.relate(MemoryEdge {
-            source: winner,
-            target: loser,
-            edge_type: EdgeType::Supersedes,
+            source: id,
+            target: old.id,
+            edge_type: EdgeType::Derived,
             weight: 1.0,
             created_at: now,
-            valid_from: Some(at),
+            valid_from: None,
             valid_until: None,
             label: None,
-        })
-        .is_ok()
+        })?;
+        Ok(Some(id))
     }
 
     /// Whether the caller asked to decide contradictions on their own.
@@ -617,9 +690,7 @@ impl MenteDb {
     /// failed stays for the next time. Under [`ContradictionPolicy::Flag`] this
     /// does nothing. Returns `(settled, failed)`.
     ///
-    /// Link removals are not logged: call [`Self::save_rechecked`] when
-    /// `settled` is not zero. After a crash before that the links are back, and
-    /// the next call removes them again without asking the judge.
+    /// What it settles is durable at once.
     pub async fn settle_conflicts_with_llm<J: LlmJudge>(
         &self,
         judge: J,
@@ -665,8 +736,8 @@ impl MenteDb {
                 self.graph()
                     .remove_edge_of_type(from, to, EdgeType::Contradicts);
             }
-            if let Some((winner, loser)) = stands {
-                self.replace_with(winner, loser, now_micros());
+            if let Some(r) = stands {
+                self.replace_with(&r, now_micros());
             }
             settled += 1;
         }
@@ -732,49 +803,150 @@ impl MenteDb {
             .collect()
     }
 
-    /// Have the judge read `pairs` from [`Self::replaced_on_wording`] and bring
-    /// back every older memory that is still true beside the newer one.
-    /// Conversation turns record what was said and come back without a call.
-    /// Returns `(restored, failed)`; a pair whose call failed stays as it was.
-    /// Saves nothing by itself: see [`Self::save_rechecked`].
+    /// Every pair `(newer, older)` where the older memory counts as replaced
+    /// though no judge read the two the way they are read now: a correction
+    /// that closed the memory most like it, or a verdict of an earlier release,
+    /// which closed the whole memory when a part of it was outdated. For
+    /// [`Self::recheck_replaced_with_llm`], which leaves a judged pair out of
+    /// this list. Replacements somebody asked for may be among them when they
+    /// were written before 0.54.
+    pub fn replaced_unread(&self) -> Vec<(MemoryId, MemoryId)> {
+        let edges = self.graph().graph().conflict_edges();
+        let mut newer: Vec<MemoryId> = edges
+            .into_iter()
+            .filter(|(_, _, kind, _)| *kind == EdgeType::Supersedes)
+            .map(|(newer, _, _, _)| newer)
+            .collect();
+        newer.sort_unstable();
+        newer.dedup();
+        self.unread_replacements(&newer)
+    }
+
+    /// [`Self::replaced_unread`] for what these memories replaced.
+    fn unread_replacements(&self, newer: &[MemoryId]) -> Vec<(MemoryId, MemoryId)> {
+        let mut pairs: Vec<(MemoryId, MemoryId)> = Vec::new();
+        for id in newer {
+            let edges = self.graph().graph().outgoing(*id);
+            pairs.extend(
+                edges
+                    .into_iter()
+                    .filter(|(_, e)| e.edge_type == EdgeType::Supersedes && e.label.is_none())
+                    .map(|(older, _)| (*id, older)),
+            );
+        }
+        pairs.retain(|(newer, older)| {
+            let (Ok(n), Ok(o)) = (self.get_memory(*newer), self.get_memory(*older)) else {
+                return false;
+            };
+            n.agent_id == o.agent_id && n.user_id == o.user_id
+        });
+        pairs
+    }
+
+    /// Have the judge read pairs `(newer, older)` in which the newer memory
+    /// counts as the replacement (see [`Self::replaced_unread`] and
+    /// [`Self::replaced_on_wording`]). An older memory that is still true
+    /// beside the newer one is current again. Of one that was replaced, what
+    /// still holds comes back as a memory of its own.
+    ///
+    /// What came back is then judged beside its closest neighbors, because
+    /// something else may have replaced it since. Conversation turns record
+    /// what was said and come back without a call. Returns `(restored,
+    /// failed)`; a pair whose call failed stays as it was.
     pub async fn recheck_replaced_with_llm<J: LlmJudge>(
         &self,
         pairs: &[(MemoryId, MemoryId)],
         judge: J,
     ) -> MenteResult<(usize, usize)> {
         let svc = CognitiveLlmService::new(judge);
-        let (mut restored, mut failed) = (0usize, 0usize);
+        let done = self.reread_replacements(pairs, &svc).await?;
+        let params = ConflictDetectionParams::default();
+        let checks = done.changed.len() * params.max_pairs;
+        self.detect_conflicts(&done.changed, &svc, &params, checks, pairs)
+            .await?;
+        Ok((done.changed.len(), done.failed))
+    }
+
+    async fn reread_replacements<J: LlmJudge>(
+        &self,
+        pairs: &[(MemoryId, MemoryId)],
+        svc: &CognitiveLlmService<J>,
+    ) -> MenteResult<Reread> {
+        let mut done = Reread::default();
         for &(newer, older) in pairs {
             let (Ok(n), Ok(o)) = (self.get_memory(newer), self.get_memory(older)) else {
                 continue;
             };
-            if !n.stands_alone() && !o.stands_alone() {
-                match svc
-                    .detect_contradiction(&conflict_summary(&o), &conflict_summary(&n))
-                    .await
-                {
-                    Ok(ContradictionVerdict::Compatible { .. }) => {}
-                    Ok(_) => continue,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "rechecking a replaced memory failed");
-                        failed += 1;
-                        continue;
-                    }
+            if n.stands_alone() || o.stands_alone() {
+                self.undo_replacement(newer, older)?;
+                done.changed.push(older);
+                continue;
+            }
+            let verdict = match svc
+                .detect_contradiction(&conflict_summary(&n), &conflict_summary(&o))
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err(e) => {
+                    tracing::warn!(error = %e, "rechecking a replaced memory failed");
+                    done.failed += 1;
+                    continue;
+                }
+            };
+            if matches!(verdict, ContradictionVerdict::Compatible { .. }) {
+                self.undo_replacement(newer, older)?;
+                done.changed.push(older);
+                continue;
+            }
+            // Asked again, the judge may believe the older one. What was
+            // decided then stays, and nothing of the newer one is lost.
+            let read = which_stands(&verdict, &n, &o)
+                .filter(|r| r.winner == newer)
+                .unwrap_or(Replacement {
+                    winner: newer,
+                    loser: older,
+                    still_true: String::new(),
+                    reason: String::new(),
+                });
+            // What still holds of it was settled when the other one was read.
+            let settled = self.graph().graph().incoming(older).iter().any(|(by, e)| {
+                *by != newer && e.edge_type == EdgeType::Supersedes && e.label.is_some()
+            });
+            let rest = if settled { "" } else { &read.still_true };
+            match self.keep_rest(&o, rest) {
+                Ok(rest) => done.changed.extend(rest),
+                Err(e) => {
+                    tracing::warn!(error = %e, "keeping what still holds failed");
+                    done.failed += 1;
+                    continue;
                 }
             }
-            self.undo_replacement(newer, older)?;
-            restored += 1;
+            self.mark_judged(&read)?;
         }
-        Ok((restored, failed))
+        Ok(done)
     }
 
-    /// Make what [`Self::recheck_replaced_with_llm`] brought back last. Call it
-    /// after the last batch, not after each one: it rewrites the whole graph and
-    /// index, which takes many seconds on a large database.
-    ///
-    /// Link removals are not logged. Without this call, or after a crash before
-    /// it, the links are there again at the next open, their older memories are
-    /// hidden again, and [`Self::replaced_on_wording`] lists the pairs again.
+    /// Note on an existing replacement that a judge has read it.
+    fn mark_judged(&self, r: &Replacement) -> MenteResult<()> {
+        let edges = self.graph().graph().outgoing(r.winner);
+        let Some((_, old)) = edges
+            .into_iter()
+            .find(|(t, e)| *t == r.loser && e.edge_type == EdgeType::Supersedes)
+        else {
+            return Ok(());
+        };
+        self.graph()
+            .remove_edge_of_type(r.winner, r.loser, EdgeType::Supersedes);
+        self.relate(MemoryEdge {
+            created_at: old.created_at,
+            valid_from: old.valid_from,
+            valid_until: old.valid_until,
+            ..judged_edge(r, 0, 0)
+        })
+    }
+
+    /// Write the whole graph and index after many changes, so that the next
+    /// open need not replay them. Not needed for them to last.
     pub fn save_rechecked(&self) -> MenteResult<()> {
         self.graph().compact();
         self.flush_full()
@@ -843,18 +1015,62 @@ impl MenteDb {
     }
 }
 
-/// `(winner, loser)` of two memories after a verdict, or None when both stay:
-/// they fit together, or the one to believe is only a suggestion, a plan or
-/// someone else's view.
+/// One memory takes the place of another.
+struct Replacement {
+    winner: MemoryId,
+    loser: MemoryId,
+    /// What the loser says that still holds and the winner does not say.
+    still_true: String,
+    reason: String,
+}
+
+/// What reading replacements again changed.
+#[derive(Default)]
+struct Reread {
+    /// Memories that are current again, and new ones for what still holds.
+    changed: Vec<MemoryId>,
+    failed: usize,
+}
+
+/// The link of a replacement a judge has read. Its label says so: one without
+/// a label was made by a rule or by an earlier release.
+fn judged_edge(r: &Replacement, at: u64, now: u64) -> MemoryEdge {
+    let reason = match r.reason.trim() {
+        "" => "judged",
+        reason => reason,
+    };
+    MemoryEdge {
+        source: r.winner,
+        target: r.loser,
+        edge_type: EdgeType::Supersedes,
+        weight: 1.0,
+        created_at: now,
+        valid_from: Some(at),
+        valid_until: None,
+        label: Some(reason.to_string()),
+    }
+}
+
+/// Which of two memories takes the other's place after a verdict, or None when
+/// both stay: they fit together, everything the loser says still holds, or the
+/// one to believe is only a suggestion, a plan or someone else's view.
 fn which_stands(
     verdict: &ContradictionVerdict,
     a: &MemoryNode,
     b: &MemoryNode,
-) -> Option<(MemoryId, MemoryId)> {
-    let named = match verdict {
+) -> Option<Replacement> {
+    let (named, still_true, reason) = match verdict {
         ContradictionVerdict::Compatible { .. } => return None,
-        ContradictionVerdict::Supersedes { winner, .. } => parse_id(winner),
-        ContradictionVerdict::Contradicts { stands, .. } => stands.as_deref().and_then(parse_id),
+        ContradictionVerdict::Supersedes {
+            winner,
+            still_true,
+            reason,
+        } => (parse_id(winner), still_true, reason),
+        ContradictionVerdict::Contradicts {
+            stands,
+            still_true,
+            reason,
+        } => (stands.as_deref().and_then(parse_id), still_true, reason),
     };
     let version = |n: &MemoryNode| (n.effective_time(), n.created_at);
     let (winner, loser) = match named {
@@ -864,7 +1080,13 @@ fn which_stands(
         _ if version(a) > version(b) => (a, b),
         _ => (b, a),
     };
-    winner.may_replace(loser).then_some((winner.id, loser.id))
+    let still_true = still_true.as_deref().unwrap_or_default().trim();
+    (winner.may_replace(loser) && !same_words(still_true, &loser.content)).then(|| Replacement {
+        winner: winner.id,
+        loser: loser.id,
+        still_true: still_true.to_string(),
+        reason: reason.clone(),
+    })
 }
 
 /// Whether two texts are the same words in the same order, ignoring case and
@@ -1374,6 +1596,118 @@ mod tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    fn current(db: &MenteDb) -> Vec<String> {
+        let mut found: Vec<String> = db
+            .memory_ids()
+            .into_iter()
+            .filter_map(|id| db.get_memory(id).ok())
+            .filter(|n| db.is_active_at(n, now_micros()))
+            .map(|n| n.content)
+            .collect();
+        found.sort();
+        found
+    }
+
+    const HOME: &str = "Lena lives in Graz with her two cats and works as a nurse";
+    const MOVED: &str = "Lena moved to Vienna in May";
+    const REST: &str = "Lena has two cats and works as a nurse";
+
+    #[tokio::test]
+    async fn what_still_holds_of_a_replaced_memory_stays() {
+        let (db, path) = open_db("rest");
+        let (home, moved) = pair(&db, HOME, MOVED);
+        let verdict = |rest: &str| {
+            MockLlmJudge::new(format!(
+                r#"{{"verdict":"supersedes","superseding_id":"{moved}","still_true":"{rest}","reason":"she moved"}}"#
+            ))
+        };
+        // All of it still holds, so nothing was replaced.
+        let all = format!("{}.", HOME.to_uppercase());
+        for (rest, recorded) in [(all.as_str(), 0), (REST, 1)] {
+            let n = db
+                .judge_suspected_conflicts(&[(moved, home)], verdict(rest))
+                .await
+                .unwrap();
+            assert_eq!(n, recorded);
+        }
+        let expected = [REST.to_string(), MOVED.to_string()];
+        assert_eq!(current(&db), expected);
+        let old = db.get_memory(home).unwrap();
+        let rest = db
+            .memory_ids()
+            .into_iter()
+            .map(|id| db.get_memory(id).unwrap())
+            .find(|n| n.content == REST)
+            .unwrap();
+        assert_eq!(
+            (rest.created_at, &rest.tags, rest.agent_id),
+            (old.created_at, &old.tags, old.agent_id)
+        );
+        assert!(linked(&db, rest.id, home, EdgeType::Derived));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn a_correction_is_read_before_it_costs_a_memory() {
+        // (verdict on the pair, what is current afterwards)
+        let fits = r#"{"verdict":"compatible","reason":"two subjects"}"#.to_string();
+        let part = |id: MemoryId| {
+            format!(
+                r#"{{"verdict":"supersedes","superseding_id":"{id}","still_true":"{REST}","reason":"x"}}"#
+            )
+        };
+        for fit in [true, false] {
+            let (db, path) = open_db("correction");
+            let (home, moved) = pair(&db, HOME, MOVED);
+            // What write inference leaves behind for a correction.
+            db.relate(MemoryEdge {
+                source: moved,
+                target: home,
+                edge_type: EdgeType::Supersedes,
+                weight: 1.0,
+                created_at: now_micros(),
+                valid_from: None,
+                valid_until: None,
+                label: None,
+            })
+            .unwrap();
+            assert_eq!(db.replaced_unread(), [(moved, home)]);
+            assert_eq!(current(&db), [MOVED]);
+            let verdict = if fit { fits.clone() } else { part(moved) };
+            db.detect_conflicts_with_llm(&[moved], MockLlmJudge::new(verdict), &any_pair(), 1)
+                .await
+                .unwrap();
+            let kept = if fit { HOME } else { REST };
+            assert_eq!(current(&db), [kept, MOVED]);
+            assert!(db.replaced_unread().is_empty(), "read once");
+            // Not saved and not closed: it must last all the same.
+            std::mem::forget(db);
+            let copy = path.with_extension("copy");
+            copy_dir(&path, &copy);
+            let db = MenteDb::open_with_embedder(&copy, Box::new(HashEmbeddingProvider::new(256)))
+                .unwrap();
+            assert_eq!(current(&db), [kept, MOVED]);
+            assert!(db.replaced_unread().is_empty());
+            drop(db);
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_dir_all(&copy);
+        }
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -307,17 +307,48 @@ impl GraphManager {
         self.graph.write().remove_edges_of_types(types)
     }
 
-    /// Remove the edges of one type between two memories. Not logged, so like
-    /// [`Self::remove_edges_of_types`] it lasts only once the caller saves.
+    /// Remove the edges of one type between two memories, durably.
+    ///
+    /// The log has no record for a removed edge, and adding one would keep
+    /// earlier releases from opening it. So `target` is logged as removed and
+    /// then as added again with the edges it still has.
     pub fn remove_edge_of_type(
         &self,
         source: MemoryId,
         target: MemoryId,
         edge_type: mentedb_core::edge::EdgeType,
     ) {
-        self.graph
-            .write()
-            .remove_edge_of_type(source, target, edge_type);
+        let records = {
+            let mut g = self.graph.write();
+            if !g
+                .outgoing(source)
+                .iter()
+                .any(|(t, e)| *t == target && e.edge_type == edge_type)
+            {
+                return;
+            }
+            g.remove_edge_of_type(source, target, edge_type);
+            let edge = |source, target, e: crate::csr::StoredEdge| {
+                LogRecord::AddEdge(MemoryEdge {
+                    source,
+                    target,
+                    edge_type: e.edge_type,
+                    weight: e.weight,
+                    created_at: e.created_at,
+                    valid_from: e.valid_from,
+                    valid_until: e.valid_until,
+                    label: e.label,
+                })
+            };
+            let mut records = vec![LogRecord::RemoveNode(target), LogRecord::AddNode(target)];
+            let (from, to) = (g.outgoing(target), g.incoming(target));
+            records.extend(from.into_iter().map(|(t, e)| edge(target, t, e)));
+            // An edge to itself is in both lists.
+            let to = to.into_iter().filter(|(s, _)| *s != target);
+            records.extend(to.map(|(s, e)| edge(s, target, e)));
+            records
+        };
+        self.log_records(&records);
     }
 
     /// Strengthen an edge weight (Hebbian learning: neurons that fire together wire together).
@@ -441,6 +472,54 @@ mod tests {
 
         let out = mgr.graph().outgoing(a);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_removed_edge_stays_removed_without_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (MemoryId::new(), MemoryId::new(), MemoryId::new());
+        let mgr = GraphManager::open(dir.path()).unwrap();
+        mgr.add_memories(&[a, b, c]);
+        for (from, to, kind) in [
+            (a, b, EdgeType::Supersedes),
+            (a, b, EdgeType::Related),
+            (c, b, EdgeType::Derived),
+            (b, c, EdgeType::Caused),
+            (a, c, EdgeType::Related),
+        ] {
+            mgr.add_relationship(&make_edge(from, to, kind)).unwrap();
+        }
+        mgr.remove_edge_of_type(a, b, EdgeType::Supersedes);
+        // Not there any more, so nothing to do and nothing to log.
+        let logged = || std::fs::read_to_string(dir.path().join(EDGE_LOG_FILE)).unwrap();
+        let before = logged();
+        mgr.remove_edge_of_type(a, b, EdgeType::Supersedes);
+        assert_eq!(logged(), before);
+
+        let edges = |mgr: &GraphManager| {
+            let g = mgr.graph();
+            let mut found: Vec<_> = [a, b, c]
+                .into_iter()
+                .flat_map(|id| {
+                    g.outgoing(id)
+                        .into_iter()
+                        .map(move |(to, e)| (id, to, format!("{:?}", e.edge_type)))
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let left = edges(&mgr);
+        assert_eq!(left.len(), 4);
+        assert!(left.iter().all(|(_, _, kind)| kind != "Supersedes"));
+        std::mem::forget(mgr);
+        let mgr = GraphManager::open(dir.path()).unwrap();
+        assert_eq!(edges(&mgr), left);
+        assert_eq!(mgr.conflict_edge_counts(), (0, 0));
+        // It can be made again.
+        mgr.add_relationship(&make_edge(a, b, EdgeType::Supersedes))
+            .unwrap();
+        assert_eq!(edges(&mgr).len(), 5);
     }
 
     #[test]
