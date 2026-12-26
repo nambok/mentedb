@@ -101,6 +101,18 @@ impl QueryTerms {
     pub fn words(&self) -> impl Iterator<Item = &str> {
         self.terms.iter().map(|t| t.word.as_str())
     }
+
+    /// How rare each of [`QueryTerms::words`] is, in the same order: 1 for a
+    /// word no memory holds, near 0 for one that most of them hold.
+    pub fn rarity(&self) -> impl Iterator<Item = f32> + '_ {
+        let unheld = ((self.docs as f32 + 0.5) / 0.5 + 1.0).ln();
+        self.terms.iter().map(move |t| t.idf / unheld)
+    }
+
+    /// How many memories hold each of [`QueryTerms::words`], in the same order.
+    pub fn holders(&self) -> impl Iterator<Item = usize> + '_ {
+        self.terms.iter().map(|t| t.held_by)
+    }
 }
 
 /// BM25 full-text search index.
