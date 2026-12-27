@@ -172,6 +172,9 @@ pub async fn run_enrichment<J: LlmJudge>(
                                     .with_user_id(user);
                                     node.tags = mem.tags.clone();
                                     node.confidence = mem.confidence;
+                                    if let Some(renamed) = &mem.renamed {
+                                        renamed.note_on(&mut node);
+                                    }
                                     let (said_by, status) = mem.origin();
                                     node.provenance = Some(
                                         Provenance::new(SourceKind::Derived, agent)

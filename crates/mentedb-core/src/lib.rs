@@ -24,6 +24,8 @@ pub mod limits;
 pub mod memory;
 pub mod metrics;
 pub mod mvcc;
+/// Names that changed.
+pub mod names;
 pub mod passages;
 pub mod provenance;
 pub mod space;

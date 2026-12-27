@@ -421,10 +421,12 @@ impl MenteDb {
         (this.is_raw_turn() && that.is_raw_turn()).then_some(other)
     }
 
-    /// Recall with every part of the result: ranking score, true cosine
-    /// similarity, and whether recall chose to return nothing. The other
-    /// recall methods are shorthands for this one.
-    pub fn recall_detailed(&self, req: &RecallRequest<'_>) -> MenteResult<RecallOutcome> {
+    /// One recall by the words given, without the other names of what they
+    /// mention (see [`MenteDb::recall_detailed`]).
+    pub(crate) fn recall_by_these_words(
+        &self,
+        req: &RecallRequest<'_>,
+    ) -> MenteResult<RecallOutcome> {
         let started = std::time::Instant::now();
         let cfg = &self.cognitive_config;
         let opts = &req.options;
@@ -730,6 +732,25 @@ impl MenteDb {
             spread_share: scale.spread_share(),
             faint,
         })
+    }
+
+    /// Those of `ids` this recall could return: current, and let through by
+    /// its filters.
+    pub(crate) fn memories_in_force(
+        &self,
+        ids: &[MemoryId],
+        req: &RecallRequest<'_>,
+    ) -> Vec<MemoryId> {
+        let now = now_micros();
+        let at = req.at.unwrap_or(now);
+        ids.iter()
+            .copied()
+            .filter(|id| !self.hidden_by_edge(*id, at, now))
+            .filter(|id| {
+                self.get_memory(*id)
+                    .is_ok_and(|n| node_active_at(&n, at, now) && passes_filters(&n, req))
+            })
+            .collect()
     }
 
     /// The `k` current memories nearest to `embedding` by true cosine that

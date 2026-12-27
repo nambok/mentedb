@@ -129,6 +129,9 @@ pub struct ExtractedMemory {
     /// "rejected". None when the conversation does not show it.
     #[serde(default)]
     pub status: Option<String>,
+    /// Set when it says that something goes by another name now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<mentedb_core::names::Renamed>,
     /// Why this memory was extracted (for debugging and auditing).
     #[serde(default)]
     pub reasoning: String,
