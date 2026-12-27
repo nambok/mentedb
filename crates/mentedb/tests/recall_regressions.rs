@@ -809,7 +809,7 @@ async fn the_conflict_budget_goes_to_the_closest_pairs() {
 }
 
 // One memory cannot use up the calls: its closest neighbours are judged, and
-// only the closest when it already replaced a memory as it was written.
+// three times as many when it replaced one, because others may tell the same.
 #[tokio::test]
 async fn conflict_checks_per_memory_are_bounded() {
     struct Counting(Arc<AtomicUsize>);
@@ -819,11 +819,11 @@ async fn conflict_checks_per_memory_are_bounded() {
             Ok(r#"{"verdict":"compatible","reason":"x"}"#.into())
         }
     }
-    for (replaced, expected) in [(false, 2), (true, 1)] {
+    for (replaced, expected) in [(false, 2), (true, 6)] {
         let (db, _dir) = open();
         let mut v = Vectors(41);
         let q = v.random();
-        for i in 0..6 {
+        for i in 0..9 {
             let e = v.at(&q, 0.95 - 0.02 * i as f32);
             put(&db, fact(&format!("alpha{i} beta{i} gamma{i}"), e, 0));
         }
