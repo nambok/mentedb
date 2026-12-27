@@ -131,6 +131,27 @@ async fn settle_conflicts<J: mentedb::cognitive::llm::LlmJudge>(db: &MenteDb, ju
     }
 }
 
+/// Changes looked at in one sweep. Each takes two calls and one more for every
+/// memory that looks doubtful.
+const TRACED_PER_SWEEP: usize = 20;
+
+/// Link what each change touches to it: a plan that needed the old address, for
+/// example. Each change is read once.
+async fn trace_changes<J: mentedb::cognitive::llm::LlmJudge>(db: &MenteDb, judge: J) {
+    let mut changes = db.untraced_changes();
+    changes.truncate(TRACED_PER_SWEEP);
+    match db.trace_changes_with_llm(&changes, judge).await {
+        Ok(done) if done == Default::default() => {}
+        Ok(done) => info!(
+            changes = done.changes,
+            in_doubt = done.in_doubt,
+            failed = done.failed,
+            "maintenance: changes traced"
+        ),
+        Err(e) => warn!("maintenance: tracing changes failed: {e}"),
+    }
+}
+
 /// Find memories that contradict or replace each other via the configured LLM
 /// and close the ones that no longer stand.
 /// Unlike the old cosine-similarity heuristic (removed for ~0% precision), the
@@ -152,10 +173,16 @@ pub async fn detect_conflicts(db: &MenteDb, config: &Option<ExtractionConfig>) -
     settle_conflicts(db, Arc::clone(&judge)).await;
     let candidates = db.memory_ids();
     let params = mentedb::llm_consolidation::ConflictDetectionParams::default();
-    match db
-        .detect_conflicts_with_llm(&candidates, judge, &params, CONFLICT_CHECK_LIMIT)
-        .await
-    {
+    let found = db
+        .detect_conflicts_with_llm(
+            &candidates,
+            Arc::clone(&judge),
+            &params,
+            CONFLICT_CHECK_LIMIT,
+        )
+        .await;
+    trace_changes(db, judge).await;
+    match found {
         Ok(n) => {
             if n > 0 {
                 info!(count = n, "maintenance: conflicts detected");

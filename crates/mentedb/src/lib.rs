@@ -95,6 +95,9 @@ pub use mentedb_query as query;
 /// Page based storage engine with WAL and buffer pool.
 pub use mentedb_storage as storage;
 
+/// What a change to one fact means for the memories that leaned on it.
+pub mod aftermath;
+
 mod places;
 /// Unified process_turn orchestration.
 pub mod process_turn;
