@@ -66,6 +66,9 @@ CRITICAL RULES FOR COMPLETENESS:
    Leave either out when the conversation does not show it. Never guess.
    When something goes by another name now, add "renamed": {"old": "...", "new": "..."} to the memory that says so. People rarely say "renamed": they mention a new sign, logo or label, a decision to call it something else, a habit of typing the old name. The old name may stand only in what is known already. Not when there are two things: one replaced by, chosen over or compared with the other, or somebody moved from one to the other.
 
+5. KEEP WHAT WAS GIVEN UP: What was tried or weighed and then given up is a memory of its own: what it was, why it was given up, and what is done instead. Somebody will propose it again. Say on what it depends, so that it can be told when it is worth trying again:
+   ✓ "Text reminders were dropped because half came a day late with the poor coverage in the valley; phone calls are used as long as that is so"
+
 5. PRESERVE SPECIFICS: NEVER summarize away specific numbers, names, titles, brands, amounts, or measurements. These are the details people ask about. Instead of:
    ✗ "User upgraded their laptop RAM" (missing the amount)
    ✓ "User upgraded their laptop RAM to 16GB"

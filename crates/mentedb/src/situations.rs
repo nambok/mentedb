@@ -26,10 +26,12 @@
 use std::collections::HashSet;
 
 use mentedb_core::MemoryNode;
+use mentedb_core::error::MenteResult;
 use mentedb_core::memory::MemoryType;
 use mentedb_core::types::MemoryId;
 
 use crate::MenteDb;
+use crate::hosting::MemoryPatch;
 use crate::recall::{NoiseLevel, RecallRequest, noise_ceiling};
 
 /// Fewest situations the bar is set for. `SituationConfig::chance` is shared
@@ -85,6 +87,34 @@ pub(crate) fn tidy(situations: &mut Vec<String>, max: usize) {
 }
 
 impl MenteDb {
+    /// A memory was needed and did not come up, so that somebody had to say it
+    /// once more. `moments` are messages of the kind it was needed at: they
+    /// join its situations, the newest first, and the oldest go when there are
+    /// too many. Returns whether anything changed.
+    ///
+    /// A rule nobody has said the moments of yet gets no more than leave it
+    /// where it is: with a full set from one miss it would wait for that kind
+    /// of moment alone.
+    pub fn needed_when(&self, id: MemoryId, moments: &[String]) -> MenteResult<bool> {
+        let node = self.get_memory(id)?;
+        let most = self.cognitive_config.situations.max_per_memory;
+        let mut now = moments.to_vec();
+        tidy(&mut now, most);
+        if tells_how_to_act(&node) && node.situations.len() < LEAST_TO_WAIT {
+            now.truncate((LEAST_TO_WAIT - 1).saturating_sub(node.situations.len()));
+        }
+        now.extend(node.situations.iter().cloned());
+        tidy(&mut now, most);
+        if now == node.situations {
+            return Ok(false);
+        }
+        let patch = MemoryPatch {
+            situations: Some(now),
+            ..MemoryPatch::default()
+        };
+        self.update_memory_fields(id, &patch).map(|_| true)
+    }
+
     /// What unrelated texts score with the installed embedder, when situations
     /// are on and that is known.
     pub(crate) fn situation_noise(&self) -> Option<NoiseLevel> {
@@ -146,8 +176,61 @@ impl MenteDb {
 pub(crate) fn waits_for_its_situation(node: &MemoryNode) -> bool {
     node.situations.len() >= LEAST_TO_WAIT
         && node.situation_vectors.is_some()
-        && matches!(
-            node.memory_type,
-            MemoryType::Procedural | MemoryType::AntiPattern
-        )
+        && tells_how_to_act(node)
+}
+
+fn tells_how_to_act(node: &MemoryNode) -> bool {
+    matches!(
+        node.memory_type,
+        MemoryType::Procedural | MemoryType::AntiPattern
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use mentedb_core::types::AgentId;
+    use mentedb_embedding::hash_provider::HashEmbeddingProvider;
+
+    use super::*;
+
+    #[test]
+    fn a_memory_that_was_missed_learns_the_moment() {
+        let dir = tempfile::tempdir().unwrap();
+        let embedder = Box::new(HashEmbeddingProvider::new(64));
+        let db = MenteDb::open_with_embedder(dir.path(), embedder).unwrap();
+        let add = |text: &str, kind, situations: &[&str]| {
+            let mut node = MemoryNode::new(AgentId::nil(), kind, text.to_string(), Vec::new());
+            node.situations = situations.iter().map(|s| s.to_string()).collect();
+            let id = node.id;
+            db.store(node).unwrap();
+            id
+        };
+        let missed = |id, moments: &[&str]| {
+            let moments: Vec<String> = moments.iter().map(|s| s.to_string()).collect();
+            let changed = db.needed_when(id, &moments).unwrap();
+            (changed, db.get_memory(id).unwrap())
+        };
+
+        let fact = add("Ingrid reviews at night", MemoryType::Semantic, &[]);
+        let (changed, node) = missed(fact, &["a", "b", "c", " a "]);
+        assert!(changed && node.situations == ["a", "b", "c"]);
+        assert!(node.situation_vectors.is_some());
+        assert!(!missed(fact, &["a"]).0, "known already");
+        let (_, node) = missed(fact, &["d", "e", "f", "g", "h", "i"]);
+        assert_eq!(node.situations, ["d", "e", "f", "g", "h", "i", "a", "b"]);
+
+        // A rule without any is not made to wait by one miss.
+        let rule = add("push new commits only", MemoryType::Procedural, &[]);
+        let (_, node) = missed(rule, &["a", "b", "c", "d"]);
+        assert_eq!(node.situations, ["a", "b"]);
+        assert!(!waits_for_its_situation(&node));
+        let waiting = add(
+            "never skip the oven check",
+            MemoryType::AntiPattern,
+            &["x", "y", "z"],
+        );
+        let (_, node) = missed(waiting, &["a", "b"]);
+        assert_eq!(node.situations, ["a", "b", "x", "y", "z"]);
+        assert!(waits_for_its_situation(&node));
+    }
 }
