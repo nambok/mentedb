@@ -111,7 +111,7 @@ fn mtype_from(s: &str) -> MemoryType {
 /// The scope tag that gates whether two memories may merge: a global fact and a
 /// project fact are different assertions and must never fold together. Returns
 /// the distinguishing scope tag, or None when the memory carries no scope tag.
-fn scope_key(tags: &[String]) -> Option<&str> {
+pub(crate) fn scope_key(tags: &[String]) -> Option<&str> {
     tags.iter()
         .map(|t| t.as_str())
         .find(|t| *t == "scope:global" || t.starts_with("scope:project:"))
@@ -150,7 +150,7 @@ fn merged_tags(sources: &[&MemoryNode]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn now_micros() -> u64 {
+pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

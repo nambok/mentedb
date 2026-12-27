@@ -617,6 +617,12 @@ fn turn_context_json(db: &mentedb::MenteDb, sm: &mentedb::context::ScoredMemory)
             "date": e.date(),
             "until": sm.memory.date(),
         })),
+        "since": db.changes_since(sm.memory.id).iter().map(|c| json!({
+            "id": c.change.id.to_string(),
+            "content": c.change.content,
+            "date": c.change.date(),
+            "why": c.why,
+        })).collect::<Vec<_>>(),
     })
 }
 
