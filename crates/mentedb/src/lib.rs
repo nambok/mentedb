@@ -100,6 +100,8 @@ pub mod aftermath;
 
 /// What is known already, and how a project went.
 pub mod history;
+mod names;
+pub use mentedb_core::names::Renamed;
 
 mod places;
 /// Unified process_turn orchestration.

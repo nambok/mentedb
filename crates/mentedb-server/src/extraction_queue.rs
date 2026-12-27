@@ -103,7 +103,7 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
         let memory_type =
             mentedb_extraction::map_extraction_type_to_memory_type(&memory.memory_type);
         let id = MemoryId::new();
-        let node = MemoryNode {
+        let mut node = MemoryNode {
             id,
             agent_id: req.agent_id,
             user_id: req.user_id,
@@ -132,6 +132,9 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             use_links: None,
             intention: None,
         };
+        if let Some(renamed) = &memory.renamed {
+            renamed.note_on(&mut node);
+        }
         match req.db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored += 1,
             Ok(mentedb::StoreOutcome::Duplicate { .. }) => {}

@@ -141,6 +141,7 @@ async fn test_deduplication() {
         context: vec![],
         said_by: None,
         status: None,
+        renamed: None,
         reasoning: "test".to_string(),
     };
     let is_exact_dup = pipeline.check_duplicates(&exact_dup, &existing, &emb);
@@ -177,6 +178,7 @@ async fn test_contradiction_detection() {
         context: vec![],
         said_by: None,
         status: None,
+        renamed: None,
         reasoning: "test contradiction".to_string(),
     };
 

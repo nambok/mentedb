@@ -665,7 +665,7 @@ async fn run_extraction(
     for memory in &quality_passed {
         let memory_type = map_extraction_type_to_memory_type(&memory.memory_type);
         let id = MemoryId::new();
-        let node = MemoryNode {
+        let mut node = MemoryNode {
             id,
             agent_id,
             user_id,
@@ -694,6 +694,9 @@ async fn run_extraction(
             use_links: None,
             intention: None,
         };
+        if let Some(renamed) = &memory.renamed {
+            renamed.note_on(&mut node);
+        }
         match db.store_with_outcome(node) {
             Ok(mentedb::StoreOutcome::Stored) => stored_ids.push(id.to_string()),
             Ok(mentedb::StoreOutcome::Duplicate { of }) => duplicate_ids.push(of.to_string()),

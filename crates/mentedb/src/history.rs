@@ -210,7 +210,7 @@ mod tests {
             MemoryType::Episodic,
             &["turn"],
         );
-        let known = s.db.known_about(&[turn.clone()]).unwrap();
+        let known = s.db.known_about(std::slice::from_ref(&turn)).unwrap();
         assert_eq!(known.iter().map(|n| n.id).collect::<Vec<_>>(), [fact]);
 
         // Somebody else's turn does not bring it out.

@@ -64,6 +64,7 @@ CRITICAL RULES FOR COMPLETENESS:
    - "said_by": "user" when the user said it or clearly agreed to it, "assistant" when only the assistant said it, "other" when it is what someone else said, thinks or wants
    - "status": "stated" (said as true, or decided or agreed to), "planned" (meant for later and not done yet, or still being considered), "suggested" (proposed, and the user has not agreed), "quoted" (someone else's words or view, passed on), or "rejected" (proposed or considered, and turned down)
    Leave either out when the conversation does not show it. Never guess.
+   When something goes by another name now, add "renamed": {"old": "...", "new": "..."} to the memory that says so. People rarely say "renamed": they mention a new sign, logo or label, a decision to call it something else, a habit of typing the old name. The old name may stand only in what is known already. Not when there are two things: one replaced by, chosen over or compared with the other, or somebody moved from one to the other.
 
 5. PRESERVE SPECIFICS: NEVER summarize away specific numbers, names, titles, brands, amounts, or measurements. These are the details people ask about. Instead of:
    ✗ "User upgraded their laptop RAM" (missing the amount)
