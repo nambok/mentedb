@@ -2,7 +2,7 @@
 //! another is not found by either: the two share no word and often no meaning.
 //! A memory that says something goes by another name now carries both.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::memory::{AttributeValue, MemoryNode};
 
@@ -23,6 +23,21 @@ pub struct Renamed {
     pub old: String,
     /// What it is called now.
     pub new: String,
+}
+
+/// Reads what a model wrote. Anything but two names counts as not given: one
+/// odd field must not cost the memories it came with.
+pub fn as_written<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Renamed>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Names(Renamed),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Written::deserialize(from)? {
+        Written::Names(renamed) => Some(renamed),
+        Written::Other(_) => None,
+    })
 }
 
 impl Renamed {

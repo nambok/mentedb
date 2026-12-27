@@ -130,7 +130,11 @@ pub struct ExtractedMemory {
     #[serde(default)]
     pub status: Option<String>,
     /// Set when it says that something goes by another name now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mentedb_core::names::as_written"
+    )]
     pub renamed: Option<mentedb_core::names::Renamed>,
     /// Why this memory was extracted (for debugging and auditing).
     #[serde(default)]
@@ -174,4 +178,29 @@ impl ExtractedMemory {
 
 fn default_confidence() -> f32 {
     0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExtractedMemory;
+
+    #[test]
+    fn an_odd_change_of_name_does_not_cost_the_memory() {
+        let read = |renamed: &str| {
+            let text = format!(r#"{{"content":"a","memory_type":"fact"{renamed}}}"#);
+            let memory: ExtractedMemory = serde_json::from_str(&text).unwrap();
+            memory.renamed.map(|r| (r.old, r.new))
+        };
+        for odd in [
+            "",
+            r#","renamed":null"#,
+            r#","renamed":"Quay""#,
+            r#","renamed":{"old":null,"new":"Quay"}"#,
+            r#","renamed":[]"#,
+        ] {
+            assert_eq!(read(odd), None, "{odd}");
+        }
+        let both = Some(("Harbor".to_string(), "Quay".to_string()));
+        assert_eq!(read(r#","renamed":{"old":"Harbor","new":"Quay"}"#), both);
+    }
 }
