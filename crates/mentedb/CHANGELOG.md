@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.54.4](https://github.com/nambok/mentedb/compare/mentedb-v0.54.3...mentedb-v0.54.4) - 2026-12-27
+
+### Added
+
+- the extractor sees what is known, and a project can be told from first to last ([#618](https://github.com/nambok/mentedb/pull/618))
+
 ## [0.54.3](https://github.com/nambok/mentedb/compare/mentedb-v0.54.2...mentedb-v0.54.3) - 2026-12-27
 
 ### Added
