@@ -809,7 +809,7 @@ async fn the_conflict_budget_goes_to_the_closest_pairs() {
 }
 
 // One memory cannot use up the calls: its closest neighbours are judged, and
-// only the closest when it already replaced a memory as it was written.
+// three times as many when it replaced one, because others may tell the same.
 #[tokio::test]
 async fn conflict_checks_per_memory_are_bounded() {
     struct Counting(Arc<AtomicUsize>);
@@ -819,11 +819,11 @@ async fn conflict_checks_per_memory_are_bounded() {
             Ok(r#"{"verdict":"compatible","reason":"x"}"#.into())
         }
     }
-    for (replaced, expected) in [(false, 2), (true, 1)] {
+    for (replaced, expected) in [(false, 2), (true, 6)] {
         let (db, _dir) = open();
         let mut v = Vectors(41);
         let q = v.random();
-        for i in 0..6 {
+        for i in 0..9 {
             let e = v.at(&q, 0.95 - 0.02 * i as f32);
             put(&db, fact(&format!("alpha{i} beta{i} gamma{i}"), e, 0));
         }
@@ -996,6 +996,39 @@ fn vectors_that_are_not_finite_are_refused() {
     }
     let hits = db.recall_similar(&q, 3).unwrap();
     assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [kept]);
+}
+
+// News is worded as news, so a question often resembles the outdated fact more
+// than what took its place. The current version answers in its stead.
+#[test]
+fn a_question_that_fits_the_old_version_finds_the_new_one() {
+    let (db, _dir) = open();
+    let mut v = Vectors(91);
+    let q = v.random();
+    for i in 0..12 {
+        let near = v.at(&q, 0.55);
+        put(&db, fact(&format!("note {i}"), near, DAY_US));
+    }
+    let old = fact("above 14 degrees", v.at(&q, 0.9), 9 * DAY_US);
+    let old = put(&db, old);
+    let search = |db: &MenteDb, at: u64| -> Vec<MemoryId> {
+        db.recall_hybrid_at(&q, None, 3, at, None, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    assert_eq!(search(&db, now())[0], old);
+    let before = now();
+    // Two versions later.
+    let next = fact("changed to 15 degrees", v.at(&q, 0.1), 0);
+    let next = db.supersede_memory(old, next, now()).unwrap();
+    let last = fact("changed to 13.5 degrees", v.at(&q, 0.1), 0);
+    let last = db.supersede_memory(next, last, now()).unwrap();
+    let hits = search(&db, now());
+    assert_eq!(hits[0], last);
+    assert!(!hits.contains(&old) && !hits.contains(&next));
+    assert_eq!(search(&db, before)[0], old, "as it was back then");
 }
 
 // Earlier releases hid a fact when a newer one shared its wording. The judge
