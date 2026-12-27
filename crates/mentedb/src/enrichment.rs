@@ -128,6 +128,14 @@ pub async fn run_enrichment<J: LlmJudge>(
                         }
                     }
 
+                    // Past turns resemble a turn more than facts do, so the
+                    // facts are looked up on their own.
+                    for fact in db.known_about(batch).unwrap_or_default() {
+                        if !existing.iter().any(|m| m.id == fact.id) {
+                            existing.push(fact);
+                        }
+                    }
+
                     let turns: Vec<&str> = batch.iter().map(|m| m.content.as_str()).collect();
                     for window in extraction_windows(&turns, enrichment_config.max_extraction_bytes)
                     {

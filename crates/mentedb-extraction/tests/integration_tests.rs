@@ -301,3 +301,50 @@ fn an_extracted_memory_keeps_who_said_it_and_never_guesses() {
         (None, None)
     );
 }
+
+/// Answers with nothing and keeps the prompt it was given.
+struct KeepsPrompt(std::sync::Mutex<String>);
+
+impl mentedb_extraction::ExtractionProvider for &KeepsPrompt {
+    async fn extract(
+        &self,
+        _conversation: &str,
+        system_prompt: &str,
+    ) -> Result<String, mentedb_extraction::ExtractionError> {
+        *self.0.lock().unwrap() = system_prompt.to_string();
+        Ok(r#"{"memories": [], "entities": []}"#.to_string())
+    }
+}
+
+#[tokio::test]
+async fn the_extractor_is_shown_the_facts_that_are_known_and_only_those() {
+    use mentedb_core::MemoryNode;
+    use mentedb_core::memory::MemoryType;
+    use mentedb_core::types::AgentId;
+
+    let node = |kind, text: &str| MemoryNode::new(AgentId::nil(), kind, text.to_string(), vec![]);
+    let fact = node(MemoryType::Semantic, "The kiln fires at 1100 degrees");
+    let mut old = node(MemoryType::Semantic, "The kiln fires at 900 degrees");
+    old.valid_until = Some(5);
+    let mut turn = node(MemoryType::Episodic, "User: how hot is the kiln?");
+    turn.tags = vec!["turn".to_string()];
+
+    let kept = KeepsPrompt(std::sync::Mutex::new(String::new()));
+    let pipeline = mentedb_extraction::ExtractionPipeline::new(
+        &kept,
+        mentedb_extraction::ExtractionConfig::default(),
+    );
+    let embedder = mentedb_embedding::hash_provider::HashEmbeddingProvider::new(64);
+    let asked = "User: how hot is it? Assistant: 1100 degrees";
+    pipeline
+        .process(asked, &[fact, old, turn], &embedder)
+        .await
+        .unwrap();
+    let prompt = kept.0.lock().unwrap().clone();
+    assert!(prompt.contains("ALREADY IN MEMORY:\n- The kiln fires at 1100 degrees\n\n"));
+    assert!(!prompt.contains("900 degrees") && !prompt.contains("how hot is the kiln"));
+
+    // With nothing known the prompt is what it always was.
+    pipeline.process(asked, &[], &embedder).await.unwrap();
+    assert!(!kept.0.lock().unwrap().contains("ALREADY IN MEMORY"));
+}

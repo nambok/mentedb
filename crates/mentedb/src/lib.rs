@@ -98,6 +98,9 @@ pub use mentedb_storage as storage;
 /// What a change to one fact means for the memories that leaned on it.
 pub mod aftermath;
 
+/// What is known already, and how a project went.
+pub mod history;
+
 mod places;
 /// Unified process_turn orchestration.
 pub mod process_turn;
