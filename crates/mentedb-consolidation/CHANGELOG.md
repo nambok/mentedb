@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.0](https://github.com/nambok/mentedb/compare/mentedb-consolidation-v0.54.4...mentedb-consolidation-v0.55.0) - 2026-12-27
+
+### Added
+
+- a thing with a new name is found by both names ([#620](https://github.com/nambok/mentedb/pull/620))
+
 ## [0.51.0](https://github.com/nambok/mentedb/compare/mentedb-consolidation-v0.50.2...mentedb-consolidation-v0.51.0) - 2026-12-24
 
 ### Added
