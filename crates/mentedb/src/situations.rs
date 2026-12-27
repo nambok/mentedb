@@ -11,8 +11,9 @@
 //!   rises with the number of situations stored, and only the closest few
 //!   wake, so a store full of rules does not flood a turn.
 //! - A rule with at least three situations is held back from unasked recall
-//!   otherwise: sharing words with a message is no reason to show it. The
-//!   exception is a message that says nearly what the rule itself says.
+//!   otherwise: being on a related subject is no reason to show it. The
+//!   exception is a message about the very thing the rule is about, because
+//!   that may be a question it answers ("what sets off the alarm now?").
 //! - **An explicit search** treats a woken memory as at least as close as its
 //!   situation, and holds nothing back.
 //!
@@ -54,7 +55,9 @@ pub struct SituationConfig {
     pub max_woken: usize,
     /// How close a message must be to a held back rule's own text to bring it
     /// up anyway: 0 is as close as unrelated texts are, 1 as close as two
-    /// wordings of one text.
+    /// wordings of one text. A question about a rule is far from repeating it:
+    /// at 0.75 one in four found the rule that answers it, at 0.4 nine in ten,
+    /// and a message brought up less than one other rule.
     pub restated: f32,
 }
 
@@ -64,7 +67,7 @@ impl Default for SituationConfig {
             max_per_memory: 8,
             chance: 0.01,
             max_woken: 3,
-            restated: 0.75,
+            restated: 0.4,
         }
     }
 }
