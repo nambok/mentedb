@@ -27,7 +27,7 @@ use mentedb_core::memory::{MemoryType, check_vector};
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 use mentedb_graph::csr::StoredEdge;
 use mentedb_index::bm25::QueryTerms;
-use mentedb_index::manager::{Match, SearchOrder, SearchRequest};
+use mentedb_index::manager::{Match, Matches, RankScale, SearchOrder, SearchRequest};
 use mentedb_index::owners::Scope;
 
 use crate::hosting::HybridOptions;
@@ -475,6 +475,9 @@ impl MenteDb {
             }
         }
         let mut found: Vec<Found>;
+        // Replaced memories the search came across. What took their place
+        // answers what they matched.
+        let replaced = std::cell::RefCell::new(HashSet::new());
         let mut round = 0;
         // Matches this caller may not see or that are no longer current take
         // no part: neither in the pool nor in the scale the rest is ranked on.
@@ -493,7 +496,13 @@ impl MenteDb {
                     },
                     ..SearchRequest::new(req.embedding, pool)
                 },
-                |id| self.hidden_by_edge(id, at, now),
+                |id| {
+                    let hidden = self.hidden_by_edge(id, at, now);
+                    if hidden && by_score {
+                        replaced.borrow_mut().insert(id);
+                    }
+                    hidden
+                },
             );
             found = self.load_visible(&matches.found, req, at, now);
             if found.len() >= req.k || !matches.saturated || round == WIDEN_ROUNDS || pool == widest
@@ -512,6 +521,8 @@ impl MenteDb {
             pool = pool.saturating_mul(WIDEN_FACTOR).min(widest);
             round += 1;
         };
+        let inherited =
+            self.places_of_the_replaced(replaced.into_inner(), req, &matches, &scale, at, now);
         let on_scale = |found: Vec<Found>| -> Vec<Candidate> {
             found
                 .into_iter()
@@ -520,7 +531,10 @@ impl MenteDb {
                     if let Some(s) = situation {
                         f.matched.raise_to(s);
                     }
-                    let hit = self.index.rank(&f.matched, &scale);
+                    let mut hit = self.index.rank(&f.matched, &scale);
+                    if let Some(place) = inherited.get(&f.matched.id) {
+                        hit.relevance = hit.relevance.max(*place);
+                    }
                     Candidate {
                         hit: RecallHit {
                             id: hit.id,
@@ -549,6 +563,7 @@ impl MenteDb {
         let boosting = by_score && !boost.is_off();
         let mut extra: Vec<MemoryId> = opts.candidates.unwrap_or_default().to_vec();
         extra.extend(woken.keys());
+        extra.extend(inherited.keys());
         if boosting && boost.neighbor_weight > 0.0 {
             extra.extend(self.adjacent_turns(candidates.iter().take(boost.expand_top)));
         }
@@ -743,6 +758,61 @@ impl MenteDb {
             .into_iter()
             .map(|h| (h.id, h.score))
             .collect())
+    }
+
+    /// The relevance the best matching replaced memories would have had, given
+    /// to the memory that stands in their place. "The rule changed to 13.5
+    /// degrees" may match "what sets off the alarm?" worse than the outdated
+    /// rule did, which is hidden. Only for replacements a judge has read: a
+    /// rule may have linked two memories about different things.
+    fn places_of_the_replaced(
+        &self,
+        replaced: HashSet<MemoryId>,
+        req: &RecallRequest<'_>,
+        matches: &Matches,
+        scale: &RankScale,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> HashMap<MemoryId, f32> {
+        /// Replaced memories that pass on their place, best first.
+        const MOST: usize = 4;
+        /// Versions followed from an old one to the current one.
+        const STEPS: usize = 16;
+        let mut places = HashMap::new();
+        if replaced.is_empty() {
+            return places;
+        }
+        let ids: Vec<MemoryId> = replaced.into_iter().collect();
+        let found = self
+            .index
+            .match_ids(req.embedding, matches.terms.as_ref(), &ids);
+        let mut ranked: Vec<(MemoryId, f32)> = found
+            .iter()
+            .map(|m| (m.id, self.index.rank(m, scale).relevance))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let graph = self.graph.graph();
+        for (old, relevance) in ranked.into_iter().take(MOST) {
+            let mut current = old;
+            for _ in 0..STEPS {
+                let next = graph
+                    .incoming(current)
+                    .into_iter()
+                    .filter(|(_, e)| {
+                        e.edge_type == EdgeType::Supersedes
+                            && e.label.is_some()
+                            && edge_active_at(e, at, now)
+                    })
+                    .max_by_key(|(id, e)| (e.created_at, *id));
+                let Some((newer, _)) = next else { break };
+                current = newer;
+            }
+            if current != old {
+                let place = places.entry(current).or_insert(relevance);
+                *place = place.max(relevance);
+            }
+        }
+        places
     }
 
     /// Whether an active edge hides `id` from recall at `at`. Under the Flag

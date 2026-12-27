@@ -65,8 +65,9 @@ pub struct ConflictDetectionParams {
     pub top_k: usize,
     /// Most of them judged per candidate memory, closest first. A true
     /// conflict is nearly always among the closest few, and every one more
-    /// costs a call. A memory that already replaced another when it was
-    /// written gets one: most likely its change was found then.
+    /// costs a call. A memory that replaced another gets three times as many,
+    /// taken from the neighbors of both: the same old fact is often told in
+    /// several memories, and each of them is outdated now.
     pub max_pairs: usize,
 }
 
@@ -80,6 +81,10 @@ impl Default for ConflictDetectionParams {
         }
     }
 }
+
+/// How many times [`ConflictDetectionParams::max_pairs`] a memory gets that
+/// replaced another.
+const PAIRS_AFTER_A_CHANGE: usize = 3;
 
 fn mtype_name(mt: MemoryType) -> &'static str {
     match mt {
@@ -446,39 +451,73 @@ impl MenteDb {
         } else {
             params.check_floor
         };
-        let mut found: Vec<(f32, MemoryNode, MemoryNode)> = Vec::new();
         let mut seen: std::collections::HashSet<(MemoryId, MemoryId)> =
             read.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
-        for &cid in candidate_ids {
+        let (mut recorded, mut left) = (0, max_checks);
+        // A memory that replaced another is compared with more: the same old
+        // fact is often told in several memories. Which ones those are is only
+        // known after the first verdicts, hence a second round.
+        for round in 0..2 {
+            let ids: Vec<MemoryId> = candidate_ids
+                .iter()
+                .copied()
+                .filter(|id| round == 0 || self.replaced_another(*id))
+                .collect();
+            let pairs = self.pairs_to_judge(&ids, params, floor, left, &mut seen);
+            if pairs.is_empty() {
+                break;
+            }
+            left -= pairs.len();
+            recorded += self.judge_pairs(&pairs, svc).await;
+        }
+        Ok(recorded)
+    }
+
+    /// The closest pairs of `ids` and their neighbors that are not in `seen`,
+    /// at most `most`. They are put into `seen`.
+    fn pairs_to_judge(
+        &self,
+        ids: &[MemoryId],
+        params: &ConflictDetectionParams,
+        floor: f32,
+        most: usize,
+        seen: &mut std::collections::HashSet<(MemoryId, MemoryId)>,
+    ) -> Vec<(MemoryNode, MemoryNode)> {
+        let mut found: Vec<(f32, MemoryNode, MemoryNode)> = Vec::new();
+        for &cid in ids {
             let Ok(node) = self.get_memory(cid) else {
                 continue;
             };
             if node.is_invalidated() || node.embedding.is_empty() || node.stands_alone() {
                 continue;
             }
-            let scope = scope_key(&node.tags).map(|s| s.to_string());
-            let hits = self
-                .nearest(
-                    &node.embedding,
+            let near = |embedding: &[f32]| {
+                self.nearest(
+                    embedding,
                     params.top_k + 1,
                     Some(node.agent_id),
                     Some(node.user_id),
                 )
-                .unwrap_or_default();
-            let mut left = if self.replaced_another(cid) {
-                params.max_pairs.min(1)
-            } else {
-                params.max_pairs
+                .unwrap_or_default()
             };
+            let scope = scope_key(&node.tags).map(|s| s.to_string());
+            let mut hits = near(&node.embedding);
+            let mut left = params.max_pairs;
+            // What else tells the old fact is closer to it than to the news.
+            let old = self.replaced_by(cid);
+            if !old.is_empty() {
+                left = params.max_pairs * PAIRS_AFTER_A_CHANGE;
+                for old in old {
+                    hits.extend(near(&old.embedding));
+                }
+                hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            }
             for (nid, sim) in hits {
-                if left == 0 {
+                if left == 0 || sim < floor {
                     break;
                 }
-                if nid == cid || sim < floor {
-                    continue;
-                }
-                let key = if cid < nid { (cid, nid) } else { (nid, cid) };
-                if !seen.insert(key) {
+                let key = (cid.min(nid), cid.max(nid));
+                if nid == cid || seen.contains(&key) {
                     continue;
                 }
                 let Ok(other) = self.get_memory(nid) else {
@@ -497,16 +536,17 @@ impl MenteDb {
                 {
                     continue;
                 }
+                seen.insert(key);
                 found.push((sim, node.clone(), other));
                 left -= 1;
             }
         }
         // The budget goes to the closest pairs, whichever memory they came from.
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
-        found.truncate(max_checks);
-        let pairs: Vec<(MemoryNode, MemoryNode)> =
-            found.into_iter().map(|(_, a, b)| (a, b)).collect();
-        Ok(self.judge_pairs(&pairs, svc).await)
+        for (_, a, b) in found.drain(most.min(found.len())..) {
+            seen.remove(&(a.id.min(b.id), a.id.max(b.id)));
+        }
+        found.into_iter().map(|(_, a, b)| (a, b)).collect()
     }
 
     /// Judge pairs somebody already suspects, `(newer, older)`: an extractor
@@ -768,6 +808,16 @@ impl MenteDb {
             .outgoing(id)
             .iter()
             .any(|(_, e)| e.edge_type == EdgeType::Supersedes)
+    }
+
+    /// The memories `id` replaced.
+    fn replaced_by(&self, id: MemoryId) -> Vec<MemoryNode> {
+        let edges = self.graph().graph().outgoing(id);
+        edges
+            .into_iter()
+            .filter(|(_, e)| e.edge_type == EdgeType::Supersedes)
+            .filter_map(|(old, _)| self.get_memory(old).ok())
+            .collect()
     }
 
     /// Pairs `(newer, older)` where the older memory counts as replaced and the
@@ -1712,6 +1762,67 @@ mod tests {
                 std::fs::copy(entry.path(), target).unwrap();
             }
         }
+    }
+
+    /// Says which memory stands by its words, and counts what it was asked.
+    struct ByWords(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl LlmJudge for ByWords {
+        async fn complete(
+            &self,
+            _system: &str,
+            user: &str,
+        ) -> Result<String, mentedb_cognitive::llm::LlmJudgeError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = |text: &str| {
+                let at = user.find(text)?;
+                let from = user[..at].rfind("\"id\"")?;
+                user[from..].split('"').nth(3).map(str::to_string)
+            };
+            Ok(match (id("opens at 8"), id("opens at 9")) {
+                (Some(new), Some(_)) => {
+                    format!(r#"{{"verdict":"supersedes","superseding_id":"{new}","reason":"x"}}"#)
+                }
+                _ => r#"{"verdict":"compatible","reason":"x"}"#.to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_reaches_every_memory_that_tells_the_old_fact() {
+        let (db, path) = open_db("siblings");
+        let agent = AgentId(uuid::Uuid::new_v4());
+        let old = [
+            "The studio opens at 9",
+            "Mira's class starts when the studio opens at 9",
+            "The sign says the studio opens at 9",
+            "The studio opens at 9, tell the new students",
+        ];
+        for text in old {
+            store(&db, agent, text, &["scope:global"]);
+        }
+        store(
+            &db,
+            agent,
+            "The studio is closed on holidays",
+            &["scope:global"],
+        );
+        let new = store(&db, agent, "The studio opens at 8 now", &["scope:global"]);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let judge = ByWords(asked.clone());
+        db.detect_conflicts_with_llm(&[new], judge, &any_pair(), 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            current(&db),
+            [
+                "The studio is closed on holidays",
+                "The studio opens at 8 now"
+            ]
+        );
+        let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(asked, 5, "each pair once");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[test]

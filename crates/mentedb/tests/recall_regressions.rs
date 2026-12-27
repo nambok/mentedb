@@ -998,6 +998,39 @@ fn vectors_that_are_not_finite_are_refused() {
     assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [kept]);
 }
 
+// News is worded as news, so a question often resembles the outdated fact more
+// than what took its place. The current version answers in its stead.
+#[test]
+fn a_question_that_fits_the_old_version_finds_the_new_one() {
+    let (db, _dir) = open();
+    let mut v = Vectors(91);
+    let q = v.random();
+    for i in 0..12 {
+        let near = v.at(&q, 0.55);
+        put(&db, fact(&format!("note {i}"), near, DAY_US));
+    }
+    let old = fact("above 14 degrees", v.at(&q, 0.9), 9 * DAY_US);
+    let old = put(&db, old);
+    let search = |db: &MenteDb, at: u64| -> Vec<MemoryId> {
+        db.recall_hybrid_at(&q, None, 3, at, None, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    assert_eq!(search(&db, now())[0], old);
+    let before = now();
+    // Two versions later.
+    let next = fact("changed to 15 degrees", v.at(&q, 0.1), 0);
+    let next = db.supersede_memory(old, next, now()).unwrap();
+    let last = fact("changed to 13.5 degrees", v.at(&q, 0.1), 0);
+    let last = db.supersede_memory(next, last, now()).unwrap();
+    let hits = search(&db, now());
+    assert_eq!(hits[0], last);
+    assert!(!hits.contains(&old) && !hits.contains(&next));
+    assert_eq!(search(&db, before)[0], old, "as it was back then");
+}
+
 // Earlier releases hid a fact when a newer one shared its wording. The judge
 // reads those pairs once more: a fact that is still true comes back, for good,
 // and one that was really replaced stays hidden.
