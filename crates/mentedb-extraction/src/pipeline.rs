@@ -83,10 +83,23 @@ impl<P: ExtractionProvider> ExtractionPipeline<P> {
         &self,
         conversation: &str,
     ) -> Result<ExtractionResult, ExtractionError> {
-        use crate::prompts::{extraction_system_prompt, extraction_verification_prompt};
+        self.extract_knowing(conversation, &[]).await
+    }
 
-        let system_prompt = extraction_system_prompt();
-        let raw_response = self.provider.extract(conversation, system_prompt).await?;
+    /// [`Self::extract_full`] beside what is stored already about the same
+    /// things, so that a fact somebody only asked about is not extracted again.
+    pub async fn extract_knowing(
+        &self,
+        conversation: &str,
+        known: &[&str],
+    ) -> Result<ExtractionResult, ExtractionError> {
+        use crate::prompts::{
+            already_known_prompt, extraction_system_prompt, extraction_verification_prompt,
+        };
+
+        let known = already_known_prompt(known);
+        let system_prompt = format!("{}{known}", extraction_system_prompt());
+        let raw_response = self.provider.extract(conversation, &system_prompt).await?;
 
         let mut result = self.parse_extraction_response(&raw_response)?;
 
@@ -98,7 +111,7 @@ impl<P: ExtractionProvider> ExtractionPipeline<P> {
                 .map(|m| format!("- {}", m.content))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let verify_prompt = extraction_verification_prompt(&first_pass_facts);
+            let verify_prompt = extraction_verification_prompt(&first_pass_facts) + &known;
             match self.provider.extract(conversation, &verify_prompt).await {
                 Ok(verify_response) => {
                     if let Ok(verify_result) = self.parse_extraction_response(&verify_response) {
@@ -349,14 +362,20 @@ impl<P: ExtractionProvider> ExtractionPipeline<P> {
     }
 
     /// Run the full extraction pipeline: extract -> filter quality ->
-    /// check duplicates -> check contradictions.
+    /// check duplicates -> check contradictions. The facts among
+    /// `existing_memories` are shown to the model as known already.
     pub async fn process(
         &self,
         conversation: &str,
         existing_memories: &[MemoryNode],
         embedding_provider: &dyn EmbeddingProvider,
     ) -> Result<ProcessedExtractionResult, ExtractionError> {
-        let full_result = self.extract_full(conversation).await?;
+        let known: Vec<&str> = existing_memories
+            .iter()
+            .filter(|m| !m.is_raw_turn() && !m.is_invalidated())
+            .map(|m| m.content.as_str())
+            .collect();
+        let full_result = self.extract_knowing(conversation, &known).await?;
         let all_memories = full_result.memories;
         let entities = full_result.entities;
         let total_extracted = all_memories.len();

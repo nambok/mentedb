@@ -196,6 +196,22 @@ OUTPUT FORMAT (strict JSON, no markdown fences):
 If the conversation contains nothing worth remembering, return: {"memories": [], "entities": []}"#
 }
 
+/// What is stored already about the same things, for the end of either prompt.
+/// Empty when nothing is. An assistant with a memory repeats what it remembers,
+/// and read alone that looks like something to extract.
+pub fn already_known_prompt(known: &[&str]) -> String {
+    if known.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nALREADY IN MEMORY:\n- {}\n\nWhen the conversation only asks for one of these, uses it \
+         or repeats it, in whatever words and whoever says it, that is an echo, not news: do not \
+         extract it, nor that it was asked about. DO extract anything the user adds, corrects, \
+         decides or confirms after checking, and anything found out in this conversation.",
+        known.join("\n- ")
+    )
+}
+
 /// Returns a verification prompt for the second extraction pass.
 /// Given the first pass results, asks the LLM to find what was missed.
 pub fn extraction_verification_prompt(first_pass_facts: &str) -> String {
