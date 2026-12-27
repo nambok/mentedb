@@ -21,7 +21,9 @@ const ALSO: [&str; 2] = [
 const NEEDED: &str = "tonight someone changes the large orders table while in use";
 /// Shares its words with the rule and none with the situation.
 const SOUNDS_ALIKE: &str =
-    "why did our report count nullable new columns but never fill that summary chart";
+    "why did our report count nullable columns twice below that summary chart";
+/// Asks what the rule says, far from repeating it.
+const QUESTION: &str = "how do we add new columns";
 
 /// Bag of words.
 struct Words;
@@ -159,7 +161,9 @@ fn a_rule_wakes_in_its_situation_and_not_for_words_it_shares() {
         db.store(n).unwrap();
         assert_eq!(reason(&db, id, NEEDED), needed, "{situations:?}");
         assert_eq!(reason(&db, id, SOUNDS_ALIKE), alike, "{situations:?}");
-        // What says the rule itself brings it up in any case.
+        // What says the rule itself brings it up in any case, and so does a
+        // question it answers.
+        assert!(reason(&db, id, QUESTION).is_some(), "{situations:?}");
         assert!(reason(&db, id, RULE).is_some(), "{situations:?}");
         assert_eq!(reason(&db, id, "what is the capital of peru"), None);
     }
