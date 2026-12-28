@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.56.0](https://github.com/nambok/mentedb/compare/mentedb-v0.55.3...mentedb-v0.56.0) - 2026-12-28
+
+### Added
+
+- what was forgotten does not come back by itself ([#631](https://github.com/nambok/mentedb/pull/631))
+- keep on record what happened to a memory, and never mix users in a search ([#630](https://github.com/nambok/mentedb/pull/630))
+
 ## [0.55.3](https://github.com/nambok/mentedb/compare/mentedb-v0.55.2...mentedb-v0.55.3) - 2026-12-28
 
 ### Added
