@@ -84,12 +84,17 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
     let provider = HttpExtractionProvider::new(req.config.clone())
         .map_err(|e| format!("extraction provider init: {e}"))?;
     let provenance = derived_provenance(&req);
+    let forgotten = match req.db.get_memory(req.origin) {
+        Ok(turn) => req.db.forgotten_prompt(&[turn]),
+        Err(_) => String::new(),
+    };
     let pipeline = ExtractionPipeline::new(provider, req.config);
 
     let all_memories = pipeline
-        .extract_from_conversation(&req.content)
+        .extract_beside(&req.content, &[], &forgotten)
         .await
-        .map_err(|e| format!("extraction failed: {e}"))?;
+        .map_err(|e| format!("extraction failed: {e}"))?
+        .memories;
 
     let quality_passed = pipeline.filter_quality(&all_memories);
 
@@ -132,6 +137,7 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             use_links: None,
             intention: None,
             changes: Vec::new(),
+            forgotten: Vec::new(),
         };
         if let Some(renamed) = &memory.renamed {
             renamed.note_on(&mut node);

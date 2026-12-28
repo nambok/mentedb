@@ -136,10 +136,14 @@ pub async fn run_enrichment<J: LlmJudge>(
                         }
                     }
 
+                    let forgotten = db.forgotten_prompt(batch);
                     let turns: Vec<&str> = batch.iter().map(|m| m.content.as_str()).collect();
                     for window in extraction_windows(&turns, enrichment_config.max_extraction_bytes)
                     {
-                        match pipeline.process(&window, &existing, embedder).await {
+                        match pipeline
+                            .process_beside(&window, &existing, &forgotten, embedder)
+                            .await
+                        {
                             Ok(extraction_result) => {
                                 result.duplicates_skipped +=
                                     extraction_result.stats.rejected_duplicate;

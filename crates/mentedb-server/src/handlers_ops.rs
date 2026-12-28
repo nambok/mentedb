@@ -603,6 +603,7 @@ async fn store_document(
                     use_links: None,
                     intention: None,
                     changes: Vec::new(),
+                    forgotten: Vec::new(),
                 }
             })
             .collect();

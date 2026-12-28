@@ -98,6 +98,8 @@ pub use mentedb_storage as storage;
 /// What a change to one fact means for the memories that leaned on it.
 pub mod aftermath;
 
+/// Keeping forgotten what somebody asked to have forgotten.
+pub mod forgotten;
 /// What is known already, and how a project went.
 pub mod history;
 mod names;
@@ -188,6 +190,7 @@ pub mod memory_tool;
 /// session and source through the bitmap index.
 pub mod provenance;
 pub use mentedb_core::change::{Change, ChangeKind, ChangedBy};
+pub use mentedb_core::forgotten::Forgotten;
 pub use mentedb_core::intention::{Intention, IntentionChange, IntentionState};
 pub use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 pub use provenance::ProvenanceFilter;

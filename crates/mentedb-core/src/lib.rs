@@ -21,6 +21,8 @@ pub mod conflict;
 pub mod edge;
 pub mod error;
 pub mod event;
+/// What must not come back.
+pub mod forgotten;
 pub mod intention;
 pub mod limits;
 pub mod memory;
@@ -43,6 +45,7 @@ pub use conflict::{Conflict, ConflictResolver, ConflictVersion, Resolution};
 pub use edge::MemoryEdge;
 pub use error::MenteError;
 pub use event::{EventBus, MenteEvent};
+pub use forgotten::Forgotten;
 pub use intention::{Intention, IntentionChange, IntentionState};
 pub use limits::{ResourceLimits, ResourceTracker};
 pub use memory::MemoryNode;

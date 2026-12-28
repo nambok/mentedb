@@ -1078,7 +1078,8 @@ impl MenteDB {
         db.relate(edge).map_err(to_pyerr)
     }
 
-    /// Remove a memory by its UUID string.
+    /// Forget a memory by its UUID string. It does not come back by itself
+    /// from the conversation it was drawn from.
     fn forget(&self, memory_id: &str) -> PyResult<()> {
         let db = self
             .db
@@ -1086,7 +1087,7 @@ impl MenteDB {
             .ok_or_else(|| PyRuntimeError::new_err("database is closed"))?;
 
         let id = parse_memory_id(memory_id)?;
-        db.forget(id).map_err(to_pyerr)
+        db.forget_as_asked(id).map_err(to_pyerr)
     }
 
     /// Verified erase: remove the memory, everything derived from it, and

@@ -11,6 +11,29 @@ MenteDB has two ways to delete a memory.
   of their bytes the database holds, then returns a receipt you can check.
   Use it when a person asks for their data to be deleted.
 
+Forgetting because somebody asks is more than removing a record: the
+conversation the fact came from would be recalled, and read again for facts it
+would give the same one again. `forget_as_asked` is `forget` for that case, and
+it is what `DELETE /memories/{id}`, `Forget` over gRPC and `forget` in the SDKs
+do:
+
+- The turn that told the fact is no longer recalled. It stays stored, and is
+  still read for whatever else it tells.
+- That turn keeps a note of what is not to be taken from it, and nothing else
+  does. The note says nothing the turn does not say, and goes with it when the
+  turn is erased.
+- Whoever draws facts from conversations is given the notes and leaves those
+  things out: when an old turn is read, when the assistant brings one up, and
+  when the request to forget it is read. The engine's own extraction does this
+  by itself. If you extract facts yourself, `forgotten_about(turns)` gives you
+  the notes, `set_aside` hides a turn that touches one, and `told_again` lifts
+  a note.
+- When the user tells it again, or how it is now, it is stored like any other
+  fact.
+
+A turn is not hidden for a fact that names no turn it came from, such as one
+stored directly. The closest turn then only gets the note.
+
 A conversation turn stored by `process_turn` is two memories, what the user
 said and the reply. Both calls remove them together, whichever one you name.
 Turns stored by earlier releases are a single memory.

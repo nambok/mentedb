@@ -618,11 +618,12 @@ impl MenteDB {
         self.inner.relate(edge).map_err(mente_err)
     }
 
-    /// Remove a memory by ID.
+    /// Forget a memory by ID. It does not come back by itself from the
+    /// conversation it was drawn from.
     #[napi]
     pub fn forget(&self, memory_id: String) -> Result<()> {
         let id = MemoryId(parse_uuid(&memory_id)?);
-        self.inner.forget(id).map_err(mente_err)
+        self.inner.forget_as_asked(id).map_err(mente_err)
     }
 
     /// Verified erase: remove the memory, everything derived from it, and

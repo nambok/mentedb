@@ -343,3 +343,44 @@ async fn extracted_facts_keep_their_user_and_leave_other_owners_alone() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_deleted_fact_is_noted_on_the_turn_that_told_it() {
+    use mentedb_core::memory::MemoryType;
+    use mentedb_core::types::AgentId;
+    use mentedb_core::{MemoryNode, Provenance, SourceKind};
+
+    let (state, _tmp) = test_state(None, false);
+    let mut turn = MemoryNode::new(
+        AgentId::nil(),
+        MemoryType::Episodic,
+        "User: we keep three bantams. Assistant: lovely".to_string(),
+        vec![1.0, 0.0],
+    );
+    turn.tags = vec!["turn".to_string()];
+    let mut fact = MemoryNode::new(
+        AgentId::nil(),
+        MemoryType::Semantic,
+        "The user keeps three bantams".to_string(),
+        vec![0.9, 0.1],
+    );
+    let mut from = Provenance::new(SourceKind::Derived, AgentId::nil());
+    from.derived_from = vec![turn.id];
+    fact.provenance = Some(from);
+    let (told, id) = (turn.id, fact.id);
+    state.db.store(turn).unwrap();
+    state.db.store(fact).unwrap();
+
+    let app = routes::build_router(state.clone());
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/memories/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+    assert!(state.db.get_memory(id).is_err());
+    let turn = state.db.get_memory(told).unwrap();
+    assert!(turn.is_invalidated());
+    assert_eq!(turn.forgotten[0].text, "The user keeps three bantams");
+}

@@ -63,6 +63,7 @@ pub(crate) mod test_helpers {
             use_links: None,
             intention: None,
             changes: Vec::new(),
+            forgotten: Vec::new(),
         }
     }
 }

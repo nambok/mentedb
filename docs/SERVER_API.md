@@ -640,6 +640,10 @@ and `user_id`.
 
 Forget one memory. Write. Either half of a conversation turn removes the turn.
 
+A forgotten fact does not come back by itself: the conversation turn that told it
+is no longer recalled, and what it said is left out when conversations are read
+for facts. See [Forgetting](FORGETTING.md).
+
 ```json
 { "status": "deleted" }
 ```
