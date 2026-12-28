@@ -46,7 +46,7 @@ parking_lot = "0.13"
 smallvec = "1"
 
 # Compression
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 
 # Hashing & Checksums
 crc32fast = "1"
