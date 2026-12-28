@@ -375,18 +375,23 @@ impl IndexManager {
     /// Save all indexes to the given directory (bincode format).
     pub fn save(&self, dir: &Path) -> MenteResult<()> {
         std::fs::create_dir_all(dir)?;
-        let vectors = self.hnsw.serialize()?;
+        // Each index is large, so only one is held in memory at a time.
+        let (vectors, stamp) = {
+            let vectors = self.hnsw.serialize()?;
+            let written = crate::Written::beside(&dir.join("hnsw.bin"), &[&vectors])?;
+            (written, stamp(&vectors))
+        };
         // Passages first: cut short in between, the two do not match and the
         // next open rebuilds the passages.
         let passages = dir.join("passages.bin");
         if !self.passages.is_empty() || passages.exists() {
-            self.passages.save(&passages, stamp(&vectors))?;
+            self.passages.save(&passages, stamp)?;
         }
         let situations = dir.join(SITUATIONS_FILE);
         if !self.situations.is_empty() || situations.exists() {
-            self.situations.save(&situations, stamp(&vectors))?;
+            self.situations.save(&situations, stamp)?;
         }
-        crate::write_atomic(&dir.join("hnsw.bin"), &vectors)?;
+        vectors.put()?;
         self.bm25.save(&dir.join("bm25.bin"))?;
         self.bitmap.save(&dir.join("bitmap.bin"))?;
         self.temporal.save(&dir.join("temporal.bin"))?;
@@ -411,13 +416,18 @@ impl IndexManager {
     pub fn load(dir: &Path) -> MenteResult<Self> {
         let hnsw_path = Self::resolve_path(dir, "hnsw");
         let ef_search = HnswConfig::default().ef_search;
-        let vectors = std::fs::read(&hnsw_path)?;
-        let hnsw = HnswIndex::deserialize(&vectors, ef_search)?;
+        let (hnsw, stamp) = {
+            let vectors = std::fs::read(&hnsw_path)?;
+            (
+                HnswIndex::deserialize(&vectors, ef_search)?,
+                stamp(&vectors),
+            )
+        };
         let parts = |name: &str| {
             let saved = dir.join(name);
             saved
                 .exists()
-                .then(|| PassageIndex::load(&saved, stamp(&vectors), ef_search))
+                .then(|| PassageIndex::load(&saved, stamp, ef_search))
         };
         let (passages, situations) = (parts("passages.bin"), parts(SITUATIONS_FILE));
         let outdated = |part: &Option<Option<(PassageIndex, bool)>>| {

@@ -245,10 +245,12 @@ impl PassageIndex {
         }
         let write = || -> MenteResult<()> {
             let held = self.owners.read().held.clone();
-            let data = bincode::serialize(&(stamp, held, self.vectors.serialize()?))
+            let vectors = self.vectors.serialize()?;
+            // What serializing `(stamp, held, vectors)` gives, without a
+            // second copy of the vectors in memory.
+            let head = bincode::serialize(&(stamp, held, vectors.len() as u64))
                 .map_err(|e| MenteError::Serialization(e.to_string()))?;
-            crate::write_atomic(path, &data)?;
-            Ok(())
+            crate::Written::beside(path, &[&head, &vectors])?.put()
         };
         write().inspect_err(|_| self.changed.store(true, Ordering::Release))
     }
@@ -307,11 +309,11 @@ impl PassageIndex {
 
 fn read(path: &Path, ef_search: usize) -> Option<([u8; STAMP], Held, HnswIndex)> {
     let data = std::fs::read(path).ok()?;
-    let (stamp, held, vectors): ([u8; STAMP], Held, Vec<u8>) = bincode::deserialize(&data).ok()?;
+    let (stamp, held, vectors): ([u8; STAMP], Held, &[u8]) = bincode::deserialize(&data).ok()?;
     Some((
         stamp,
         held,
-        HnswIndex::deserialize(&vectors, ef_search).ok()?,
+        HnswIndex::deserialize(vectors, ef_search).ok()?,
     ))
 }
 
@@ -360,6 +362,21 @@ fn fingerprint(vectors: &[Vec<f32>]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_is_what_earlier_releases_wrote_and_read() {
+        let p = PassageIndex::default();
+        p.set(MemoryId::new(), &[vec![1.0, 0.0], vec![0.0, 1.0]]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passages.bin");
+        p.save(&path, [3; STAMP]).unwrap();
+        let held = p.owners.read().held.clone();
+        let whole = ([3u8; STAMP], held, p.vectors.serialize().unwrap());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bincode::serialize(&whole).unwrap()
+        );
+    }
 
     #[test]
     fn a_memory_comes_back_once_at_its_closest_passage() {

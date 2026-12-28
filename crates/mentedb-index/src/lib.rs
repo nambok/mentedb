@@ -28,7 +28,7 @@ pub mod stats;
 pub mod temporal;
 
 mod atomic;
-pub(crate) use atomic::write_atomic;
+pub(crate) use atomic::{Written, write_atomic};
 
 pub use bitmap::BitmapIndex;
 pub use bm25::{Bm25Index, KeywordEvidence};
