@@ -1689,6 +1689,10 @@ impl MenteDb {
             if recall::scope_tags(&existing) != recall::scope_tags(node) {
                 continue;
             }
+            // What holds for a day is no copy of what holds for good.
+            if existing.valid_until != node.valid_until {
+                continue;
+            }
             if existing.embedding.is_empty()
                 || Self::cosine(&node.embedding, &existing.embedding)
                     < self.cognitive_config.memory_dedup_threshold
@@ -4150,7 +4154,7 @@ impl MenteDb {
             .filter_map(|pid| self.storage.load_memory(pid).ok())
             .filter(|node| {
                 ConsolidationEngine::should_consolidate(node, now)
-                    && !node.is_invalidated()
+                    && !node.has_an_end()
                     && !self.has_summary(node.id)
             })
             .collect()

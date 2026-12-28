@@ -149,10 +149,7 @@ impl MemoryNode {
         content: String,
         embedding: Embedding,
     ) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
+        let now = now_micros();
 
         Self {
             id: MemoryId::new(),
@@ -400,10 +397,25 @@ impl MemoryNode {
         self.valid_until = Some(at);
     }
 
-    /// Returns true if this memory has been invalidated.
+    /// Whether this memory no longer holds: it was closed, or the time it was
+    /// good for is over. One that ends later still holds, and can be replaced
+    /// before that.
     pub fn is_invalidated(&self) -> bool {
+        self.valid_until.is_some_and(|until| until <= now_micros())
+    }
+
+    /// Whether this memory has an end, passed or to come. Merged into one
+    /// without, it would hold forever, so such memories are left as they are.
+    pub fn has_an_end(&self) -> bool {
         self.valid_until.is_some()
     }
+}
+
+fn now_micros() -> Timestamp {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
 }
 
 /// The UTC day of a timestamp, as 2026-01-31.

@@ -191,8 +191,7 @@ impl MenteDb {
                 continue;
             };
             // Turns are sources: they are never merged into something else.
-            if new_node.is_invalidated() || new_node.embedding.is_empty() || new_node.stands_alone()
-            {
+            if new_node.has_an_end() || new_node.embedding.is_empty() || new_node.stands_alone() {
                 continue;
             }
             let new_scope = scope_key(&new_node.tags).map(|s| s.to_string());
@@ -218,7 +217,7 @@ impl MenteDb {
                 };
                 if cand.agent_id != new_node.agent_id
                     || cand.user_id != new_node.user_id
-                    || cand.is_invalidated()
+                    || cand.has_an_end()
                     || cand.stands_alone()
                     || scope_key(&cand.tags).map(|s| s.to_string()) != new_scope
                     // A merged text would lose that one of them was only
@@ -296,7 +295,7 @@ impl MenteDb {
                 let sources: Vec<&MemoryNode> = remove_ids
                     .iter()
                     .filter_map(|id| in_cluster(id))
-                    .filter(|n| n.agent_id == agent && n.user_id == user && !n.is_invalidated())
+                    .filter(|n| n.agent_id == agent && n.user_id == user && !n.has_an_end())
                     .collect();
                 if sources.len() < 2 {
                     return false;
@@ -340,7 +339,7 @@ impl MenteDb {
                 let Some(keep) = in_cluster(keep_id) else {
                     return false;
                 };
-                if keep.agent_id != agent || keep.user_id != user || keep.is_invalidated() {
+                if keep.agent_id != agent || keep.user_id != user || keep.has_an_end() {
                     return false;
                 }
                 let removes: Vec<&MemoryNode> = remove_ids
@@ -349,7 +348,7 @@ impl MenteDb {
                     .filter(|n| {
                         n.agent_id == agent
                             && n.user_id == user
-                            && !n.is_invalidated()
+                            && !n.has_an_end()
                             && n.id != keep.id
                     })
                     .collect();
@@ -1927,6 +1926,45 @@ mod tests {
         );
         let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(asked, 5, "each pair once");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn what_holds_for_a_time_can_be_replaced_before_and_ends_by_itself() {
+        let (db, path) = open_db("ends");
+        let agent = AgentId(uuid::Uuid::new_v4());
+        let hour = 3_600_000_000u64;
+        let ends = |text: &str, at: Timestamp| {
+            let emb = db.embed_text(text).unwrap().unwrap();
+            let mut node = MemoryNode::new(agent, MemoryType::Semantic, text.into(), emb);
+            node.valid_until = Some(at);
+            let id = node.id;
+            db.store(node).unwrap();
+            id
+        };
+        let found = |text: &str| -> Vec<MemoryId> {
+            let emb = db.embed_text(text).unwrap().unwrap();
+            let hits = db.recall_similar(&emb, 10).unwrap();
+            hits.into_iter().map(|(id, _)| id).collect()
+        };
+        let (nine, eight) = ("The studio opens at 9", "The studio opens at 8 now");
+        let old = ends(nine, now_micros() + hour);
+        assert!(found(nine).contains(&old), "it still holds");
+        let over = ends("The studio opens at 9 in the snow", now_micros() - hour);
+        assert!(!found(nine).contains(&over), "its time is over");
+        let new = store(&db, agent, eight, &[]);
+        let judge = ByWords(Default::default());
+        db.detect_conflicts_with_llm(&[new], judge, &any_pair(), 8)
+            .await
+            .unwrap();
+        assert!(db.get_memory(old).unwrap().is_invalidated(), "replaced");
+        assert!(!found(nine).contains(&old));
+        // The same words for good are no copy of those for an hour.
+        let hour_only = ends("Bikes are lent out", now_micros() + hour);
+        let for_good = store(&db, agent, "Bikes are lent out", &[]);
+        let found = found("Bikes are lent out");
+        assert!(found.contains(&hour_only) && found.contains(&for_good));
         drop(db);
         let _ = std::fs::remove_dir_all(&path);
     }
