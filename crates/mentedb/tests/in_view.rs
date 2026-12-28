@@ -137,6 +137,47 @@ fn a_change_is_told_once_and_only_when_there_is_one() {
 }
 
 #[test]
+fn a_rule_put_together_with_its_copy_still_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let copies = [
+        "never deploy on a friday",
+        "no deploys on fridays, the user says",
+    ]
+    .map(|text| put(&db, fact(text)));
+    let mut seen = copies.map(|id| InView {
+        id,
+        version: db.version_in_view(&db.get_memory(id).unwrap()),
+    });
+    let kept = db.consolidate_cluster(&copies).unwrap();
+    let closed = copies.iter().filter(|id| **id != kept);
+    for id in closed {
+        assert!(db.get_memory(*id).unwrap().valid_until.is_some());
+    }
+    let told = db.corrections(&seen, None, None);
+    assert!(told.is_empty(), "nothing ended: {told:?}");
+
+    // What becomes of the kept one is news.
+    let mut n = db.get_memory(kept).unwrap();
+    n.content = "deploys on fridays are fine before noon".into();
+    n.embedding.clear();
+    db.store(n).unwrap();
+    let told = db.corrections(&seen, None, None);
+    assert!(!told.is_empty());
+    for c in &told {
+        assert_eq!(c.change.now().map(|n| n.id), Some(kept), "{c:?}");
+        seen.iter_mut().find(|v| v.id == c.id).unwrap().version = c.version.clone();
+    }
+    db.invalidate_memory(kept, now()).unwrap();
+    let fresh = copies.map(|id| InView {
+        id,
+        version: String::new(),
+    });
+    let told = db.corrections(&fresh, None, None);
+    assert!(told.iter().all(|c| c.change.as_str() == "ended") && !told.is_empty());
+}
+
+#[test]
 fn another_user_learns_nothing_from_an_id() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
