@@ -20,7 +20,7 @@ use mentedb_cognitive::write_inference::ContradictionPolicy;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::{MenteError, MenteResult};
 use mentedb_core::memory::MemoryType;
-use mentedb_core::types::{AgentId, MemoryId, UserId};
+use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
 use mentedb_core::{MemoryEdge, MemoryNode};
 
 /// Tunables for LLM consolidation. Defaults mirror the contradiction sweep's
@@ -975,9 +975,74 @@ impl MenteDb {
                     continue;
                 }
             }
+            self.close_if_open(&n, older, now_micros())?;
             self.mark_judged(&read)?;
         }
         Ok(done)
+    }
+
+    /// Close `older`, which `newer` replaced, unless it is closed already.
+    fn close_if_open(
+        &self,
+        newer: &MemoryNode,
+        older: MemoryId,
+        now: Timestamp,
+    ) -> MenteResult<bool> {
+        // Read again: the judge took seconds, and the memory may have changed.
+        let Ok(node) = self.get_memory(older) else {
+            return Ok(false);
+        };
+        if node.is_invalidated() {
+            return Ok(false);
+        }
+        self.invalidate_memory(older, node.replaced_at(newer, now))?;
+        Ok(true)
+    }
+
+    /// Pairs `(newer, older)` a judge found replaced where the older memory was
+    /// only linked to the newer one, not closed. Earlier releases left them so:
+    /// recall went by the link, but whatever goes by `valid_until` still took
+    /// them for current. For [`Self::close_replaced`].
+    pub fn replaced_but_open(&self) -> Vec<(MemoryId, MemoryId)> {
+        let edges = self.graph().graph().conflict_edges();
+        let mut pairs: Vec<(MemoryId, MemoryId)> = edges
+            .into_iter()
+            .filter(|(_, _, kind, _)| *kind == EdgeType::Supersedes)
+            .map(|(newer, older, _, _)| (newer, older))
+            .collect();
+        pairs.retain(|(newer, older)| {
+            self.judged_at(*newer, *older).is_some()
+                && self.get_memory(*older).is_ok_and(|n| !n.is_invalidated())
+        });
+        pairs
+    }
+
+    /// Close the older memory of each of these pairs, see
+    /// [`Self::replaced_but_open`]. Needs no judge. Returns how many it closed.
+    pub fn close_replaced(&self, pairs: &[(MemoryId, MemoryId)]) -> MenteResult<usize> {
+        let mut closed = 0;
+        for &(newer, older) in pairs {
+            // Asked again: it may have been undone or forgotten since.
+            let (Some(at), Ok(node)) = (self.judged_at(newer, older), self.get_memory(newer))
+            else {
+                continue;
+            };
+            closed += usize::from(self.close_if_open(&node, older, at)?);
+        }
+        Ok(closed)
+    }
+
+    /// When `newer` was linked as the replacement of `older`, if a judge read
+    /// the pair and the link still counts.
+    fn judged_at(&self, newer: MemoryId, older: MemoryId) -> Option<Timestamp> {
+        let edges = self.graph().graph().outgoing(newer);
+        edges.into_iter().find_map(|(target, e)| {
+            let counts = target == older
+                && e.edge_type == EdgeType::Supersedes
+                && e.label.is_some()
+                && !e.is_invalidated();
+            counts.then_some(e.created_at)
+        })
     }
 
     /// Note on an existing replacement that a judge has read it.
@@ -1737,6 +1802,8 @@ mod tests {
             let kept = if fit { HOME } else { REST };
             assert_eq!(current(&db), [kept, MOVED]);
             assert!(db.replaced_unread().is_empty(), "read once");
+            // What is over is closed too, not only hidden by the link.
+            assert_eq!(db.get_memory(home).unwrap().is_invalidated(), !fit);
             // Not saved and not closed: it must last all the same.
             std::mem::forget(db);
             let copy = path.with_extension("copy");
@@ -1749,6 +1816,42 @@ mod tests {
             let _ = std::fs::remove_dir_all(&path);
             let _ = std::fs::remove_dir_all(&copy);
         }
+    }
+
+    #[tokio::test]
+    async fn what_was_only_linked_is_closed_once() {
+        let (db, path) = open_db("only-linked");
+        let (home, moved) = pair(&db, HOME, MOVED);
+        let (floor, desk) = pair(&db, "The office is on floor 3", "The desk is on floor 5");
+        let link = |newer, older, label: Option<&str>| {
+            db.relate(MemoryEdge {
+                source: newer,
+                target: older,
+                edge_type: EdgeType::Supersedes,
+                weight: 1.0,
+                created_at: 7_000,
+                valid_from: None,
+                valid_until: None,
+                label: label.map(str::to_string),
+            })
+            .unwrap();
+        };
+        link(moved, home, Some("she moved"));
+        // Nobody read this pair yet, so it is not settled.
+        link(desk, floor, None);
+        assert_eq!(db.replaced_but_open(), [(moved, home)]);
+        assert_eq!(
+            db.close_replaced(&[(moved, home), (desk, floor)]).unwrap(),
+            1
+        );
+        assert_eq!(db.get_memory(home).unwrap().valid_until, Some(7_000));
+        for id in [moved, floor, desk] {
+            assert!(!db.get_memory(id).unwrap().is_invalidated());
+        }
+        assert!(db.replaced_but_open().is_empty());
+        assert_eq!(db.close_replaced(&[(moved, home)]).unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {

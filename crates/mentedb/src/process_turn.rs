@@ -692,15 +692,11 @@ impl MenteDb {
                         Err(e) => tracing::warn!("failed to update confidence: {e}"),
                     }
                 }
-                crate::InferredAction::InvalidateMemory {
-                    memory,
-                    valid_until,
-                    ..
-                } => {
-                    if let Ok(mut mem) = self.get_memory(*memory) {
-                        mem.valid_until = Some(*valid_until);
-                        let _ = self.store(mem);
-                        applied += 1;
+                // Closes it and links the two, as a plain store does.
+                crate::InferredAction::InvalidateMemory { .. } => {
+                    match self.apply_inferred_action(action.clone()) {
+                        Ok(()) => applied += 1,
+                        Err(e) => tracing::warn!("failed to close a replaced memory: {e}"),
                     }
                 }
                 crate::InferredAction::UpdateContent {

@@ -508,11 +508,16 @@ impl WriteInferenceEngine {
         {
             let sim = cosine_similarity(&new_memory.embedding, &original.embedding);
             if sim > self.config.correction_threshold {
-                actions.push(InferredAction::CreateEdge {
-                    source: new_memory.id,
-                    target: original.id,
-                    edge_type: EdgeType::Supersedes,
-                    weight: 1.0,
+                // Closed, not only linked: lists, merging and every other
+                // reader of valid_until would go on taking it for current.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros() as u64;
+                actions.push(InferredAction::InvalidateMemory {
+                    memory: original.id,
+                    superseded_by: new_memory.id,
+                    valid_until: original.replaced_at(new_memory, now),
                 });
                 self.push_confidence_change(
                     &mut actions,
