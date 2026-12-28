@@ -43,7 +43,7 @@ tokio = { version = "1", features = ["full"] }
 roaring = "0.12"
 ahash = "0.8"
 parking_lot = "0.13"
-smallvec = "1"
+smallvec = "2"
 
 # Compression
 lz4_flex = "0.14"
