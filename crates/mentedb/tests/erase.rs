@@ -277,6 +277,74 @@ fn a_cascade_over_the_limit_is_refused_before_anything_changes() {
     assert!(db.erase(MemoryId::new(), EraseOptions::default()).is_err());
 }
 
+#[test]
+fn erasing_an_owner_takes_all_of_theirs_and_nothing_of_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (ann, bob, bot) = (UserId::new(), UserId::new(), AgentId::new());
+    let own = |text: &str, seed, user, agent| {
+        let mut n = MemoryNode::new(
+            agent,
+            MemoryType::Semantic,
+            text.to_string(),
+            embedding(seed, 32),
+        );
+        n.user_id = user;
+        let id = n.id;
+        db.store(n).unwrap();
+        id
+    };
+    let old = own("Ann lives in the house by the mill", 1, ann, bot);
+    let new = own(
+        "Ann lives in the flat over the bakery",
+        2,
+        ann,
+        AgentId::nil(),
+    );
+    let bobs = own("Bob lives on the boat in the old harbour", 3, bob, bot);
+    let shared = own(
+        "The office is closed on public holidays",
+        4,
+        UserId::nil(),
+        bot,
+    );
+    db.invalidate_memory(old, 1).unwrap();
+    // Written from Ann's memory, for everybody.
+    let summary = own(
+        "Someone here moved to the bakery street",
+        5,
+        UserId::nil(),
+        bot,
+    );
+    derive(&db, summary, new);
+
+    assert!(db.erase_owner(None, None, EraseOptions::default()).is_err());
+    let nobody = db
+        .erase_owner(None, Some(UserId::new()), EraseOptions::default())
+        .unwrap();
+    assert!(nobody.erased.is_empty());
+    assert_eq!(db.memory_count(), 5);
+
+    // Only what Ann has with the bot, then all of hers.
+    let with_bot = db
+        .erase_owner(Some(bot), Some(ann), EraseOptions::default())
+        .unwrap();
+    assert_eq!(with_bot.requested, vec![old]);
+    let rest = db
+        .erase_owner(None, Some(ann), EraseOptions::default())
+        .unwrap();
+    assert_eq!(rest.requested, vec![new]);
+    assert_eq!(rest.erased.len(), 2);
+    let left: HashSet<MemoryId> = db.memory_ids().into_iter().collect();
+    assert_eq!(left, HashSet::from([bobs, shared]));
+    for receipt in [with_bot, rest] {
+        assert!(!receipt.verification.unwrap().residual_found);
+    }
+    for text in ["house by the mill", "flat over the bakery", "bakery street"] {
+        assert!(files_with(dir.path(), text.as_bytes()).is_empty(), "{text}");
+    }
+}
+
 // ---- bytes on disk ----
 
 const GONE: &str = "ERASE-ME-7d41c2: my bank PIN is 4071";

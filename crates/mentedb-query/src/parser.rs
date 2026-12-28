@@ -443,8 +443,7 @@ impl<'a> Parser<'a> {
         let tok = self.advance();
         match tok.kind {
             TokenKind::StringLit => {
-                // Strip surrounding quotes
-                let inner = tok.lexeme[1..tok.lexeme.len() - 1].to_string();
+                let inner = unquote(&tok.lexeme);
                 // A tag or a text is compared as written, also one that looks
                 // like an id.
                 if matches!(field, Field::Tag | Field::Content) {
@@ -501,9 +500,7 @@ impl<'a> Parser<'a> {
     fn parse_name_value(&mut self) -> MenteResult<Value> {
         let tok = self.advance();
         match tok.kind {
-            TokenKind::StringLit => {
-                Ok(Value::Text(tok.lexeme[1..tok.lexeme.len() - 1].to_string()))
-            }
+            TokenKind::StringLit => Ok(Value::Text(unquote(&tok.lexeme))),
             TokenKind::Identifier | TokenKind::UuidLit | TokenKind::IntegerLit => {
                 Ok(Value::Text(tok.lexeme.clone()))
             }
@@ -519,7 +516,7 @@ impl<'a> Parser<'a> {
         let name = match tok.kind {
             TokenKind::Identifier | TokenKind::StringLit => {
                 if tok.kind == TokenKind::StringLit {
-                    tok.lexeme[1..tok.lexeme.len() - 1].to_string()
+                    unquote(&tok.lexeme)
                 } else {
                     tok.lexeme.clone()
                 }
@@ -551,7 +548,7 @@ impl<'a> Parser<'a> {
         let name = match tok.kind {
             TokenKind::Identifier | TokenKind::StringLit => {
                 if tok.kind == TokenKind::StringLit {
-                    tok.lexeme[1..tok.lexeme.len() - 1].to_string()
+                    unquote(&tok.lexeme)
                 } else {
                     tok.lexeme.clone()
                 }
@@ -620,10 +617,42 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The text of a string literal: without its quotes, and with `\"` and `\\`
+/// read as the character they stand for. Any other backslash is kept.
+fn unquote(lexeme: &str) -> String {
+    let mut out = String::with_capacity(lexeme.len());
+    let mut chars = lexeme[1..lexeme.len() - 1].chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&next @ ('"' | '\\'))) => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lexer::tokenize;
+
+    #[test]
+    fn a_quote_inside_a_text_is_read_as_a_quote() {
+        assert_eq!(
+            unquote(r#""say \"hi\" in C:\new""#),
+            r#"say "hi" in C:\new"#
+        );
+        assert_eq!(unquote(r#""a \\""#), r"a \");
+        assert_eq!(unquote(r#""""#), "");
+        let mql = r#"RECALL memories WHERE tag = "the \"big\" one" LIMIT 1"#;
+        let Statement::Recall(r) = Parser::parse(&tokenize(mql).unwrap()).unwrap() else {
+            panic!("not a recall")
+        };
+        assert_eq!(r.filters[0].value, Value::Text("the \"big\" one".into()));
+    }
 
     #[test]
     fn test_parse_recall_with_type_filter() {

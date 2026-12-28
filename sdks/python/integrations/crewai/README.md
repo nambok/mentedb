@@ -56,7 +56,7 @@ Runs an MQL (Mente Query Language) query and returns the assembled text.
 from mentedb_crewai import MenteDBTool
 
 memory_tool = MenteDBTool(data_dir="./tool-memory")
-print(memory_tool.run("RECALL similar(\"database decision\") LIMIT 5"))
+print(memory_tool.run('RECALL memories WHERE content ~> "database decision" LIMIT 5'))
 ```
 
 ### Using it from a CrewAI agent

@@ -47,6 +47,17 @@ over gRPC, as `db.erase(id, include_sources=False, verify=True)` in the
 Python SDK and as `db.erase(id, { includeSources, verify })` in the
 TypeScript SDK.
 
+To erase everything of one person, Rust has `erase_owner`, by user, by agent or
+by both. Replaced and expired memories go too, and memories that belong to
+everybody stay unless they were made from the erased ones:
+
+```rust,no_run
+use mentedb::{EraseOptions, MenteDb, prelude::UserId};
+# fn run(db: &MenteDb, user: UserId) -> mentedb::prelude::MenteResult<()> {
+let receipt = db.erase_owner(None, Some(user), EraseOptions::default())?;
+# Ok(()) }
+```
+
 ## What is erased
 
 ### The cascade

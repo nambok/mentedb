@@ -175,8 +175,8 @@ pub mod agent_file;
 /// Verified erase: cascade over derived memories, on disk scrub, receipt.
 pub mod erase;
 pub use erase::{
-    EraseOptions, EraseReason, ErasedMemory, ErasureReceipt, ScrubSteps, SessionErasureReceipt,
-    Verification,
+    EraseOptions, EraseReason, ErasedMemory, ErasureReceipt, OwnerErasureReceipt, ScrubSteps,
+    SessionErasureReceipt, Verification,
 };
 
 /// Backend for the client side memory tool: `/memories` file commands mapped
