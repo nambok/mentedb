@@ -377,9 +377,18 @@ impl IndexManager {
         std::fs::create_dir_all(dir)?;
         // Each index is large, so only one is held in memory at a time.
         let (vectors, stamp) = {
-            let vectors = self.hnsw.serialize()?;
-            let written = crate::Written::beside(&dir.join("hnsw.bin"), &[&vectors])?;
-            (written, stamp(&vectors))
+            let vectors = self.hnsw.copy();
+            let mut stamp = [0; 32];
+            let written = crate::Written::beside(&dir.join("hnsw.bin"), |file| {
+                // Buffered in front of the hash too: it is far slower fed a
+                // number at a time.
+                let file = crate::Hashing::new(file);
+                let mut file = std::io::BufWriter::with_capacity(1 << 16, file);
+                vectors.write(&mut file)?;
+                stamp = file.into_inner().map_err(|e| e.into_error())?.finish();
+                Ok(())
+            })?;
+            (written, stamp)
         };
         // Passages first: cut short in between, the two do not match and the
         // next open rebuilds the passages.
@@ -417,11 +426,24 @@ impl IndexManager {
         let hnsw_path = Self::resolve_path(dir, "hnsw");
         let ef_search = HnswConfig::default().ef_search;
         let (hnsw, stamp) = {
-            let vectors = std::fs::read(&hnsw_path)?;
-            (
-                HnswIndex::deserialize(&vectors, ef_search)?,
-                stamp(&vectors),
-            )
+            let file = std::fs::File::open(&hnsw_path)?;
+            let size = file.metadata()?.len();
+            let mut file = std::io::BufReader::with_capacity(1 << 20, crate::Hashing::new(file));
+            match HnswIndex::read_from(&mut file, size, ef_search) {
+                Ok(vectors) => {
+                    // The stamp is of the whole file.
+                    std::io::copy(&mut file, &mut std::io::sink())?;
+                    (vectors, file.into_inner().finish())
+                }
+                // The form before this one was JSON.
+                Err(_) => {
+                    let vectors = std::fs::read(&hnsw_path)?;
+                    (
+                        HnswIndex::deserialize(&vectors, ef_search)?,
+                        stamp(&vectors),
+                    )
+                }
+            }
         };
         let parts = |name: &str| {
             let saved = dir.join(name);

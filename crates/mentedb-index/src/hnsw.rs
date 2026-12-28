@@ -16,6 +16,8 @@ use mentedb_core::MenteError;
 use mentedb_core::error::MenteResult;
 use mentedb_core::types::MemoryId;
 
+use crate::packed::{Packed, Query};
+
 // ---------------------------------------------------------------------------
 // Distance metrics
 // ---------------------------------------------------------------------------
@@ -26,349 +28,6 @@ pub enum DistanceMetric {
     Cosine,
     Euclidean,
     DotProduct,
-}
-
-/// Compute distance between two vectors, dispatching to SIMD when available.
-///
-/// Vectors of different dimensions (an index mid way through an embedder
-/// change) have no meaningful distance, so they are treated as infinitely far
-/// apart and never become neighbours or results of each other.
-fn compute_distance(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
-    if a.len() != b.len() {
-        return f32::MAX;
-    }
-    let distance = match metric {
-        DistanceMetric::Cosine => cosine_distance(a, b),
-        DistanceMetric::Euclidean => euclidean_distance(a, b),
-        DistanceMetric::DotProduct => dot_product_distance(a, b),
-    };
-    // Vectors stored before unusable ones were refused may still hold them.
-    // Not a number would sort anywhere, even first.
-    if distance.is_nan() {
-        f32::MAX
-    } else {
-        distance
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Platform dispatch — picks the best available SIMD at runtime
-// ---------------------------------------------------------------------------
-
-fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            return unsafe { simd_x86::cosine_avx2(a, b) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return unsafe { simd_neon::cosine_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    scalar::cosine_scalar(a, b)
-}
-
-fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            return unsafe { simd_x86::euclidean_avx2(a, b) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return unsafe { simd_neon::euclidean_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    scalar::euclidean_scalar(a, b)
-}
-
-fn dot_product_distance(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            return unsafe { simd_x86::dot_product_avx2(a, b) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return unsafe { simd_neon::dot_product_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    scalar::dot_product_scalar(a, b)
-}
-
-// ---------------------------------------------------------------------------
-// Scalar fallback (4-accumulator loop-unrolled)
-// ---------------------------------------------------------------------------
-
-mod scalar {
-    #[inline]
-    pub fn cosine_scalar(a: &[f32], b: &[f32]) -> f32 {
-        let (mut dot0, mut dot1, mut dot2, mut dot3) = (0.0f32, 0.0, 0.0, 0.0);
-        let (mut na0, mut na1, mut na2, mut na3) = (0.0f32, 0.0, 0.0, 0.0);
-        let (mut nb0, mut nb1, mut nb2, mut nb3) = (0.0f32, 0.0, 0.0, 0.0);
-        let chunks = a.len() / 4;
-        for i in 0..chunks {
-            let base = i * 4;
-            let (a0, a1, a2, a3) = (a[base], a[base + 1], a[base + 2], a[base + 3]);
-            let (b0, b1, b2, b3) = (b[base], b[base + 1], b[base + 2], b[base + 3]);
-            dot0 += a0 * b0;
-            dot1 += a1 * b1;
-            dot2 += a2 * b2;
-            dot3 += a3 * b3;
-            na0 += a0 * a0;
-            na1 += a1 * a1;
-            na2 += a2 * a2;
-            na3 += a3 * a3;
-            nb0 += b0 * b0;
-            nb1 += b1 * b1;
-            nb2 += b2 * b2;
-            nb3 += b3 * b3;
-        }
-        let mut dot = dot0 + dot1 + dot2 + dot3;
-        let mut norm_a = na0 + na1 + na2 + na3;
-        let mut norm_b = nb0 + nb1 + nb2 + nb3;
-        for i in (chunks * 4)..a.len() {
-            dot += a[i] * b[i];
-            norm_a += a[i] * a[i];
-            norm_b += b[i] * b[i];
-        }
-        let denom = (norm_a * norm_b).sqrt();
-        if denom < f32::EPSILON {
-            return 1.0;
-        }
-        1.0 - (dot / denom)
-    }
-
-    #[inline]
-    pub fn euclidean_scalar(a: &[f32], b: &[f32]) -> f32 {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0, 0.0, 0.0);
-        let chunks = a.len() / 4;
-        for i in 0..chunks {
-            let base = i * 4;
-            let d0 = a[base] - b[base];
-            let d1 = a[base + 1] - b[base + 1];
-            let d2 = a[base + 2] - b[base + 2];
-            let d3 = a[base + 3] - b[base + 3];
-            s0 += d0 * d0;
-            s1 += d1 * d1;
-            s2 += d2 * d2;
-            s3 += d3 * d3;
-        }
-        let mut sum = s0 + s1 + s2 + s3;
-        for i in (chunks * 4)..a.len() {
-            let d = a[i] - b[i];
-            sum += d * d;
-        }
-        sum.sqrt()
-    }
-
-    #[inline]
-    pub fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0, 0.0, 0.0);
-        let chunks = a.len() / 4;
-        for i in 0..chunks {
-            let base = i * 4;
-            s0 += a[base] * b[base];
-            s1 += a[base + 1] * b[base + 1];
-            s2 += a[base + 2] * b[base + 2];
-            s3 += a[base + 3] * b[base + 3];
-        }
-        let mut sum = s0 + s1 + s2 + s3;
-        for i in (chunks * 4)..a.len() {
-            sum += a[i] * b[i];
-        }
-        -sum
-    }
-}
-
-// ---------------------------------------------------------------------------
-// x86_64 AVX2 + FMA (8-wide, 256-bit)
-// ---------------------------------------------------------------------------
-
-#[cfg(target_arch = "x86_64")]
-mod simd_x86 {
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    #[inline]
-    unsafe fn hsum256(v: __m256) -> f32 {
-        unsafe {
-            let hi = _mm256_extractf128_ps(v, 1);
-            let lo = _mm256_castps256_ps128(v);
-            let sum128 = _mm_add_ps(hi, lo);
-            let hi64 = _mm_movehl_ps(sum128, sum128);
-            let sum64 = _mm_add_ps(sum128, hi64);
-            let hi32 = _mm_shuffle_ps(sum64, sum64, 0x1);
-            let sum32 = _mm_add_ss(sum64, hi32);
-            _mm_cvtss_f32(sum32)
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn cosine_avx2(a: &[f32], b: &[f32]) -> f32 {
-        unsafe {
-            let n = a.len().min(b.len());
-            let chunks = n / 8;
-            let mut dot = _mm256_setzero_ps();
-            let mut norm_a = _mm256_setzero_ps();
-            let mut norm_b = _mm256_setzero_ps();
-            for i in 0..chunks {
-                let va = _mm256_loadu_ps(a.as_ptr().add(i * 8));
-                let vb = _mm256_loadu_ps(b.as_ptr().add(i * 8));
-                dot = _mm256_fmadd_ps(va, vb, dot);
-                norm_a = _mm256_fmadd_ps(va, va, norm_a);
-                norm_b = _mm256_fmadd_ps(vb, vb, norm_b);
-            }
-            let mut dot_sum = hsum256(dot);
-            let mut na_sum = hsum256(norm_a);
-            let mut nb_sum = hsum256(norm_b);
-            for i in (chunks * 8)..n {
-                let ai = *a.get_unchecked(i);
-                let bi = *b.get_unchecked(i);
-                dot_sum += ai * bi;
-                na_sum += ai * ai;
-                nb_sum += bi * bi;
-            }
-            let denom = (na_sum * nb_sum).sqrt();
-            if denom < f32::EPSILON {
-                1.0
-            } else {
-                1.0 - (dot_sum / denom)
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn euclidean_avx2(a: &[f32], b: &[f32]) -> f32 {
-        unsafe {
-            let n = a.len().min(b.len());
-            let chunks = n / 8;
-            let mut acc = _mm256_setzero_ps();
-            for i in 0..chunks {
-                let va = _mm256_loadu_ps(a.as_ptr().add(i * 8));
-                let vb = _mm256_loadu_ps(b.as_ptr().add(i * 8));
-                let diff = _mm256_sub_ps(va, vb);
-                acc = _mm256_fmadd_ps(diff, diff, acc);
-            }
-            let mut sum = hsum256(acc);
-            for i in (chunks * 8)..n {
-                let d = *a.get_unchecked(i) - *b.get_unchecked(i);
-                sum += d * d;
-            }
-            sum.sqrt()
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_product_avx2(a: &[f32], b: &[f32]) -> f32 {
-        unsafe {
-            let n = a.len().min(b.len());
-            let chunks = n / 8;
-            let mut acc = _mm256_setzero_ps();
-            for i in 0..chunks {
-                let va = _mm256_loadu_ps(a.as_ptr().add(i * 8));
-                let vb = _mm256_loadu_ps(b.as_ptr().add(i * 8));
-                acc = _mm256_fmadd_ps(va, vb, acc);
-            }
-            let mut sum = hsum256(acc);
-            for i in (chunks * 8)..n {
-                sum += *a.get_unchecked(i) * *b.get_unchecked(i);
-            }
-            -sum
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// aarch64 NEON (4-wide, 128-bit) — always available on Apple Silicon / Graviton
-// ---------------------------------------------------------------------------
-
-#[cfg(target_arch = "aarch64")]
-mod simd_neon {
-    use std::arch::aarch64::*;
-
-    #[inline]
-    unsafe fn hsum_f32x4(v: float32x4_t) -> f32 {
-        unsafe {
-            let pair = vpadd_f32(vget_low_f32(v), vget_high_f32(v));
-            vget_lane_f32(vpadd_f32(pair, pair), 0)
-        }
-    }
-
-    pub unsafe fn cosine_neon(a: &[f32], b: &[f32]) -> f32 {
-        unsafe {
-            let n = a.len().min(b.len());
-            let chunks = n / 4;
-            let mut dot = vdupq_n_f32(0.0);
-            let mut norm_a = vdupq_n_f32(0.0);
-            let mut norm_b = vdupq_n_f32(0.0);
-            for i in 0..chunks {
-                let va = vld1q_f32(a.as_ptr().add(i * 4));
-                let vb = vld1q_f32(b.as_ptr().add(i * 4));
-                dot = vfmaq_f32(dot, va, vb);
-                norm_a = vfmaq_f32(norm_a, va, va);
-                norm_b = vfmaq_f32(norm_b, vb, vb);
-            }
-            let mut dot_sum = hsum_f32x4(dot);
-            let mut na_sum = hsum_f32x4(norm_a);
-            let mut nb_sum = hsum_f32x4(norm_b);
-            for i in (chunks * 4)..n {
-                let ai = *a.get_unchecked(i);
-                let bi = *b.get_unchecked(i);
-                dot_sum += ai * bi;
-                na_sum += ai * ai;
-                nb_sum += bi * bi;
-            }
-            let denom = (na_sum * nb_sum).sqrt();
-            if denom < f32::EPSILON {
-                1.0
-            } else {
-                1.0 - (dot_sum / denom)
-            }
-        }
-    }
-
-    pub unsafe fn euclidean_neon(a: &[f32], b: &[f32]) -> f32 {
-        unsafe {
-            let n = a.len().min(b.len());
-            let chunks = n / 4;
-            let mut acc = vdupq_n_f32(0.0);
-            for i in 0..chunks {
-                let va = vld1q_f32(a.as_ptr().add(i * 4));
-                let vb = vld1q_f32(b.as_ptr().add(i * 4));
-                let diff = vsubq_f32(va, vb);
-                acc = vfmaq_f32(acc, diff, diff);
-            }
-            let mut sum = hsum_f32x4(acc);
-            for i in (chunks * 4)..n {
-                let d = *a.get_unchecked(i) - *b.get_unchecked(i);
-                sum += d * d;
-            }
-            sum.sqrt()
-        }
-    }
-
-    pub unsafe fn dot_product_neon(a: &[f32], b: &[f32]) -> f32 {
-        unsafe {
-            let n = a.len().min(b.len());
-            let chunks = n / 4;
-            let mut acc = vdupq_n_f32(0.0);
-            for i in 0..chunks {
-                let va = vld1q_f32(a.as_ptr().add(i * 4));
-                let vb = vld1q_f32(b.as_ptr().add(i * 4));
-                acc = vfmaq_f32(acc, va, vb);
-            }
-            let mut sum = hsum_f32x4(acc);
-            for i in (chunks * 4)..n {
-                sum += *a.get_unchecked(i) * *b.get_unchecked(i);
-            }
-            -sum
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +62,7 @@ impl Ord for Candidate {
 #[derive(Clone, Serialize, Deserialize)]
 struct HnswNode {
     id: MemoryId,
-    vector: Vec<f32>,
+    vector: Packed,
     /// Connections per layer. Layer 0 may have up to M*2 neighbours.
     layers: Vec<Vec<usize>>,
 }
@@ -551,7 +210,7 @@ impl HnswIndex {
         if let Some(&idx) = inner.id_to_idx.get(&id)
             && !inner.deleted.contains(&idx)
         {
-            if inner.nodes[idx].vector == vector {
+            if inner.nodes[idx].vector == Packed::new(vector) {
                 return;
             }
             inner.deleted.insert(idx);
@@ -573,7 +232,7 @@ impl HnswIndex {
 
         inner.nodes.push(HnswNode {
             id,
-            vector: vector.to_vec(),
+            vector: Packed::new(vector),
             layers,
         });
         inner.in_degree.push(vec![0; node_level + 1]);
@@ -638,7 +297,7 @@ impl HnswIndex {
 
         // Greedily descend from start_level to node_level+1
         let mut current_ep = start_idx;
-        let query = &inner.nodes[node_idx].vector.clone();
+        let query = &Query::new(vector);
 
         for level in (node_level + 1..=start_level).rev() {
             current_ep = greedy_closest(
@@ -704,6 +363,8 @@ impl HnswIndex {
     /// Search for the k nearest neighbours to the query vector.
     /// Returns `(MemoryId, distance)` pairs sorted by ascending distance.
     pub fn search(&self, query: &[f32], k: usize) -> Vec<(MemoryId, f32)> {
+        let whole = query;
+        let query = &Query::new(query);
         let inner = self.inner.read();
 
         let ep = match inner.entry_point {
@@ -723,7 +384,7 @@ impl HnswIndex {
                 .iter()
                 .enumerate()
                 .filter(|(i, n)| n.vector.len() == query.len() && !inner.deleted.contains(i))
-                .map(|(_, n)| (n.id, compute_distance(query, &n.vector, metric)))
+                .map(|(_, n)| (n.id, query.distance(&n.vector, metric)))
                 .collect();
             results.sort_unstable_by(|a, b| {
                 a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
@@ -733,7 +394,7 @@ impl HnswIndex {
         }
 
         drop(inner);
-        self.search_where(query, k, usize::MAX, |_| true)
+        self.search_where(whole, k, usize::MAX, |_| true)
             .unwrap_or_default()
     }
 
@@ -748,6 +409,7 @@ impl HnswIndex {
         budget: usize,
         accept: impl Fn(MemoryId) -> bool,
     ) -> Option<Vec<(MemoryId, f32)>> {
+        let query = &Query::new(query);
         let inner = self.inner.read();
         let Some(ep) = inner.entry_point else {
             return Some(Vec::new());
@@ -818,6 +480,7 @@ impl HnswIndex {
             return Vec::new();
         }
 
+        let query = &Query::new(query);
         let inner = self.inner.read();
         let metric = inner.metric;
 
@@ -831,7 +494,7 @@ impl HnswIndex {
                 if node.vector.len() != query.len() {
                     return None;
                 }
-                let dist = compute_distance(query, &node.vector, metric);
+                let dist = query.distance(&node.vector, metric);
                 Some((*id, dist))
             })
             .collect();
@@ -849,15 +512,16 @@ impl HnswIndex {
         query: &[f32],
         ids: &[MemoryId],
     ) -> std::collections::HashMap<MemoryId, f32> {
+        let query = &Query::new(query);
         let inner = self.inner.read();
         ids.iter()
             .filter_map(|id| {
                 let idx = inner.id_to_idx.get(id)?;
                 let vector = &inner.nodes[*idx].vector;
-                if inner.deleted.contains(idx) || query.is_empty() || vector.len() != query.len() {
+                if inner.deleted.contains(idx) || query.len() == 0 || vector.len() != query.len() {
                     return None;
                 }
-                Some((*id, 1.0 - cosine_distance(query, vector)))
+                Some((*id, 1.0 - query.distance(vector, DistanceMetric::Cosine)))
             })
             .collect()
     }
@@ -934,7 +598,7 @@ impl HnswIndex {
             let replacement = neighbour_mean(&inner.nodes, &inner.deleted, idx, id, erasing);
             inner.deleted.insert(idx);
             let node = &mut inner.nodes[idx];
-            node.vector = replacement;
+            node.vector = Packed::new(&replacement);
             node.id = MemoryId::nil();
         }
         inner.id_to_idx.remove(&id);
@@ -958,7 +622,7 @@ impl HnswIndex {
         for &(id, idx) in &held {
             let replacement = neighbour_mean(&inner.nodes, &inner.deleted, idx, id, erasing);
             let node = &mut inner.nodes[idx];
-            node.vector = replacement;
+            node.vector = Packed::new(&replacement);
             node.id = MemoryId::nil();
         }
         held.len()
@@ -997,6 +661,43 @@ impl HnswIndex {
         bincode::serialize(&*inner).map_err(|e| MenteError::Serialization(e.to_string()))
     }
 
+    /// A copy to write to a file, taken in a moment, so that nobody waits for
+    /// the disk. It is small beside the file, where vectors take four times
+    /// the room.
+    pub(crate) fn copy(&self) -> HnswCopy {
+        let inner = self.inner.read();
+        HnswCopy(HnswInner {
+            nodes: inner.nodes.clone(),
+            id_to_idx: inner.id_to_idx.clone(),
+            deleted: inner.deleted.clone(),
+            entry_point: inner.entry_point,
+            max_level: inner.max_level,
+            m: inner.m,
+            m_max0: inner.m_max0,
+            ef_construction: inner.ef_construction,
+            level_mult: inner.level_mult,
+            metric: inner.metric,
+            keep_pruned_connections: inner.keep_pruned_connections,
+            in_degree: Vec::new(),
+            level_rng: StdRng::seed_from_u64(0),
+        })
+    }
+
+    /// Read what [`Self::serialize`] wrote, a piece at a time, from a file
+    /// with `left` bytes to go.
+    pub(crate) fn read_from(
+        file: &mut impl std::io::Read,
+        left: u64,
+        ef_search: usize,
+    ) -> MenteResult<Self> {
+        let mut inner: HnswInner = crate::read_bincode(file, left)?;
+        inner.rebuild_in_degree();
+        Ok(Self {
+            ef_search,
+            inner: RwLock::new(inner),
+        })
+    }
+
     /// Deserialize an index from bytes (bincode, with JSON fallback for migration).
     pub fn deserialize(data: &[u8], ef_search: usize) -> MenteResult<Self> {
         let mut inner: HnswInner = bincode::deserialize(data)
@@ -1011,15 +712,28 @@ impl HnswIndex {
 
     /// Save the index to a binary file.
     pub fn save(&self, path: &std::path::Path) -> MenteResult<()> {
-        let data = self.serialize()?;
-        crate::write_atomic(path, &data)?;
-        Ok(())
+        let copy = self.copy();
+        crate::Written::beside(path, |file| copy.write(file))?.put()
     }
 
     /// Load the index from a file (bincode or JSON).
     pub fn load(path: &std::path::Path, ef_search: usize) -> MenteResult<Self> {
         let data = std::fs::read(path)?;
         Self::deserialize(&data, ef_search)
+    }
+}
+
+/// See [`HnswIndex::copy`].
+pub(crate) struct HnswCopy(HnswInner);
+
+impl HnswCopy {
+    pub(crate) fn write(&self, file: &mut dyn std::io::Write) -> MenteResult<()> {
+        bincode::serialize_into(file, &self.0).map_err(|e| MenteError::Serialization(e.to_string()))
+    }
+
+    /// Bytes [`Self::write`] writes.
+    pub(crate) fn size(&self) -> MenteResult<u64> {
+        bincode::serialized_size(&self.0).map_err(|e| MenteError::Serialization(e.to_string()))
     }
 }
 
@@ -1073,7 +787,7 @@ fn neighbour_mean(
             {
                 continue;
             }
-            for (s, v) in sum.iter_mut().zip(&nodes[n].vector) {
+            for (s, v) in sum.iter_mut().zip(nodes[n].vector.as_query()) {
                 *s += v;
             }
             used.push(n);
@@ -1082,9 +796,9 @@ fn neighbour_mean(
             return None;
         }
         let mean: Vec<f32> = sum.into_iter().map(|s| s / used.len() as f32).collect();
-        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
-        let is_copy = used.iter().any(|&n| bits(&nodes[n].vector) == bits(&mean))
-            || bits(&nodes[idx].vector) == bits(&mean);
+        // As it will be held: rounding can turn a mean into a copy.
+        let held = Packed::new(&mean);
+        let is_copy = used.iter().any(|&n| nodes[n].vector == held) || nodes[idx].vector == held;
         Some(if is_copy { vec![0f32; dim] } else { mean })
     };
     let layers = &nodes[idx].layers;
@@ -1109,11 +823,11 @@ fn greedy_closest(
     nodes: &[HnswNode],
     deleted: &HashSet<usize>,
     mut current: usize,
-    query: &[f32],
+    query: &Query,
     level: usize,
     metric: DistanceMetric,
 ) -> usize {
-    let mut best_dist = compute_distance(&nodes[current].vector, query, metric);
+    let mut best_dist = query.distance(&nodes[current].vector, metric);
     loop {
         let mut changed = false;
         if level < nodes[current].layers.len() {
@@ -1124,7 +838,7 @@ fn greedy_closest(
                 if level >= nodes[neighbour].layers.len() {
                     continue;
                 }
-                let d = compute_distance(&nodes[neighbour].vector, query, metric);
+                let d = query.distance(&nodes[neighbour].vector, metric);
                 if d < best_dist {
                     best_dist = d;
                     current = neighbour;
@@ -1146,14 +860,14 @@ fn greedy_closest(
 fn search_layer(
     nodes: &[HnswNode],
     entry: usize,
-    query: &[f32],
+    query: &Query,
     ef: usize,
     level: usize,
     metric: DistanceMetric,
     budget: usize,
     accept: impl Fn(usize) -> bool,
 ) -> Option<Vec<Candidate>> {
-    let entry_dist = compute_distance(&nodes[entry].vector, query, metric);
+    let entry_dist = query.distance(&nodes[entry].vector, metric);
     let entry_cand = Candidate {
         dist: entry_dist,
         idx: entry,
@@ -1189,7 +903,7 @@ fn search_layer(
                     continue;
                 }
 
-                let d = compute_distance(&nodes[neighbour].vector, query, metric);
+                let d = query.distance(&nodes[neighbour].vector, metric);
                 let worst_result = results.peek().map(|c| c.dist).unwrap_or(f32::MAX);
 
                 if d < worst_result || results.len() < ef {
@@ -1239,9 +953,11 @@ fn select_neighbours(
         if selected.len() >= max_count {
             break;
         }
-        let diverse = selected.iter().all(|s| {
-            compute_distance(&nodes[cand.idx].vector, &nodes[s.idx].vector, metric) > cand.dist
-        });
+        let vector = nodes[cand.idx].vector.as_query();
+        let from = Query::new(&vector);
+        let diverse = selected
+            .iter()
+            .all(|s| from.distance(&nodes[s.idx].vector, metric) > cand.dist);
         if diverse {
             selected.push(cand);
         } else {
@@ -1277,11 +993,12 @@ fn select_neighbours(
 fn shrink_links(inner: &mut HnswInner, node: usize, level: usize, max_conn: usize, added: usize) {
     let metric = inner.metric;
     let nodes = &inner.nodes;
-    let base = &nodes[node].vector;
+    let base = nodes[node].vector.as_query();
+    let base = Query::new(&base);
     let mut scored: Vec<Candidate> = nodes[node].layers[level]
         .iter()
         .map(|&ni| Candidate {
-            dist: compute_distance(base, &nodes[ni].vector, metric),
+            dist: base.distance(&nodes[ni].vector, metric),
             idx: ni,
         })
         .collect();
@@ -1297,13 +1014,13 @@ fn shrink_links(inner: &mut HnswInner, node: usize, level: usize, max_conn: usiz
 
     if inner.keep_pruned_connections {
         if let Some(pos) = scored.iter().position(|c| c.idx == added) {
-            let added_vec = &nodes[added].vector;
+            let added_vec = nodes[added].vector.as_query();
+            let from_added = Query::new(&added_vec);
             for far in scored[pos + 1..].iter().rev() {
                 if drop.len() == excess {
                     break;
                 }
-                if droppable(far)
-                    && compute_distance(&nodes[far.idx].vector, added_vec, metric) < far.dist
+                if droppable(far) && from_added.distance(&nodes[far.idx].vector, metric) < far.dist
                 {
                     drop.push(far.idx);
                 }
@@ -1312,7 +1029,7 @@ fn shrink_links(inner: &mut HnswInner, node: usize, level: usize, max_conn: usiz
             if drop.len() < excess
                 && droppable(added_cand)
                 && scored[..pos].iter().any(|near| {
-                    compute_distance(added_vec, &nodes[near.idx].vector, metric) < added_cand.dist
+                    from_added.distance(&nodes[near.idx].vector, metric) < added_cand.dist
                 })
             {
                 drop.push(added);
@@ -1597,7 +1314,10 @@ mod tests {
             DistanceMetric::Euclidean,
             DistanceMetric::DotProduct,
         ] {
-            assert_eq!(compute_distance(&[1.0; 4], &[1.0; 8], metric), f32::MAX);
+            assert_eq!(
+                Query::new(&[1.0; 4]).distance(&Packed::new(&[1.0; 8]), metric),
+                f32::MAX
+            );
         }
     }
 
@@ -1806,7 +1526,12 @@ mod tests {
         for q in queries {
             let mut exact: Vec<(MemoryId, f32)> = live
                 .iter()
-                .map(|(id, v)| (*id, compute_distance(q, v, DistanceMetric::Cosine)))
+                .map(|(id, v)| {
+                    (
+                        *id,
+                        Query::new(q).distance(&Packed::new(v), DistanceMetric::Cosine),
+                    )
+                })
                 .collect();
             exact.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             let truth: HashSet<MemoryId> = exact.iter().take(k).map(|(id, _)| *id).collect();
@@ -1902,7 +1627,7 @@ mod tests {
         // Only one neighbour counts, so the tombstone is zeroed, not a copy.
         let inner = idx.inner.read();
         let tomb = inner.nodes.iter().find(|n| n.id.is_nil()).unwrap();
-        assert!(tomb.vector.iter().all(|x| *x == 0.0));
+        assert!(tomb.vector.as_query().iter().all(|x| *x == 0.0));
         drop(inner);
 
         // Two identical survivors have a mean equal to both: also a copy.
@@ -1915,7 +1640,7 @@ mod tests {
         idx.erase(x);
         let inner = idx.inner.read();
         let tomb = inner.nodes.iter().find(|n| n.id.is_nil()).unwrap();
-        assert!(tomb.vector.iter().all(|v| *v == 0.0));
+        assert!(tomb.vector.as_query().iter().all(|v| *v == 0.0));
     }
 
     #[test]
@@ -2044,7 +1769,7 @@ mod tests {
             for id in &removed {
                 let idx = inner.id_to_idx[id];
                 inner.deleted.insert(idx);
-                inner.nodes[idx].vector = vec![0.0; dim];
+                inner.nodes[idx].vector = Packed::new(&vec![0.0; dim]);
             }
         }
         let recall_zeroed = recall_at(&zeroed, &live, &queries, k);
