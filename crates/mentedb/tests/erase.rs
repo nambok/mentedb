@@ -879,3 +879,29 @@ fn receipt_carries_hashes_and_steps_never_content() {
     let r = db.erase(short, EraseOptions::default()).unwrap();
     assert_eq!(r.verification.unwrap().content_not_checked, vec![short]);
 }
+
+#[test]
+fn writers_are_let_in_once_the_memories_are_gone_and_before_the_files_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, gone, _, _, kept) = seeded(dir.path());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, path) = (calls.clone(), dir.path().to_path_buf());
+    let receipt = db
+        .erase(
+            gone,
+            EraseOptions {
+                on_removed: Some(mentedb::OnRemoved::new(move || {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // Nothing that is still named holds it, and a crash from
+                    // here on leaves nothing to finish.
+                    assert!(files_with(&path, GONE.as_bytes()).is_empty());
+                    assert!(!path.join("erase.pending").exists());
+                })),
+                ..EraseOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(!receipt.verification.unwrap().residual_found);
+    assert_eq!(db.get_memory(kept[0]).unwrap().content, KEPT[0]);
+}
