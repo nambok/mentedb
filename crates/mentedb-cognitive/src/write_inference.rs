@@ -385,6 +385,7 @@ impl WriteInferenceEngine {
             if !keeps_turns
                 && existing.content == new_memory.content
                 && existing.same_origin(new_memory)
+                && !new_memory.only_pauses(existing)
                 && sim > self.config.obsolete_threshold
                 && new_memory.created_at > existing.created_at
             {
