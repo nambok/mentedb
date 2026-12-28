@@ -107,6 +107,11 @@ fn other_users_memory_never_leaks_into_a_turn() {
     };
     let bob_result = db.process_turn(&input, &mut delta).unwrap();
     let leaked = result_text(&bob_result);
+    // An empty answer would leak nothing either: what he may see is there.
+    assert!(
+        leaked.contains(GLOBAL_NOTE),
+        "bob must see what is shared:\n{leaked}"
+    );
 
     assert!(
         !leaked.contains("ALICE_SECRET") && !leaked.contains("falcon9"),
@@ -159,7 +164,7 @@ fn scoped_recall_excludes_other_users_even_as_top_match() {
     let (db, _dir) = open_db();
     let bob = AgentId::new();
     let secret = store_owned(&db, AgentId::new(), ALICE_SECRET);
-    store_owned(&db, bob, "bob's unrelated note about lunch plans");
+    let own = store_owned(&db, bob, "bob's unrelated note about lunch plans");
 
     let hits = db
         .recall_hybrid_scoped_at_mode(
@@ -179,6 +184,10 @@ fn scoped_recall_excludes_other_users_even_as_top_match() {
     assert!(
         !ids.contains(&secret),
         "SECURITY: another user's private memory must never appear, even as the top match"
+    );
+    assert!(
+        ids.contains(&own),
+        "bob's own memory must still be there: {ids:?}"
     );
 }
 

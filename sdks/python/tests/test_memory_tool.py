@@ -68,6 +68,8 @@ def test_a_redirect_does_not_get_the_key():
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            # Unread, the body would reset the connection now and then.
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
             seen.append(("first", self.headers.get("Authorization")))
             self.send_response(302)
             self.send_header("Location", "/elsewhere")

@@ -61,7 +61,8 @@ class MenteDBCrewMemory:
 
     def get_context(self, task_description: str, token_budget: int = 2000) -> str:
         """Get assembled context for a task using MQL recall."""
+        task = task_description.replace("\\", "\\\\").replace('"', '\\"')
         result = self._db.recall(
-            f"RECALL memories WHERE content ~> \"{task_description}\" LIMIT 10"
+            f'RECALL memories WHERE content ~> "{task}" LIMIT 10'
         )
         return result.text if result else ""

@@ -231,96 +231,77 @@ pub fn validate_condition(c: &Condition) -> MenteResult<()> {
     }
 }
 
-/// Check one filter on the owner and score fields:
+/// Check that a filter means something, so that one that does not is an error
+/// and never a filter that everything passes:
 ///
+/// - `type`, `session` and `source` compare a name with `=`, `!=` or `IN`.
+/// - `tag` and `content` compare a text, also with `CONTAINS`, and `content`
+///   by meaning with `~>`.
 /// - `agent` and `space` compare an id (a UUID, quoted or bare) with `=`,
 ///   `!=`, or `IN [...]`.
-/// - `salience` and `confidence` compare a number with `=`, `!=`, `<`, `<=`,
-///   `>`, `>=`, or `IN [...]`. At execution `salience` is the memory's current
-///   decayed salience, not the stored base; `confidence` is the stored value.
-///
-/// Other fields keep their existing handling.
+/// - `salience`, `confidence`, `created` and `accessed` compare a number with
+///   `=`, `!=`, `<`, `<=`, `>`, `>=`, or `IN [...]`. At execution `salience`
+///   is the memory's current decayed salience, not the stored base;
+///   `confidence` is the stored value. `AS OF` takes a time.
 pub fn validate_filter(f: &Filter) -> MenteResult<()> {
-    if let Field::Session | Field::Source = f.field {
-        return validate_name_filter(f);
-    }
-    let (name, id_field) = match f.field {
-        Field::Agent => ("agent", true),
-        Field::Space => ("space", true),
-        Field::Salience => ("salience", false),
-        Field::Confidence => ("confidence", false),
-        _ => return Ok(()),
+    use Operator::*;
+    let same: &[Operator] = &[Eq, Neq, In];
+    let number: &[Operator] = &[Eq, Neq, Lt, Lte, Gt, Gte, In];
+    let is_text = |v: &Value| matches!(v, Value::Text(_));
+    let is_id = |v: &Value| matches!(v, Value::Uuid(_));
+    let is_number = |v: &Value| matches!(v, Value::Number(_) | Value::Integer(_));
+    type Fits<'a> = &'a dyn Fn(&Value) -> bool;
+    let (name, ops, expected, fits): (&str, &[Operator], &str, Fits) = match f.field {
+        Field::Type => ("type", same, "a memory type", &|v| {
+            matches!(v, Value::MemoryType(_))
+        }),
+        Field::Tag => ("tag", &[Eq, Neq, In, Contains], "a text", &is_text),
+        Field::Content => (
+            "content",
+            &[Eq, Neq, In, Contains, SimilarTo],
+            "a text",
+            &is_text,
+        ),
+        Field::Session => ("session", same, "a name", &is_text),
+        Field::Source => ("source", same, "a name", &is_text),
+        Field::Agent => ("agent", same, "a UUID", &is_id),
+        Field::Space => ("space", same, "a UUID", &is_id),
+        Field::Salience => ("salience", number, "a number", &is_number),
+        Field::Confidence => ("confidence", number, "a number", &is_number),
+        Field::Created => ("created", number, "a time in microseconds", &is_number),
+        Field::Accessed => ("accessed", number, "a time in microseconds", &is_number),
+        Field::ValidAt => ("AS OF", &[Eq], "a time", &is_number),
     };
-    let op_ok = if id_field {
-        matches!(f.op, Operator::Eq | Operator::Neq | Operator::In)
-    } else {
-        matches!(
-            f.op,
-            Operator::Eq
-                | Operator::Neq
-                | Operator::Lt
-                | Operator::Lte
-                | Operator::Gt
-                | Operator::Gte
-                | Operator::In
-        )
-    };
-    if !op_ok {
-        let allowed = if id_field {
-            "=, != or IN"
-        } else {
-            "=, !=, <, <=, >, >= or IN"
-        };
+    if !ops.contains(&f.op) {
+        let allowed: Vec<&str> = ops
+            .iter()
+            .map(|op| match op {
+                Eq => "=",
+                Neq => "!=",
+                Lt => "<",
+                Lte => "<=",
+                Gt => ">",
+                Gte => ">=",
+                In => "IN",
+                Contains => "CONTAINS",
+                SimilarTo => "~>",
+            })
+            .collect();
         return Err(MenteError::Query(format!(
-            "{name} supports only {allowed}, found {:?}",
+            "{name} supports only {}, found {:?}",
+            allowed.join(", "),
             f.op
         )));
     }
-    let value_ok = |v: &Value| {
-        if id_field {
-            matches!(v, Value::Uuid(_))
-        } else {
-            matches!(v, Value::Number(_) | Value::Integer(_))
-        }
-    };
     let ok = match &f.value {
-        Value::List(items) => f.op == Operator::In && items.iter().all(value_ok),
-        v => f.op != Operator::In && value_ok(v),
+        Value::List(items) => f.op == In && items.iter().all(fits),
+        v => f.op != In && fits(v),
     };
     if ok {
         Ok(())
     } else {
-        let expected = if id_field { "a UUID" } else { "a number" };
         Err(MenteError::Query(format!(
             "{name} must be compared with {expected}, found {:?}",
-            f.value
-        )))
-    }
-}
-
-/// `session` and `source` compare a name with `=`, `!=` or `IN [...]`.
-fn validate_name_filter(f: &Filter) -> MenteResult<()> {
-    let name = if f.field == Field::Session {
-        "session"
-    } else {
-        "source"
-    };
-    if !matches!(f.op, Operator::Eq | Operator::Neq | Operator::In) {
-        return Err(MenteError::Query(format!(
-            "{name} supports only =, != or IN, found {:?}",
-            f.op
-        )));
-    }
-    let text = |v: &Value| matches!(v, Value::Text(_));
-    let ok = match &f.value {
-        Value::List(items) => f.op == Operator::In && items.iter().all(text),
-        v => f.op != Operator::In && text(v),
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(MenteError::Query(format!(
-            "{name} must be compared with a name, found {:?}",
             f.value
         )))
     }

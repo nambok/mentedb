@@ -42,7 +42,7 @@ graph TD
     end
 
     subgraph Retrieval["Retrieval"]
-        HYB["Hybrid Fusion<br/>BM25 + vector, RRF<br/>+ project scope weight"]
+        HYB["Hybrid Fusion<br/>BM25 + vector, by score<br/>+ project scope weight"]
         RERANK["Optional Reranker<br/>pluggable second pass"]
         MMR["Optional MMR<br/>diversity selection"]
     end
@@ -572,8 +572,7 @@ attention) holds supporting context. The closing zone reinforces key points.
 **Delta Tracker** (`delta.rs`):
 Tracks which memories were served in the previous turn. On the next turn,
 `compute_delta` identifies added, removed, and unchanged memories. Only
-changes are serialized, saving 40 to 60 percent of tokens in multi-turn
-conversations where context evolves slowly.
+changes are serialized.
 
 **Serializers** (`serializer.rs`):
 Three output formats:
@@ -719,20 +718,15 @@ valid and recallable, linked from the summary by `Derived` edges. Only memories
 with the same scope tags are merged.
 
 **Memory Compressor** (`compression.rs`):
-Extracts key sentences (those containing signal words like "decided",
-"uses", "prefers") and drops filler. Reports a compression ratio.
-
-**Fact Extractor** (`extraction.rs`):
-Pattern based extraction of subject/predicate/object triples from memory
-content. Recognizes patterns like "X uses Y", "X prefers Y", "X switched
-to Y". Extracted facts support contradiction detection and knowledge
-graph construction.
+Keeps the sentences that are at least as close to the memory's embedding as its
+sentences are on average, and drops the rest. Reports a compression ratio.
 
 **Forget Engine** (`forget.rs`):
-GDPR compliant deletion. Given a `ForgetRequest` (by agent, by space,
-or by specific memory IDs), plans the complete removal of memories,
-their edges, and extracted facts. Generates an audit log entry documenting
-what was deleted and why.
+Given a `ForgetRequest` (by agent, by space, or by specific memory IDs), picks
+the memories to forget with their edges, and returns a line that says how many.
+It keeps no log and does not touch the files. To remove somebody's data for
+good, with a check of the files and a receipt, use `erase` (see
+[Forgetting](FORGETTING.md)).
 
 ### mentedb-server
 
@@ -864,8 +858,7 @@ MenteDb::store(node)
   +---> StorageEngine::store_memory(node)
   |       |
   |       +---> WAL::append(PageWrite, page_id, serialized_json)
-  |       +---> PageManager::allocate_page()
-  |       +---> BufferPool::update_page(page_id, page)
+  |       +---> record written to the memory map
   |
   +---> IndexManager::index_memory(node)
   |       |
@@ -1054,9 +1047,8 @@ interference, where old memories interfere with new learning.
 
 Based on trajectory predictions, the speculative cache pre-builds context
 windows for anticipated queries. If the prediction hits (Jaccard keyword
-overlap above the threshold), the pre-assembled context is served
-immediately, skipping the search/score/assemble pipeline entirely. Cache
-misses fall back to the normal path.
+overlap above the threshold), the memories found ahead of time join the
+candidates of the search, which runs either way.
 
 ## Configuration
 
@@ -1126,8 +1118,7 @@ fine-grained locking. The server holds one `Arc<MenteDb>` per open database (no 
 
 | Component | Lock Type | Scope |
 |-----------|-----------|-------|
-| `StorageEngine` | `parking_lot::Mutex` on PageManager + WAL | Per-operation |
-| `BufferPool` | `parking_lot::Mutex` on inner state | Page fetch/evict |
+| `StorageEngine` | `parking_lot::RwLock` on its state | Per-operation |
 | `GraphManager` | `parking_lot::RwLock` on CsrGraph | Read: traversal/search, Write: add/remove |
 | `IndexManager` | `parking_lot::RwLock` per index (5 indexes) | Read: search, Write: insert/remove |
 | `page_map` | `parking_lot::RwLock` on HashMap | Read: lookups, Write: store/forget |

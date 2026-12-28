@@ -17,7 +17,7 @@ use mentedb_cognitive::trajectory::TrajectoryTracker;
 use mentedb_core::MemoryNode;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::{MenteError, MenteResult};
-use mentedb_core::types::MemoryId;
+use mentedb_core::types::{AgentId, MemoryId, UserId};
 use mentedb_storage::legacy::{
     LEGACY_KEPT_SUFFIX, LEGACY_MAP_FILE, LEGACY_PAGE_FILE, LEGACY_WAL_FILE,
 };
@@ -213,6 +213,31 @@ pub struct SessionErasureReceipt {
     pub verification: Option<Verification>,
 }
 
+/// What [`MenteDb::erase_owner`] removed: one erase over every memory of an
+/// owner, with one scrub and one verification. Hashes and ids, never content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerErasureReceipt {
+    /// The agent whose memories were erased; None for any agent.
+    pub agent_id: Option<AgentId>,
+    /// The user whose memories were erased; None for any user.
+    pub user_id: Option<UserId>,
+    /// The owner's memories (each erased with reason `requested`).
+    pub requested: Vec<MemoryId>,
+    /// Every erased memory: the owner's own and everything derived from them.
+    pub erased: Vec<ErasedMemory>,
+    /// Sources of the owner's memories that belong to somebody else and were
+    /// kept (erase with `include_sources` to remove them).
+    pub ancestors_kept: Vec<MemoryId>,
+    /// User profiles of the erased memories' owners to review or rebuild.
+    pub profiles_to_review: Vec<MemoryId>,
+    /// When the erase finished, microseconds since the Unix epoch.
+    pub erased_at_us: u64,
+    pub steps: ScrubSteps,
+    /// Present when the erase ran with `verify` and found something to
+    /// erase.
+    pub verification: Option<Verification>,
+}
+
 /// What one erase run did, before it is shaped into a receipt.
 struct ErasedSet {
     erased: Vec<ErasedMemory>,
@@ -364,6 +389,66 @@ impl MenteDb {
             "session erase complete"
         );
         Ok(receipt)
+    }
+
+    /// Erase every memory of an owner, replaced and expired ones too, and
+    /// everything derived from them, in one erase with one receipt. Name a
+    /// user, an agent, or both: with both, only what that user has with that
+    /// agent. Memories shared by everybody stay, unless they were derived
+    /// from the owner's.
+    ///
+    /// An owner with no memories returns an empty receipt and changes
+    /// nothing. Naming neither is an error: that would be the whole database.
+    /// `max_cascade` counts the owner's own memories too.
+    pub fn erase_owner(
+        &self,
+        agent_id: Option<AgentId>,
+        user_id: Option<UserId>,
+        opts: EraseOptions,
+    ) -> MenteResult<OwnerErasureReceipt> {
+        let _one_at_a_time = self.erase_serial.lock();
+        let mut requested = match (user_id, agent_id) {
+            (Some(user), agent) => {
+                let mut ids = self.memory_ids_for_user(user);
+                if let Some(agent) = agent {
+                    let theirs: HashSet<MemoryId> =
+                        self.memory_ids_for_agent(agent).into_iter().collect();
+                    ids.retain(|id| theirs.contains(id));
+                }
+                ids
+            }
+            (None, Some(agent)) => self.memory_ids_for_agent(agent),
+            (None, None) => {
+                return Err(MenteError::Query(
+                    "name the user or the agent whose memories to erase".into(),
+                ));
+            }
+        };
+        requested.retain(|id| self.page_of(*id).is_some());
+        requested.sort_unstable();
+        info!(memories = requested.len(), "erasing an owner");
+        let done = if requested.is_empty() {
+            ErasedSet {
+                erased: Vec::new(),
+                ancestors_kept: Vec::new(),
+                profiles_to_review: Vec::new(),
+                steps: ScrubSteps::default(),
+                verification: None,
+            }
+        } else {
+            self.erase_roots(&requested, "an owner", &opts)?
+        };
+        Ok(OwnerErasureReceipt {
+            agent_id,
+            user_id,
+            requested,
+            erased: done.erased,
+            ancestors_kept: done.ancestors_kept,
+            profiles_to_review: done.profiles_to_review,
+            erased_at_us: now_us(),
+            steps: done.steps,
+            verification: done.verification,
+        })
     }
 
     /// The erase itself, for one or more requested memories that all exist.

@@ -87,7 +87,7 @@ fn test_forget_end_to_end() {
 #[test]
 fn test_consolidate_end_to_end() {
     let plan =
-        Mql::parse(r#"CONSOLIDATE WHERE type = episodic AND accessed < "2024-01-01""#).unwrap();
+        Mql::parse(r#"CONSOLIDATE WHERE type = episodic AND accessed < 1704067200000000"#).unwrap();
     match plan {
         QueryPlan::Consolidate { filters } => {
             assert_eq!(filters.len(), 2);

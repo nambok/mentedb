@@ -264,7 +264,7 @@ impl MenteDb {
     }
 
     /// The k memories among `candidates` (every memory when None) that
-    /// satisfy the WHERE clause, ordered by decayed salience at `now`
+    /// satisfy the WHERE clause and were true at `at`, ordered by decayed salience at `now`
     /// descending, ties by page ascending: exactly what loading every
     /// candidate, filtering, stable sorting by decayed salience and
     /// truncating to k returns.
@@ -282,7 +282,7 @@ impl MenteDb {
         filters: &[Filter],
         condition: Option<&Condition>,
         k: usize,
-        now: u64,
+        (at, now): (u64, u64),
         newest_ties: bool,
     ) -> Option<Vec<ScoredMemory>> {
         if k == 0 {
@@ -318,7 +318,7 @@ impl MenteDb {
             let Some(memory) = self.load_caching_bound(id, page) else {
                 continue;
             };
-            if !self.consider(&mut top, memory, page, filters, condition, now) {
+            if !self.consider(&mut top, memory, page, filters, condition, (at, now)) {
                 return None;
             }
         }
@@ -334,7 +334,7 @@ impl MenteDb {
             let Ok(memory) = self.storage.load_memory(next.page) else {
                 continue;
             };
-            if !self.consider(&mut top, memory, next.page, filters, condition, now) {
+            if !self.consider(&mut top, memory, next.page, filters, condition, (at, now)) {
                 return None;
             }
         }
@@ -350,13 +350,13 @@ impl MenteDb {
         page: PageId,
         filters: &[Filter],
         condition: Option<&Condition>,
-        now: u64,
+        (at, now): (u64, u64),
     ) -> bool {
         let keep = match condition {
             Some(cond) => self.condition_matches(cond, &memory, now),
             None => filters.iter().all(|f| self.filter_matches(f, &memory, now)),
         };
-        if !keep {
+        if !keep || !self.true_at(&memory, at, now) {
             return true;
         }
         let eff = self.decayed_salience_at(&memory, now);

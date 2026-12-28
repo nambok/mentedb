@@ -236,14 +236,16 @@ class MenteDB:
                              agent_id: str | None = None,
                              query_embedding: list[float] | None = None,
                              report: bool = False,
-                             exclude_ids: list[str] | None = None) -> list[dict] | dict:
+                             exclude_ids: list[str] | None = None,
+                             user_id: str | None = None) -> list[dict] | dict:
         """Injection ready context for a turn: relevance, pins, mode rules.
 
         The same selection get_injection_context serves in production, with
         content, reason (relevant, pinned, mode_rule, situation, or due and
         moment for something to do later), score, tags, and the version to
         keep for :meth:`corrections`. ``exclude_ids`` are left out: what the
-        model has in front of it already.
+        model has in front of it already. Give ``user_id`` when an agent has
+        several users: without it the memories of all of them count.
 
         With ``report=True`` returns a dict: ``items`` (that list),
         ``omitted_pins`` (pinned memories left out because they expired or
@@ -251,17 +253,18 @@ class MenteDB:
         memory stood out from unrelated ones).
         """
         return self._db.recall_for_injection(
-            query, k, agent_id, query_embedding, report, exclude_ids,
+            query, k, agent_id, query_embedding, report, exclude_ids, user_id,
         )
 
     def recall_for_action(self, trigger: str, agent_id: str | None = None,
-                          k: int = 6) -> list[dict]:
-        """Standing rules for a class of agent actions.
+                          k: int = 6, user_id: str | None = None) -> list[dict]:
+        """Standing rules that bear on what the agent is about to do.
 
-        Memories tagged ``trigger:<action>`` for the moment the agent
-        performs that action, newest first, superseded rules excluded.
+        ``trigger`` says it in plain words. Rules are found by meaning and by
+        shared words, the strongest first, and replaced ones are left out.
+        ``user_id`` limits them to that user's rules and the shared ones.
         """
-        return self._db.recall_for_action(trigger, agent_id, k)
+        return self._db.recall_for_action(trigger, agent_id, k, user_id)
 
     def embed(self, text: str) -> list[float]:
         """Embed a single text with the configured provider (hash fallback).
@@ -293,7 +296,8 @@ class MenteDB:
                     session_id: str | None = None, source: str | None = None):
         """Text-based similarity search using the configured embedding provider.
 
-        Optionally filter by tags (AND) and/or time range (microsecond timestamps),
+        Optionally filter by tags (AND) and by time (microsecond timestamps, one
+        of ``after`` and ``before`` or both),
         and by provenance: only memories written in ``session_id`` and/or from
         ``source``.
         """

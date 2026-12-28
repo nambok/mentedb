@@ -513,7 +513,8 @@ fn a_query_during_warming_returns_the_full_path_result() {
     ];
     let want: Vec<Vec<MemoryId>> = queries.iter().map(|q| reference(&db, q)).collect();
     let done = std::sync::atomic::AtomicBool::new(false);
-    let mut runs = 0;
+    let runs = std::sync::atomic::AtomicUsize::new(0);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         let warm = s.spawn(|| {
             let cfg = SalienceWarmConfig {
@@ -521,7 +522,21 @@ fn a_query_during_warming_returns_the_full_path_result() {
                 pause: Duration::from_micros(200),
                 persist: false,
             };
-            let r = db.warm_salience_bounds(&cfg, &no_cancel).unwrap();
+            // After its first chunks the warm waits for a round of queries, so
+            // the two overlap however busy the machine is.
+            let overlap = || {
+                use std::sync::atomic::Ordering::Relaxed;
+                if calls.fetch_add(1, Relaxed) == 3 {
+                    let seen = runs.load(Relaxed);
+                    let start = std::time::Instant::now();
+                    // The limit only matters when the queries have failed.
+                    while runs.load(Relaxed) < seen + 2 && start.elapsed().as_secs() < 60 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                true
+            };
+            let r = db.warm_salience_bounds(&cfg, &overlap).unwrap();
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             r
         });
@@ -529,13 +544,12 @@ fn a_query_during_warming_returns_the_full_path_result() {
             for (q, w) in queries.iter().zip(&want) {
                 assert_eq!(&run(&db, q), w, "mid warm: {q}");
             }
-            runs += 1;
+            runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let r = warm.join().unwrap();
         assert_eq!(r.cached + r.already_cached, 1200);
         assert!(r.loaded < 1200, "no query cached an entry mid warm");
     });
-    assert!(runs > 0, "no query overlapped the warm");
     for (q, w) in queries.iter().zip(&want) {
         assert_eq!(&run(&db, q), w, "after warm: {q}");
     }

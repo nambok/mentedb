@@ -31,3 +31,37 @@ def test_each_user_sees_their_own_and_what_is_shared(tmp_path):
     assert db.recall(mql, agent_id=AGENT, user_id=ANN).memory_count == 2
     assert db.recall(mql).memory_count == 3
     db.close()
+
+
+def test_injection_and_action_rules_keep_users_apart(tmp_path):
+    from mentedb import MenteDB
+
+    db = MenteDB(str(tmp_path / "db"))
+    rules = {
+        None: "Before a deploy, tell the team",
+        ANN: "Before a deploy, Ann wants the tests run twice",
+        BOB: "Before a deploy, Bob wants a backup",
+    }
+    for user, text in rules.items():
+        owner = {"agent_id": AGENT, "user_id": user} if user else {}
+        db.store(text, memory_type="procedural", tags=["scope:always"], **owner)
+    for user, other in ((ANN, BOB), (BOB, ANN)):
+        for found in (
+            db.recall_for_action("deploy", agent_id=AGENT, user_id=user),
+            db.recall_for_injection("deploy", agent_id=AGENT, user_id=user),
+        ):
+            texts = {m["content"] for m in found}
+            assert rules[user] in texts and rules[None] in texts
+            assert rules[other] not in texts
+    db.close()
+
+
+def test_one_time_limit_is_enough(tmp_path):
+    from mentedb import MenteDB
+
+    db = MenteDB(str(tmp_path / "db"))
+    old = db.store("The red bicycle", created_at=1_000_000)
+    new = db.store("The blue bicycle", created_at=5_000_000)
+    assert {h.id for h in db.search_text("bicycle", after=2_000_000)} == {new}
+    assert {h.id for h in db.search_text("bicycle", before=2_000_000)} == {old}
+    db.close()

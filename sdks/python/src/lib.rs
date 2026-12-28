@@ -545,7 +545,8 @@ impl MenteDB {
     /// `abstained` (nothing relevant stood out). Pins are then bounded by
     /// the configured count and size. `exclude_ids` are left out: what the
     /// model has in front of it already.
-    #[pyo3(signature = (query, k = 8, agent_id = None, query_embedding = None, report = false, exclude_ids = None))]
+    #[pyo3(signature = (query, k = 8, agent_id = None, query_embedding = None, report = false, exclude_ids = None, user_id = None))]
+    #[allow(clippy::too_many_arguments)]
     fn recall_for_injection(
         &self,
         query: &str,
@@ -554,6 +555,7 @@ impl MenteDB {
         query_embedding: Option<Vec<f32>>,
         report: bool,
         exclude_ids: Option<Vec<String>>,
+        user_id: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let db = self
             .db
@@ -583,7 +585,7 @@ impl MenteDB {
             max_items: k,
             max_episodic: 2,
             agent_id: aid,
-            user_id: None,
+            user_id: user_id.map(parse_uuid).transpose()?.map(UserId),
             current_project: None,
         };
         let out = if report {
@@ -631,12 +633,13 @@ impl MenteDB {
     /// Standing rules that apply to an agent action, described in plain text.
     /// The text is embedded and matched semantically and by keyword, ranked by
     /// relevance, superseded rules excluded. See the docs on action rules.
-    #[pyo3(signature = (trigger, agent_id=None, k=6))]
+    #[pyo3(signature = (trigger, agent_id=None, k=6, user_id=None))]
     fn recall_for_action(
         &self,
         trigger: &str,
         agent_id: Option<&str>,
         k: usize,
+        user_id: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let db = self
             .db
@@ -648,7 +651,13 @@ impl MenteDB {
         };
         let embedding = self.embed(trigger)?;
         let rules = db
-            .recall_for_action(&embedding, Some(trigger), aid, None, k)
+            .recall_for_action(
+                &embedding,
+                Some(trigger),
+                aid,
+                user_id.map(parse_uuid).transpose()?.map(UserId),
+                k,
+            )
             .map_err(to_pyerr)?;
         Python::attach(|py| {
             let list = pyo3::types::PyList::empty(py);
@@ -721,10 +730,8 @@ impl MenteDB {
             .as_ref()
             .map(|t| t.iter().map(|s| s.as_str()).collect());
         let tag_refs: Option<&[&str]> = tag_strs.as_deref();
-        let time_range = match (after, before) {
-            (Some(a), Some(b)) => Some((a, b)),
-            _ => None,
-        };
+        let time_range = (after.is_some() || before.is_some())
+            .then(|| (after.unwrap_or(0), before.unwrap_or(u64::MAX)));
 
         let filter = provenance_filter(session_id, source);
         let out = db

@@ -6,7 +6,7 @@
 //! - [`compression`]: Reduces memory content to key facts
 //! - [`decay`]: Applies time based salience decay
 //! - [`archival`]: Moves cold memories to archival storage
-//! - [`forget`]: GDPR compliant memory deletion with audit trails
+//! - [`forget`]: Picks the memories of an agent, a space or a list to forget
 
 /// Archival pipeline for moving cold memories to long term storage.
 pub mod archival;
@@ -16,7 +16,7 @@ pub mod compression;
 pub mod consolidation;
 /// Time based salience decay.
 pub mod decay;
-/// GDPR compliant memory deletion with audit trails.
+/// Picks the memories of an agent, a space or a list to forget.
 pub mod forget;
 
 pub use archival::{ArchivalConfig, ArchivalDecision, ArchivalPipeline};

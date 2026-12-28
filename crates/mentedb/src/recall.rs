@@ -849,6 +849,12 @@ impl MenteDb {
         })
     }
 
+    /// Whether a memory was known and true at `at`: not closed, and nothing in
+    /// force had replaced it.
+    pub(crate) fn true_at(&self, node: &MemoryNode, at: Timestamp, now: Timestamp) -> bool {
+        node_active_at(node, at, now) && !self.hidden_by_edge(node.id, at, now)
+    }
+
     /// Load the matches a request may return, in order. No lock is held while
     /// a memory is read from storage, so a waiting writer (and the readers
     /// queued behind it) never waits for this recall's I/O.

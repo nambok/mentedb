@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MenteError, MenteResult};
 use crate::intention::Intention;
 use crate::passages::Passages;
-use crate::provenance::{Provenance, SourceKind};
+use crate::provenance::{Provenance, SourceKind, Speaker, Status};
 use crate::types::*;
 use crate::types::{AgentId, MemoryId, SpaceId, UserId};
 use crate::use_links::UseLinks;
@@ -321,8 +321,18 @@ impl MemoryNode {
 
     /// Whether this memory may retire or absorb `older`. A suggestion or
     /// someone else's view never replaces what the user said or plans, and a
-    /// plan never replaces what is so today.
+    /// plan never replaces what is so today. What the user turned down stays
+    /// turned down until the user says otherwise, whatever the assistant says.
     pub fn may_replace(&self, older: &MemoryNode) -> bool {
+        let from = |n: &MemoryNode| n.provenance.as_ref().and_then(|p| p.said_by.clone());
+        let turned_down = older
+            .provenance
+            .as_ref()
+            .is_some_and(|p| p.status == Some(Status::Rejected));
+        let assistant = Some(Speaker::Assistant);
+        if turned_down && from(self) == assistant && from(older) != assistant {
+            return false;
+        }
         let firmness = |n: &MemoryNode| n.provenance.as_ref().map_or(2, Provenance::firmness);
         firmness(self) >= firmness(older)
     }
@@ -442,7 +452,6 @@ mod tests {
     }
 
     fn said(by: &str, status: &str) -> MemoryNode {
-        use crate::provenance::{Speaker, Status};
         let p = Provenance::new(SourceKind::Derived, AgentId::nil())
             .with_origin(Speaker::parse(by), Status::parse(status));
         MemoryNode::new(AgentId::nil(), MemoryType::Semantic, "x".into(), vec![1.0])
@@ -494,7 +503,23 @@ mod tests {
         assert!(!plan.may_replace(&user));
         assert!(user.may_replace(&plan) && plan.may_replace(&plan));
         assert!(unknown.may_replace(&user) && user.may_replace(&unknown));
-        assert!(said("user", "rejected").may_replace(&user));
+        let no = said("user", "rejected");
+        assert!(no.may_replace(&user));
+        for assistant in [
+            said("assistant", "stated"),
+            said("assistant", "rejected"),
+            said("assistant", ""),
+        ] {
+            assert!(!assistant.may_replace(&no), "the user's no holds");
+            assert!(
+                assistant.may_replace(&user),
+                "work it did can change a fact"
+            );
+        }
+        assert!(
+            user.may_replace(&no) && plan.may_replace(&plan),
+            "a change of mind"
+        );
     }
 
     #[test]

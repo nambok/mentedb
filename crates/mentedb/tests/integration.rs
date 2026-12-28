@@ -1862,12 +1862,14 @@ fn as_of_recalls_the_validity_window_including_superseded_facts() {
     let dir = tempfile::tempdir().unwrap();
     let db = MenteDb::open(dir.path()).unwrap();
 
-    // Always valid (no window).
-    let stable = make_memory("stable fact", vec![1.0, 0.0, 0.0, 0.0]);
+    // Always valid (no window), and known from the start.
+    let mut stable = make_memory("stable fact", vec![1.0, 0.0, 0.0, 0.0]);
+    stable.created_at = 1;
 
     // Valid from the beginning, superseded at t=1000.
     let mut superseded = make_memory("was true early then replaced", vec![0.0, 1.0, 0.0, 0.0]);
     superseded.valid_until = Some(1000);
+    superseded.created_at = 1;
 
     // Only becomes valid at t=2000.
     let mut future = make_memory("becomes true later", vec![0.0, 0.0, 1.0, 0.0]);
