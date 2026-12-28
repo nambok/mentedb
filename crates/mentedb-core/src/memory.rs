@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::change::Change;
 use crate::error::{MenteError, MenteResult};
 use crate::intention::Intention;
 use crate::passages::Passages;
@@ -127,6 +128,11 @@ pub struct MemoryNode {
     /// become of it (see [`Intention`]). The content says what to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intention: Option<Intention>,
+    /// What happened to this memory since it was stored, oldest first (see
+    /// [`Change`]). The engine writes it; leave it empty when building a
+    /// memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
 }
 
 impl MemoryNode {
@@ -167,6 +173,7 @@ impl MemoryNode {
             situation_vectors: None,
             use_links: None,
             intention: None,
+            changes: Vec::new(),
         }
     }
 

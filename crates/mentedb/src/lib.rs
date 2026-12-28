@@ -187,6 +187,7 @@ pub mod memory_tool;
 /// later one, deriving it for engine made memories, and finding memories by
 /// session and source through the bitmap index.
 pub mod provenance;
+pub use mentedb_core::change::{Change, ChangeKind, ChangedBy};
 pub use mentedb_core::intention::{Intention, IntentionChange, IntentionState};
 pub use mentedb_core::provenance::{Provenance, SourceKind, Speaker, Status};
 pub use provenance::ProvenanceFilter;
@@ -1440,10 +1441,11 @@ impl MenteDb {
     /// different one is written with the stored one instead, so no update
     /// path can change where a memory came from.
     fn update_node(&self, page_id: PageId, node: &MemoryNode) -> MenteResult<()> {
-        match self.stored_provenance_differs(page_id, node)? {
-            Some(stored) => {
+        match self.record_to_keep(page_id, node)? {
+            Some((provenance, changes)) => {
                 let mut kept = node.clone();
-                kept.provenance = stored;
+                kept.provenance = provenance;
+                kept.changes = changes;
                 self.storage.update_memory(page_id, &kept)?;
             }
             None => self.storage.update_memory(page_id, node)?,
@@ -1802,6 +1804,12 @@ impl MenteDb {
             if drop.salience > keeper.salience {
                 keeper.salience = drop.salience;
             }
+            keeper.changes.push(Change {
+                at: Self::now_micros(),
+                what: ChangeKind::Absorbed,
+                by: ChangedBy::Engine,
+                other: Some(drop.id),
+            });
             self.update_node(keep_pid, &keeper)?;
             self.forget(drop.id)?;
             merged += 1;
@@ -2036,6 +2044,12 @@ impl MenteDb {
     /// embedder fails it has none until [`Self::reembed_ids`] makes one.
     fn rewrite_text(&self, page: PageId, mut node: MemoryNode, text: String) -> MenteResult<()> {
         node.content = text;
+        node.changes.push(Change {
+            at: Self::now_micros(),
+            what: ChangeKind::Edited,
+            by: ChangedBy::Engine,
+            other: None,
+        });
         if self.embedder.is_some() {
             node.embedding = Vec::new();
         }
@@ -2631,6 +2645,18 @@ impl MenteDb {
     /// The memory remains in storage for historical queries but is excluded
     /// from current recall results.
     pub fn invalidate_memory(&self, id: MemoryId, at: Timestamp) -> MenteResult<()> {
+        self.close_memory(id, at, ChangeKind::Ended, ChangedBy::Request, None)
+    }
+
+    /// Close a memory at `at` and keep on record what happened to it.
+    pub(crate) fn close_memory(
+        &self,
+        id: MemoryId,
+        at: Timestamp,
+        what: ChangeKind,
+        by: ChangedBy,
+        other: Option<MemoryId>,
+    ) -> MenteResult<()> {
         debug!("Invalidating memory {} at {}", id, at);
         let page_id = self
             .page_map
@@ -2640,6 +2666,17 @@ impl MenteDb {
             .ok_or(MenteError::MemoryNotFound(id))?;
         let mut node = self.storage.load_memory(page_id)?;
         node.invalidate(at);
+        // The same thing told twice (the engine saw it first, then the caller
+        // asked for it) is one change.
+        let told = |c: &Change| c.what == what && c.other.is_some() && c.other == other;
+        if !node.changes.last().is_some_and(told) {
+            node.changes.push(Change {
+                at: Self::now_micros(),
+                what,
+                by,
+                other,
+            });
+        }
         self.update_node(page_id, &node)?;
         Ok(())
     }
@@ -3028,6 +3065,14 @@ impl MenteDb {
         self.index
             .bitmap
             .query_tag(&mentedb_index::manager::user_index_key(user))
+    }
+
+    /// Whether memories of more than one user are stored here. Shared memories
+    /// belong to nobody and do not count.
+    pub fn has_several_users(&self) -> bool {
+        let nobody = mentedb_index::manager::user_index_key(UserId::nil());
+        let prefix = mentedb_index::manager::USER_KEY_PREFIX;
+        self.index.bitmap.count_used(prefix, &nobody, 2) > 1
     }
 
     /// Ids of memories owned by a given agent, from the reserved owner key in the
@@ -3584,7 +3629,14 @@ impl MenteDb {
                     "Invalidating memory {} (superseded by {})",
                     memory, superseded_by
                 );
-                self.invalidate_memory(memory, valid_until)?;
+                let by = Some(superseded_by);
+                self.close_memory(
+                    memory,
+                    valid_until,
+                    ChangeKind::Replaced,
+                    ChangedBy::Engine,
+                    by,
+                )?;
                 // Also create the Supersedes edge, in force from the moment
                 // the old value stopped being current.
                 let now = std::time::SystemTime::now()
@@ -3609,7 +3661,13 @@ impl MenteDb {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_micros() as u64;
-                self.invalidate_memory(duplicate, now)?;
+                self.close_memory(
+                    duplicate,
+                    now,
+                    ChangeKind::Merged,
+                    ChangedBy::Engine,
+                    Some(keeper),
+                )?;
                 // Derived edge (dedup lineage), NOT Supersedes: an exact copy is
                 // deduplicated, not a meaningful supersession, so it must not
                 // surface in the contradiction/supersession view.
@@ -3637,7 +3695,8 @@ impl MenteDb {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_micros() as u64;
-                self.invalidate_memory(memory, now)?;
+                let by = Some(superseded_by);
+                self.close_memory(memory, now, ChangeKind::Replaced, ChangedBy::Engine, by)?;
                 let edge = MemoryEdge {
                     source: superseded_by,
                     target: memory,
@@ -4223,7 +4282,9 @@ impl MenteDb {
                 continue;
             }
             if source.memory_type != MemoryType::Episodic {
-                let _ = self.invalidate_memory(*source_id, now);
+                let into = Some(consolidated_id);
+                let _ =
+                    self.close_memory(*source_id, now, ChangeKind::Merged, ChangedBy::Engine, into);
             }
             let edge = MemoryEdge {
                 source: consolidated_id,

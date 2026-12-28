@@ -15,6 +15,7 @@
 
 use std::collections::HashSet;
 
+use mentedb_core::change::{Change, ChangeKind, ChangedBy, MAX_CHANGES};
 use mentedb_core::error::MenteResult;
 use mentedb_core::provenance::{Provenance, SourceKind};
 use mentedb_core::types::{AgentId, MemoryId};
@@ -93,6 +94,28 @@ impl ProvenanceFilter {
     }
 }
 
+/// The changes to store with `node`, which takes the place of `stored`: those
+/// on record, then what `node` brings, or that the text was changed when it
+/// brings nothing. What is on record is never lost, whatever `node`
+/// carries.
+fn changes_since(stored: &MemoryNode, node: &MemoryNode) -> Vec<Change> {
+    let mut changes = stored.changes.clone();
+    let new = node.changes.iter().filter(|c| !stored.changes.contains(c));
+    changes.extend(new.cloned());
+    let added = changes.len() > stored.changes.len();
+    if stored.content != node.content && !added {
+        changes.push(Change {
+            at: crate::llm_consolidation::now_micros(),
+            what: ChangeKind::Edited,
+            by: ChangedBy::Request,
+            other: None,
+        });
+    }
+    let over = changes.len().saturating_sub(MAX_CHANGES);
+    changes.drain(..over);
+    changes
+}
+
 impl MenteDb {
     /// Settle the provenance a write of `node` stores. A re-store of an
     /// existing id (`existing` holds its page) takes the stored provenance,
@@ -108,12 +131,13 @@ impl MenteDb {
         match existing {
             Some(page) => {
                 let stored = self.storage.load_memory(page)?;
-                node.provenance = stored.provenance;
+                node.provenance = stored.provenance.clone();
                 // What was learned from use belongs to the memory, not to
                 // whoever writes it again.
                 if node.use_links.is_none() {
-                    node.use_links = stored.use_links;
+                    node.use_links = stored.use_links.clone();
                 }
+                node.changes = changes_since(&stored, node);
             }
             None => {
                 if node.provenance.is_none() {
@@ -125,14 +149,13 @@ impl MenteDb {
         Ok(())
     }
 
-    /// The stored provenance of the record at `page`, when it differs from
-    /// the one `node` carries (so the write must restore it); None when they
-    /// already agree.
-    pub(crate) fn stored_provenance_differs(
+    /// The provenance and the changes a write of `node` to `page` must store,
+    /// when they differ from what `node` carries; None when they agree.
+    pub(crate) fn record_to_keep(
         &self,
         page: PageId,
         node: &MemoryNode,
-    ) -> MenteResult<Option<Option<Provenance>>> {
+    ) -> MenteResult<Option<(Option<Provenance>, Vec<Change>)>> {
         let stored = self.storage.load_memory(page)?;
         if stored.id != node.id {
             return Err(MenteError::Storage(format!(
@@ -140,7 +163,9 @@ impl MenteDb {
                 node.id, stored.id
             )));
         }
-        Ok((stored.provenance != node.provenance).then_some(stored.provenance))
+        let changes = changes_since(&stored, node);
+        let agrees = stored.provenance == node.provenance && changes == node.changes;
+        Ok((!agrees).then_some((stored.provenance, changes)))
     }
 
     /// Provenance for a memory the engine derives now from `origins`: source

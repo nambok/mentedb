@@ -17,6 +17,7 @@ use mentedb_cognitive::llm::{
     MemorySummary,
 };
 use mentedb_cognitive::write_inference::ContradictionPolicy;
+use mentedb_core::change::{ChangeKind, ChangedBy};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::{MenteError, MenteResult};
 use mentedb_core::memory::MemoryType;
@@ -373,7 +374,8 @@ impl MenteDb {
     /// do not abort the consolidation.
     fn hide_into(&self, survivor: MemoryId, source: MemoryId, now: u64) {
         if self.get_memory(source).is_ok_and(|n| !n.stands_alone()) {
-            let _ = self.invalidate_memory(source, now);
+            let into = Some(survivor);
+            let _ = self.close_memory(source, now, ChangeKind::Merged, ChangedBy::Model, into);
         }
         let _ = self.relate(MemoryEdge {
             source: survivor,
@@ -657,7 +659,8 @@ impl MenteDb {
             return false;
         }
         let at = loser.replaced_at(&winner, now);
-        let _ = self.invalidate_memory(loser.id, at);
+        let by = Some(winner.id);
+        let _ = self.close_memory(loser.id, at, ChangeKind::Replaced, ChangedBy::Model, by);
         self.relate(judged_edge(r, at, now)).is_ok()
     }
 
@@ -995,7 +998,14 @@ impl MenteDb {
         if node.is_invalidated() {
             return Ok(false);
         }
-        self.invalidate_memory(older, node.replaced_at(newer, now))?;
+        let at = node.replaced_at(newer, now);
+        self.close_memory(
+            older,
+            at,
+            ChangeKind::Replaced,
+            ChangedBy::Model,
+            Some(newer.id),
+        )?;
         Ok(true)
     }
 

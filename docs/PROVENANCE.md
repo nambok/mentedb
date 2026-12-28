@@ -230,6 +230,16 @@ the session's memories in `requested`:
   `session:<id>` tag that `process_turn` wrote on older turns is only a tag:
   those memories are not matched. Erase them by id.
 
+## What happened to a memory since
+
+Provenance says where a memory came from and never changes. What became of it
+is in `node.changes`: that it was replaced, merged, ended, reopened or edited,
+when, whether a request, the engine or a model did it, and which other memory
+took part. The engine writes the list and keeps the last 32. It holds ids and
+no text, so erasing a memory leaves none of its words in the changes of
+another. Over REST it is in
+[`GET /memories/{id}/history`](SERVER_API.md#get-memoriesidhistory).
+
 ## Storage compatibility
 
 A record stores the memory as raw embedding bytes followed by JSON of the

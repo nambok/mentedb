@@ -1189,3 +1189,86 @@ async fn statements_a_query_cannot_run_are_bad_requests() {
     let (status, _) = send(&app, "GET", &format!("/v1/memories/{id}"), None, None).await;
     assert_eq!(status, StatusCode::OK, "FORGET deleted nothing");
 }
+
+/// A forgotten `user_id` must not put one user's memories in front of another.
+#[tokio::test]
+async fn a_search_that_names_no_user_never_mixes_users() {
+    let (app, _tmp) = build_app(true);
+    let token = admin_token();
+    let shared = store_for(&app, NOBODY, None, "the ferry leaves from pier four").await;
+    let first = store_for(&app, NOBODY, Some(USER), "her ferry leaves from pier nine").await;
+
+    let ask = |path: &'static str, user: Option<&'static str>| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let mut body = match path {
+                "/v1/recall" => json!({ "query": "RECALL memories LIMIT 10" }),
+                _ => json!({ "query": "where does the ferry leave", "k": 10 }),
+            };
+            if let Some(user) = user {
+                body["user_id"] = json!(user);
+            }
+            let (status, body) = send(&app, "POST", path, Some(body), Some(&token)).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            match path {
+                "/v1/recall" => body["memory_count"].as_u64().unwrap() as usize,
+                _ => ids_in(&body["results"]).len(),
+            }
+        }
+    };
+    let paths = ["/v1/recall", "/v1/search"];
+
+    // One user: nobody to mix them up with, so nothing changes.
+    for path in paths {
+        assert_eq!(ask(path, None).await, 2, "{path}");
+    }
+
+    let second = store_for(&app, NOBODY, Some(OTHER_USER), "his ferry leaves at dawn").await;
+    for path in paths {
+        assert_eq!(ask(path, None).await, 1, "{path}");
+        assert_eq!(ask(path, Some(USER)).await, 2, "{path}");
+        assert_eq!(ask(path, Some("*")).await, 3, "{path}");
+    }
+    let (_, body) = send(
+        &app,
+        "POST",
+        "/v1/search",
+        Some(json!({ "query": "where does the ferry leave", "k": 10 })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(ids_in(&body["results"]), [shared]);
+
+    // Erased, the second user no longer counts.
+    let path = format!("/v1/memories/{second}");
+    let (status, body) = send(&app, "DELETE", &path, None, Some(&token)).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(ask("/v1/search", None).await, 2);
+    assert!(!first.is_empty());
+}
+
+#[tokio::test]
+async fn history_says_what_happened_to_a_memory() {
+    let (app, _tmp) = build_app(true);
+    let token = admin_token();
+    let old = store_for(&app, NOBODY, None, "the workshop opens at nine").await;
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/memories/{old}/supersede"),
+        Some(json!({ "content": "summer hours begin, doors at seven" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let new = body["id"].clone();
+    let path = format!("/v1/memories/{old}/history");
+    let (status, body) = send(&app, "GET", &path, None, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changes = body["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{body}");
+    assert_eq!(changes[0]["what"], "replaced");
+    assert_eq!(changes[0]["by"], "request");
+    assert_eq!(changes[0]["other"], new);
+    assert!(changes[0]["at"].as_u64().unwrap() > 0);
+}

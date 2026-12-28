@@ -39,9 +39,12 @@ pub fn type_index_key_str(type_name: &str) -> String {
     format!("\0type:{type_name}")
 }
 
+/// What the reserved keys of owner users start with.
+pub const USER_KEY_PREFIX: &str = "\0user:";
+
 /// Reserved bitmap key for an owner user.
 pub fn user_index_key(user: UserId) -> String {
-    format!("\0user:{user}")
+    format!("{USER_KEY_PREFIX}{user}")
 }
 
 /// Reserved bitmap key for an owner agent.

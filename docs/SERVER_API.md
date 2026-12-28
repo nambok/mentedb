@@ -764,10 +764,25 @@ Nearest neighbors by vector. Read (allowed for read only tokens).
 | `query` | string | | Text the server embeds, used when `embedding` is absent. |
 | `k` | number | `10` | Results. |
 | `agent_id` | UUID | the token's agent | Limit to this agent's memories plus shared ones. Must match a token bound to an agent. |
-| `user_id` | UUID | none | Limit to this user's memories plus shared ones. |
+| `user_id` | UUID or `"*"` | see [below](#whose-memories-a-search-reads) | Limit to this user's memories plus shared ones. |
 
 One of `embedding` or `query` is required. A text query on a server without an
 embedder is `400`.
+
+#### Whose memories a search reads
+
+This holds for every search: `/search`, `/search/hybrid`, `/search/batch`,
+`/context`, `/recall`, `/action` and `/intentions`, and `Recall` and `Search`
+over gRPC.
+
+| `user_id` | What is searched |
+|-----------|------------------|
+| A user | That user's memories plus shared ones. |
+| `"*"` | The memories of every user. |
+| Left out | The shared memories, when several users have memories in the database. With one user or none, everything. |
+
+So a forgotten `user_id` never puts one user's memories in front of another.
+The agent of the token limits a search as well, whatever `user_id` says.
 
 ```json
 { "results": [ { "id": "...", "score": 0.83, "similarity": 0.83 } ] }
@@ -790,7 +805,7 @@ optionally scoped. Read.
 | `tags` | array of strings | none | Tag filter. |
 | `tags_mode` | `"and"` or `"or"` | `"and"` | Whether every tag or any tag must match. |
 | `agent_id` | UUID | the token's agent | Limit to this agent's memories plus shared ones. Must match a token bound to an agent. |
-| `user_id` | UUID | none | Limit to this user's memories plus shared ones. |
+| `user_id` | UUID or `"*"` | see [below](#whose-memories-a-search-reads) | Limit to this user's memories plus shared ones. |
 | `project` | string | none | Current project. Memories tagged `scope:project:<other>` rank lower; they are not hidden. |
 | `mmr_lambda` | number | server setting | Diversity weight for this request, `0` to `1`. `1` turns the pass off; lower values trade relevance for variety so near duplicates do not fill the results. |
 | `rerank` | bool | `false` | Reorder the candidates with the built in lexical reranker (query term overlap blended with the first pass score). Needs `query` text. |
@@ -901,7 +916,7 @@ Run an MQL query and get an assembled context window. Read.
 ```
 
 Optional `agent_id` and `user_id` limit the query to that owner's memories plus
-shared ones. With a token bound to an agent it always runs for that agent.
+shared ones ([without a user](#whose-memories-a-search-reads)). With a token bound to an agent it always runs for that agent.
 
 `context` is the formatted context text. An MQL error is `400`, also
 for a word the query language does not know and a filter that means nothing. A
@@ -1035,8 +1050,26 @@ Versions the token may not see are left out.
 Query: `depth` (default and maximum `64`).
 
 ```json
-{ "memory": { ... }, "history": [ { ... }, { ... } ] }
+{
+  "memory": { ... },
+  "changes": [
+    { "at": 1766930000000000, "what": "replaced", "by": "model", "other": "0198..." }
+  ],
+  "history": [ { ... }, { ... } ]
+}
 ```
+
+`changes` is what happened to this memory since it was stored, oldest first, at
+most the last 32. They hold no text.
+
+| Field | Meaning |
+|-------|---------|
+| `at` | When, in microseconds. |
+| `what` | `replaced` (another memory took its place), `merged` (another one says the same and is recalled instead), `absorbed` (it took in another one that said the same), `ended`, `reopened` or `edited` (its text). |
+| `by` | `request` (somebody asked for it), `engine` (its own rules) or `model` (a language model read both). |
+| `other` | The other memory, if there is one. |
+
+Changes made before this was recorded are not listed.
 
 ### `GET /memories/{id}/neighbors`
 

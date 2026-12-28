@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
+use mentedb_core::change::{Change, ChangeKind, ChangedBy};
 use mentedb_core::edge::EdgeType;
 use mentedb_core::error::MenteResult;
 use mentedb_core::memory::AttributeValue;
@@ -240,6 +241,17 @@ impl MenteDb {
         }
         if let Some(until) = patch.valid_until {
             node.valid_until = until;
+            if until != old.valid_until {
+                node.changes.push(Change {
+                    at: now_micros(),
+                    what: match until {
+                        Some(_) => ChangeKind::Ended,
+                        None => ChangeKind::Reopened,
+                    },
+                    by: ChangedBy::Request,
+                    other: None,
+                });
+            }
         }
         if let Some(intention) = &patch.intention {
             node.intention = Some(intention.clone());
@@ -305,12 +317,12 @@ impl MenteDb {
         }
         // Write inference may already have closed it at the store above.
         if previous.valid_until.is_none_or(|u| u > at) {
-            self.update_memory_fields(
+            self.close_memory(
                 old,
-                &MemoryPatch {
-                    valid_until: Some(Some(at)),
-                    ..MemoryPatch::default()
-                },
+                at,
+                ChangeKind::Replaced,
+                ChangedBy::Request,
+                Some(new_id),
             )?;
         }
         let already_linked = self
