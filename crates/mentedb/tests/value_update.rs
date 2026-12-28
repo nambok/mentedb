@@ -138,3 +138,40 @@ fn facts_that_differ_in_a_name_both_stay() {
         assert_eq!(hits[0].0, *id, "{name}");
     }
 }
+
+/// A correction told in other words than what it corrects closes it all the
+/// same: recall is not the only reader, lists go by `valid_until`.
+#[test]
+fn a_correction_in_other_words_closes_the_old_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MenteDb::open(dir.path()).unwrap();
+    let agent = AgentId::new();
+    let put = |kind, text: &str, v: Vec<f32>| {
+        let n = MemoryNode::new(agent, kind, text.into(), v);
+        let id = n.id;
+        db.store(n).unwrap();
+        id
+    };
+    let old = put(
+        MemoryType::Semantic,
+        "Ropes in the big hall are retired after 400 days",
+        vec![1.0, 0.0, 0.0, 0.0],
+    );
+    let other = put(
+        MemoryType::Semantic,
+        "The big hall opens at ten",
+        vec![0.0, 1.0, 0.0, 0.0],
+    );
+    let new = put(
+        MemoryType::Correction,
+        "From now on 900 hours of use decide when a rope goes",
+        vec![0.9, 0.3, 0.0, 0.0],
+    );
+    let closed = |id| db.get_memory(id).unwrap().is_invalidated();
+    assert_eq!(
+        [closed(old), closed(other), closed(new)],
+        [true, false, false]
+    );
+    let before = db.supersession_history(new, 5).unwrap();
+    assert_eq!(before.iter().map(|n| n.id).collect::<Vec<_>>(), [old]);
+}

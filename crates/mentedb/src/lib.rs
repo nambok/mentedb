@@ -3560,7 +3560,7 @@ impl MenteDb {
     }
 
     /// Apply a single inferred action from the write inference engine.
-    fn apply_inferred_action(&self, action: InferredAction) -> MenteResult<()> {
+    pub(crate) fn apply_inferred_action(&self, action: InferredAction) -> MenteResult<()> {
         match action {
             InferredAction::CreateEdge {
                 source,
