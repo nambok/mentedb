@@ -656,7 +656,10 @@ impl MenteDb {
             return false;
         };
         // Something else took its place while the judge was reading.
-        if loser.is_invalidated() || self.keep_rest(&loser, &r.still_true).is_err() {
+        if loser.is_invalidated()
+            || winner.only_pauses(&loser)
+            || self.keep_rest(&loser, &r.still_true).is_err()
+        {
             return false;
         }
         let at = loser.replaced_at(&winner, now);
@@ -1960,11 +1963,19 @@ mod tests {
             .unwrap();
         assert!(db.get_memory(old).unwrap().is_invalidated(), "replaced");
         assert!(!found(nine).contains(&old));
-        // The same words for good are no copy of those for an hour.
-        let hour_only = ends("Bikes are lent out", now_micros() + hour);
-        let for_good = store(&db, agent, "Bikes are lent out", &[]);
-        let found = found("Bikes are lent out");
-        assert!(found.contains(&hour_only) && found.contains(&for_good));
+        // What holds for a time closes nothing that holds for good, whether it
+        // says the same or something else.
+        let bikes = "Bikes are lent out";
+        let for_good = store(&db, agent, bikes, &[]);
+        ends(bikes, now_micros() + hour);
+        let late = store(&db, agent, "The shop opens at 9", &[]);
+        let today = ends("The shop opens at 8 today", now_micros() + hour);
+        let judge = ByWords(Default::default());
+        db.detect_conflicts_with_llm(&[today], judge, &any_pair(), 8)
+            .await
+            .unwrap();
+        assert!(found(bikes).contains(&for_good));
+        assert!(!db.get_memory(late).unwrap().is_invalidated());
         drop(db);
         let _ = std::fs::remove_dir_all(&path);
     }

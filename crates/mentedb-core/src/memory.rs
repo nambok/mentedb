@@ -404,6 +404,13 @@ impl MemoryNode {
         self.valid_until.is_some_and(|until| until <= now_micros())
     }
 
+    /// Whether this one holds for a time and `other` for good. "No deploys
+    /// today" does not undo "deploys go out on Friday": once it is over the
+    /// other holds as before.
+    pub fn only_pauses(&self, other: &MemoryNode) -> bool {
+        self.has_an_end() && !other.has_an_end()
+    }
+
     /// Whether this memory has an end, passed or to come. Merged into one
     /// without, it would hold forever, so such memories are left as they are.
     pub fn has_an_end(&self) -> bool {
