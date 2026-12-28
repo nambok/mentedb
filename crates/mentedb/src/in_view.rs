@@ -6,9 +6,9 @@
 //! With the version of each memory shown ([`MemoryNode::version`]) the engine
 //! can say which of them that happened to, and what to tell instead.
 
-use mentedb_core::MemoryNode;
 use mentedb_core::edge::EdgeType;
 use mentedb_core::types::{AgentId, MemoryId, Timestamp, UserId};
+use mentedb_core::{Change, ChangeKind, MemoryNode};
 
 use crate::recall::edge_active_at;
 use crate::{MenteDb, agent_visible, user_visible};
@@ -125,9 +125,11 @@ impl MenteDb {
                     return None;
                 }
                 let change = if version.ends_with(ENDED) {
-                    match self.present_version_of(node.id, now).filter(|n| sees(n)) {
-                        Some(newer) => ViewChange::Replaced(newer),
-                        None => ViewChange::Ended,
+                    match self.present_version_of(node.id, now) {
+                        // Only put together with one that says the same.
+                        Some((_, false)) => return None,
+                        Some((newer, true)) if sees(&newer) => ViewChange::Replaced(newer),
+                        _ => ViewChange::Ended,
                     }
                 } else {
                     ViewChange::Edited(node)
@@ -142,24 +144,46 @@ impl MenteDb {
     }
 
     /// The memory that stands in the place of `id` today, following each
-    /// replacement to the next.
-    fn present_version_of(&self, id: MemoryId, now: Timestamp) -> Option<MemoryNode> {
-        let mut at = id;
+    /// replacement or merge to the next, and whether it says something else:
+    /// a merge keeps what both said, a replacement or a later edit does not.
+    fn present_version_of(&self, id: MemoryId, now: Timestamp) -> Option<(MemoryNode, bool)> {
+        let (mut at, mut differs) = (id, false);
         for _ in 0..MAX_STEPS {
-            let next = self
+            let replaced = self
                 .graph
                 .graph()
                 .incoming(at)
                 .into_iter()
                 .filter(|(_, e)| e.edge_type == EdgeType::Supersedes && edge_active_at(e, now, now))
                 .max_by_key(|(id, e)| (e.created_at, *id))
-                .map(|(id, _)| id)?;
+                .map(|(id, _)| id);
+            let next = match replaced {
+                Some(next) => {
+                    differs = true;
+                    next
+                }
+                None => {
+                    let merge = self.merge_of(at)?;
+                    let kept = self.get_memory(merge.other?).ok()?;
+                    differs |= kept
+                        .changes
+                        .iter()
+                        .any(|c| c.what == ChangeKind::Edited && c.at > merge.at);
+                    kept.id
+                }
+            };
             let node = self.get_memory(next).ok()?;
             if node.is_valid_at(now) && !self.hidden_by_edge(next, now, now) {
-                return Some(node);
+                return Some((node, differs));
             }
             at = next;
         }
         None
+    }
+
+    /// The merge that closed `id`, when it was one.
+    fn merge_of(&self, id: MemoryId) -> Option<Change> {
+        let last = self.get_memory(id).ok()?.changes.pop()?;
+        (last.what == ChangeKind::Merged).then_some(last)
     }
 }
