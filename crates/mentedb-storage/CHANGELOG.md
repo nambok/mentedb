@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.3](https://github.com/nambok/mentedb/compare/mentedb-storage-v0.55.2...mentedb-storage-v0.55.3) - 2026-12-28
+
+### Added
+
+- a list shows what is true now, and a query that is not understood is an error ([#627](https://github.com/nambok/mentedb/pull/627))
+
 ## [0.50.1](https://github.com/nambok/mentedb/compare/mentedb-storage-v0.50.0...mentedb-storage-v0.50.1) - 2026-12-23
 
 ### Fixed
