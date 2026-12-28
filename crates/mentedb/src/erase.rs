@@ -287,6 +287,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The bytes a file may hold of a vector: as it is in the record and in the
+/// index files of earlier releases, and as the index keeps it.
+fn embedding_forms(v: &[f32]) -> Vec<Vec<u8>> {
+    let mut forms = vec![
+        embedding_bytes(v),
+        embedding_bytes(&mentedb_index::as_kept(v)),
+    ];
+    forms.dedup();
+    forms.retain(|f| !f.is_empty());
+    forms
+}
+
 fn embedding_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
@@ -1198,11 +1210,11 @@ fn scan_directory(
         } else {
             v.content_not_checked.push(n.id);
         }
-        if !n.embedding.is_empty() {
+        for bytes in embedding_forms(&n.embedding) {
             needles.push(Needle {
                 memory: n.id,
                 kind: "embedding",
-                finder: memchr::memmem::Finder::new(&embedding_bytes(&n.embedding)).into_owned(),
+                finder: memchr::memmem::Finder::new(&bytes).into_owned(),
             });
         }
     }
@@ -1229,11 +1241,11 @@ fn scan_directory(
             });
         }
         // The same vectors as the index holds them.
-        for (_, v) in &vectors {
+        for bytes in vectors.iter().flat_map(|(_, v)| embedding_forms(v)) {
             needles.push(Needle {
                 memory: n.id,
                 kind: "embedding",
-                finder: memchr::memmem::Finder::new(&embedding_bytes(v)).into_owned(),
+                finder: memchr::memmem::Finder::new(&bytes).into_owned(),
             });
         }
     }

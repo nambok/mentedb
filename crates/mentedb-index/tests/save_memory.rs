@@ -42,7 +42,7 @@ fn saving_holds_one_index_at_a_time() {
             .collect()
     };
     let index = IndexManager::default();
-    for i in 0..150 {
+    for i in 0..600 {
         let node = mentedb_core::MemoryNode::new(
             mentedb_core::types::AgentId::nil(),
             mentedb_core::memory::MemoryType::Semantic,
@@ -58,7 +58,7 @@ fn saving_holds_one_index_at_a_time() {
     let size = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().len() as usize;
     let larger = size("hnsw.bin").max(size("passages.bin"));
     assert!(
-        extra_saving < larger + larger / 2,
+        extra_saving < larger / 2 + (3 << 20),
         "saving needed {extra_saving} bytes more, the larger file has {larger}"
     );
 
@@ -66,7 +66,7 @@ fn saving_holds_one_index_at_a_time() {
     let (opened, most) = extra(|| IndexManager::load(dir.path()).unwrap());
     let kept = HELD.load(Ordering::Relaxed) - held;
     assert!(
-        most < kept + larger + larger / 2,
+        most < kept + larger / 4 + (3 << 20),
         "opening needed {most} bytes for an index of {kept}, the larger file has {larger}"
     );
     assert!(!opened.passages_outdated());

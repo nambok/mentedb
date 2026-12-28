@@ -111,7 +111,10 @@ fn a_fact_at_the_end_of_a_long_assistant_reply_is_found() {
         let hits = found(&db);
         let close = hits[0].0 == reply && hits[0].1 > CLOSE;
         assert_eq!(close, expected, "with max {max}: {hits:?}");
-        assert_eq!(hits.iter().filter(|h| h.0 == reply).count(), 1);
+        // Among all of them: without passages the reply is no closer to the
+        // fact than the rest are.
+        let all = db.recall_similar(&embed(FACT), 40).unwrap();
+        assert_eq!(all.iter().filter(|h| h.0 == reply).count(), 1);
         let text = db.get_memory(reply).unwrap().content;
         assert!(text.ends_with(FACT), "the stored text is whole");
     }

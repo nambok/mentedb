@@ -42,7 +42,7 @@ fn store(db: &MenteDb, content: &str, seed: u64) -> MemoryId {
         AgentId::nil(),
         MemoryType::Semantic,
         content.to_string(),
-        embedding(seed, 32),
+        embedding(seed, 256),
     );
     let id = node.id;
     db.store(node).expect("store");
@@ -100,6 +100,15 @@ fn files_with(dir: &Path, needle: &[u8]) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// Files that hold a vector, as it is stored or as the index keeps it.
+fn vector_in(dir: &Path, v: &[f32]) -> Vec<String> {
+    let mut files = files_with(dir, &f32_bytes(v));
+    files.extend(files_with(dir, &f32_bytes(&mentedb_index::as_kept(v))));
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -287,7 +296,7 @@ fn erasing_an_owner_takes_all_of_theirs_and_nothing_of_the_others() {
             agent,
             MemoryType::Semantic,
             text.to_string(),
-            embedding(seed, 32),
+            embedding(seed, 256),
         );
         n.user_id = user;
         let id = n.id;
@@ -367,7 +376,7 @@ fn seeded(dir: &Path) -> (MenteDb, MemoryId, Vec<f32>, MemoryId, Vec<MemoryId>) 
         .map(|(i, t)| store(&db, t, 100 + i as u64))
         .collect();
     let gone = store(&db, GONE, 999);
-    let gone_vec = embedding(999, 32);
+    let gone_vec = embedding(999, 256);
     let fact = store(&db, "derived: ERASE-ME-7d41c2 PIN fact 4071", 998);
     derive(&db, fact, gone);
     db.flush_full().unwrap();
@@ -413,7 +422,7 @@ fn erase_leaves_no_byte_of_the_memory_in_any_file() {
     for f in ["records.db", "records.wal", "cognitive/speculative.json"] {
         assert!(before.contains(&f.to_string()), "{f} in {before:?}");
     }
-    assert!(!files_with(dir.path(), &f32_bytes(&gone_vec)).is_empty());
+    assert!(!vector_in(dir.path(), &gone_vec).is_empty());
     assert!(!files_with(dir.path(), GONE_TAG.as_bytes()).is_empty());
 
     // Old versions of replaced snapshots: a reader holding the vector index
@@ -444,12 +453,9 @@ fn erase_leaves_no_byte_of_the_memory_in_any_file() {
         files_with(dir.path(), b"ERASE-ME-7d41c2"),
         Vec::<String>::new()
     );
+    assert_eq!(vector_in(dir.path(), &gone_vec), Vec::<String>::new());
     assert_eq!(
-        files_with(dir.path(), &f32_bytes(&gone_vec)),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        files_with(dir.path(), &f32_bytes(&embedding(998, 32))),
+        vector_in(dir.path(), &embedding(998, 256)),
         Vec::<String>::new()
     );
     assert_eq!(
@@ -467,7 +473,7 @@ fn erase_leaves_no_byte_of_the_memory_in_any_file() {
     for (i, id) in kept.iter().enumerate() {
         assert_eq!(db.get_memory(*id).unwrap().content, KEPT[i]);
         let top = db
-            .recall_similar(&embedding(100 + i as u64, 32), 1)
+            .recall_similar(&embedding(100 + i as u64, 256), 1)
             .unwrap();
         assert_eq!(top[0].0, *id);
     }
@@ -504,10 +510,7 @@ fn erase_then_crash_never_brings_anything_back() {
         files_with(dir.path(), GONE.as_bytes()),
         Vec::<String>::new()
     );
-    assert_eq!(
-        files_with(dir.path(), &f32_bytes(&gone_vec)),
-        Vec::<String>::new()
-    );
+    assert_eq!(vector_in(dir.path(), &gone_vec), Vec::<String>::new());
 }
 
 #[test]
@@ -533,7 +536,7 @@ fn a_crash_after_the_records_is_finished_by_the_next_open() {
     // Not finished yet: copies remain (a moved old copy in free space, the
     // legacy files, the old index snapshot with the vector).
     assert!(!files_with(dir.path(), GONE.as_bytes()).is_empty());
-    assert!(!files_with(dir.path(), &f32_bytes(&gone_vec)).is_empty());
+    assert!(!vector_in(dir.path(), &gone_vec).is_empty());
 
     let db = open(dir.path());
     assert!(!dir.path().join("erase.pending").exists());
@@ -550,10 +553,7 @@ fn a_crash_after_the_records_is_finished_by_the_next_open() {
         files_with(dir.path(), b"ERASE-ME-7d41c2"),
         Vec::<String>::new()
     );
-    assert_eq!(
-        files_with(dir.path(), &f32_bytes(&gone_vec)),
-        Vec::<String>::new()
-    );
+    assert_eq!(vector_in(dir.path(), &gone_vec), Vec::<String>::new());
     assert_eq!(
         files_with(dir.path(), GONE_TAG.as_bytes()),
         Vec::<String>::new()
@@ -563,10 +563,7 @@ fn a_crash_after_the_records_is_finished_by_the_next_open() {
         files_with(dir.path(), GONE.as_bytes()),
         Vec::<String>::new()
     );
-    assert_eq!(
-        files_with(dir.path(), &f32_bytes(&gone_vec)),
-        Vec::<String>::new()
-    );
+    assert_eq!(vector_in(dir.path(), &gone_vec), Vec::<String>::new());
     let db = open(dir.path());
     assert_eq!(db.memory_count(), 3);
 }
@@ -621,7 +618,7 @@ fn a_cascade_that_is_the_whole_database_leaves_nothing() {
     db.close().unwrap();
     for seed in [1, 2] {
         assert_eq!(
-            files_with(dir.path(), &f32_bytes(&embedding(seed, 32))),
+            vector_in(dir.path(), &embedding(seed, 256)),
             Vec::<String>::new()
         );
     }
@@ -652,7 +649,7 @@ fn erasing_the_last_memories_one_by_one_leaves_nothing() {
     db.close().unwrap();
     for seed in [3, 4] {
         assert_eq!(
-            files_with(dir.path(), &f32_bytes(&embedding(seed, 32))),
+            vector_in(dir.path(), &embedding(seed, 256)),
             Vec::<String>::new()
         );
     }
@@ -758,7 +755,7 @@ fn recall_of_unrelated_queries_is_unchanged_by_erase() {
     let all: Vec<MemoryId> = (0..400u64)
         .map(|i| store(&db, &format!("memory number {i} about topic {}", i % 17), i))
         .collect();
-    let queries: Vec<Vec<f32>> = (0..40u64).map(|i| embedding(10_000 + i, 32)).collect();
+    let queries: Vec<Vec<f32>> = (0..40u64).map(|i| embedding(10_000 + i, 256)).collect();
     let k = 5;
     let before: Vec<Vec<MemoryId>> = queries
         .iter()
@@ -846,7 +843,7 @@ fn receipt_carries_hashes_and_steps_never_content() {
     assert_eq!(e.content_sha256, hex(GONE.as_bytes()));
     assert_eq!(
         e.embedding_sha256.as_deref(),
-        Some(hex(&f32_bytes(&embedding(999, 32))).as_str())
+        Some(hex(&f32_bytes(&embedding(999, 256))).as_str())
     );
     assert!(receipt.erased_at_us >= started);
     assert_eq!(receipt.profiles_to_review, vec![profile]);

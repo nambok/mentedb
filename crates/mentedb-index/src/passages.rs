@@ -245,12 +245,16 @@ impl PassageIndex {
         }
         let write = || -> MenteResult<()> {
             let held = self.owners.read().held.clone();
-            let vectors = self.vectors.serialize()?;
-            // What serializing `(stamp, held, vectors)` gives, without a
-            // second copy of the vectors in memory.
-            let head = bincode::serialize(&(stamp, held, vectors.len() as u64))
+            let vectors = self.vectors.copy();
+            // What serializing `(stamp, held, vectors as bytes)` gives, never
+            // all of it in memory.
+            let head = bincode::serialize(&(stamp, held, vectors.size()?))
                 .map_err(|e| MenteError::Serialization(e.to_string()))?;
-            crate::Written::beside(path, &[&head, &vectors])?.put()
+            let written = crate::Written::beside(path, |file| {
+                file.write_all(&head)?;
+                vectors.write(file)
+            })?;
+            written.put()
         };
         write().inspect_err(|_| self.changed.store(true, Ordering::Release))
     }
@@ -308,13 +312,16 @@ impl PassageIndex {
 }
 
 fn read(path: &Path, ef_search: usize) -> Option<([u8; STAMP], Held, HnswIndex)> {
-    let data = std::fs::read(path).ok()?;
-    let (stamp, held, vectors): ([u8; STAMP], Held, &[u8]) = bincode::deserialize(&data).ok()?;
-    Some((
-        stamp,
-        held,
-        HnswIndex::deserialize(vectors, ef_search).ok()?,
-    ))
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+    let (stamp, held, left): ([u8; STAMP], Held, u64) =
+        crate::read_bincode(&mut file, size).ok()?;
+    if left > size {
+        return None;
+    }
+    let vectors = HnswIndex::read_from(&mut file, left, ef_search).ok()?;
+    Some((stamp, held, vectors))
 }
 
 /// Overwrite the stamp of an existing file. A crash half way leaves a stamp

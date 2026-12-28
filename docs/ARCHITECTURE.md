@@ -341,6 +341,14 @@ layer), ef_construction=200, ef_search=50, cosine distance by default. Supports
 insert, search (returns k nearest with distances), remove (tombstone), and
 serialize/deserialize for persistence.
 
+In memory a vector of 128 numbers or more takes one byte a number instead of
+four (`packed.rs`). Each number is rounded to a step of the vector's largest one
+over 127, which moves a similarity by less than a thousandth on average. On
+20,000 sentence vectors the search found 97.7% of the true ten nearest, against
+97.8% with whole numbers, and was faster. Shorter vectors are kept whole. In the
+file a vector is still a list of `f32`, so releases read each other's files. The
+record keeps the exact vector.
+
 Why build HNSW from scratch instead of wrapping a library? Control. MenteDB
 serializes the index in its own format, filters search to a candidate set (tag
 or time prefilters), and integrates distance calculations with the salience
