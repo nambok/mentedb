@@ -590,10 +590,14 @@ mod tests {
         );
         assert!(node.is_valid_at(node.created_at));
 
+        node.created_at -= 2_000_000;
         node.invalidate(node.created_at + 1_000_000);
         assert!(node.is_invalidated());
         assert!(node.is_valid_at(node.created_at));
         assert!(!node.is_valid_at(node.created_at + 1_000_000));
+        // One that ends in an hour has an end and still holds.
+        node.invalidate(now_micros() + 3_600_000_000);
+        assert!(!node.is_invalidated() && node.has_an_end());
     }
 
     #[test]
