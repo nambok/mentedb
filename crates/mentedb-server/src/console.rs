@@ -92,7 +92,7 @@ const PAGE: &str = r##"<!doctype html>
     </div>
     <textarea id="mql" spellcheck="false"
       style="width:100%;height:110px;margin-top:10px;box-sizing:border-box;background:#0b0b0d;color:#e4e4e7;border:1px solid #1f1f23;border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:13px"
-      placeholder="RECALL WHERE memory_type = &quot;semantic&quot; LIMIT 20"></textarea>
+      placeholder="RECALL WHERE type = semantic LIMIT 20"></textarea>
     <p class="muted" style="margin-top:6px">Runs raw MQL through the engine. Read only browsing, no context assembly. Results ordered by score.</p>
     <table><thead><tr><th>Content</th><th>Type</th><th>Agent</th><th>Score</th></tr></thead>
     <tbody id="qrows"></tbody></table>

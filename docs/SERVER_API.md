@@ -903,7 +903,9 @@ Run an MQL query and get an assembled context window. Read.
 Optional `agent_id` and `user_id` limit the query to that owner's memories plus
 shared ones. With a token bound to an agent it always runs for that agent.
 
-`context` is the formatted context text. An MQL error is `400`. Queries
+`context` is the formatted context text. An MQL error is `400`, also
+for a word the query language does not know and a filter that means nothing. A
+list shows what is true now, or what was known and true `AS OF` a time. Queries
 only read: `FORGET`, `RELATE` and `CONSOLIDATE` are refused with the endpoint to
 use instead. `TRAVERSE` takes one condition, `WHERE edge_type = <type>`, which
 limits the edges it follows.
@@ -949,7 +951,8 @@ curl -X POST http://localhost:6677/v1/recall_for_action \
 ### `POST /process_turn`
 
 The full per turn pipeline in one call: embed the message, recall context,
-store the turn, extract and reconcile facts. Write. Delta serving (only what
+store both sides of the turn and link them. Finding facts in turns is
+[enrichment](#post-enrich), which needs a model. Write. Delta serving (only what
 changed since the owner's last turn) is tracked per database, agent and user
 across requests. The user's message and the assistant's reply are stored as two
 memories, tagged `role:user` and `role:assistant`: `stored_ids` holds both, and

@@ -40,8 +40,9 @@ python benchmarks/longmemeval/evaluate_all.py
 
 ## How It Works
 
-This section describes `run_benchmark.py`. The committed published run was made
-with a different script; see "Published result" below.
+This section describes `run_benchmark.py`. The files in `results/` were made with a
+different script, `run_enriched.py`, and are withdrawn; see
+[results/README.md](results/README.md).
 
 1. **Ingest**: Each chat session from the dataset is stored into MenteDB with its timestamp
    as metadata. Sessions are ingested chronologically, simulating a real conversation history.

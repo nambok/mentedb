@@ -152,9 +152,9 @@ MENTEDB_CONTRADICTION_POLICY=flag mentedb-server --data-dir ./data
 ## Step 4: Use it
 
 Every turn goes through one call. **`process_turn`** embeds the message, runs
-hybrid recall (vector + keyword), stores the turn, extracts simple facts with
-rules, links related memories, checks for contradictions, and returns
-attention-ordered context for your prompt. It needs no LLM.
+hybrid recall (vector + keyword), stores both sides of the turn and links them,
+and returns attention-ordered context for your prompt. It needs no LLM; finding
+facts in the turns does.
 
 **REST:**
 

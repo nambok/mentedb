@@ -44,7 +44,15 @@ impl<'a> Parser<'a> {
 
     pub fn parse(tokens: &[Token]) -> MenteResult<Statement> {
         let mut parser = Parser::new(tokens);
-        parser.parse_statement()
+        let statement = parser.parse_statement()?;
+        let rest = parser.peek();
+        if rest.kind != TokenKind::Eof {
+            return Err(MenteError::Query(format!(
+                "did not understand '{}' at position {}",
+                rest.lexeme, rest.position
+            )));
+        }
+        Ok(statement)
     }
 
     fn peek(&self) -> &Token {
@@ -103,72 +111,82 @@ impl<'a> Parser<'a> {
         let mut limit = None;
         let mut order_by = None;
 
-        // NEAR [vector]
-        if self.at(TokenKind::Near) {
-            self.advance();
-            near = Some(self.parse_vector()?);
-        }
-
-        // WHERE clause. Parse the full boolean expression, then keep the common
-        // pure-AND case as a flat filter list (so the planner's index selection is
-        // unchanged); only fall back to the tree when OR, NOT, or grouping appears.
-        if self.at(TokenKind::Where) {
-            self.advance();
-            let cond = self.parse_condition()?;
-            match flatten_pure_and(&cond) {
-                Some(leaves) => filters = leaves,
-                None => condition = Some(cond),
+        // The clauses, in any order and each at most once. Whatever is left
+        // over is an error (see `parse`): a query never runs without a part of
+        // what it says.
+        let mut seen = Vec::new();
+        let mut as_of = None;
+        loop {
+            let tok = self.peek();
+            if !matches!(
+                tok.kind,
+                TokenKind::Near
+                    | TokenKind::Where
+                    | TokenKind::OrderBy
+                    | TokenKind::Limit
+                    | TokenKind::As
+            ) {
+                break;
             }
-        }
-
-        // ORDER BY field
-        if self.at(TokenKind::OrderBy) {
-            self.advance();
-            // consume optional "BY"
-            if self.at(TokenKind::By) {
-                self.advance();
+            if seen.contains(&tok.kind) {
+                return Err(MenteError::Query(format!(
+                    "'{}' at position {} was given before",
+                    tok.lexeme, tok.position
+                )));
             }
-            let field = self.parse_field()?;
-            // Optional direction; ASC (the default) or DESC.
-            let descending = if self.at(TokenKind::Desc) {
-                self.advance();
-                true
-            } else {
-                if self.at(TokenKind::Asc) {
-                    self.advance();
+            seen.push(tok.kind);
+            let clause = self.advance().kind;
+            match clause {
+                TokenKind::Near => near = Some(self.parse_vector()?),
+                // Parse the full boolean expression, then keep the common
+                // pure-AND case as a flat filter list (so the planner's index
+                // selection is unchanged); only fall back to the tree when OR,
+                // NOT, or grouping appears.
+                TokenKind::Where => {
+                    let cond = self.parse_condition()?;
+                    match flatten_pure_and(&cond) {
+                        Some(leaves) => filters = leaves,
+                        None => condition = Some(cond),
+                    }
                 }
-                false
-            };
-            order_by = Some(OrderBy { field, descending });
+                TokenKind::OrderBy => {
+                    // consume optional "BY"
+                    if self.at(TokenKind::By) {
+                        self.advance();
+                    }
+                    let field = self.parse_field()?;
+                    // Optional direction; ASC (the default) or DESC.
+                    let descending = self.at(TokenKind::Desc);
+                    if descending || self.at(TokenKind::Asc) {
+                        self.advance();
+                    }
+                    order_by = Some(OrderBy { field, descending });
+                }
+                TokenKind::Limit => {
+                    let tok = self.advance();
+                    let n: usize = tok.lexeme.parse().map_err(|_| {
+                        MenteError::Query(format!("invalid limit value: {}", tok.lexeme))
+                    })?;
+                    limit = Some(n);
+                }
+                // AS OF <timestamp>: what was true at that time.
+                _ => {
+                    self.expect(TokenKind::Of)?;
+                    let tok = self.advance();
+                    let t: i64 = tok.lexeme.parse().map_err(|_| {
+                        MenteError::Query(format!("invalid AS OF timestamp: {}", tok.lexeme))
+                    })?;
+                    as_of = Some(Filter {
+                        field: Field::ValidAt,
+                        op: Operator::Eq,
+                        value: Value::Integer(t),
+                    });
+                }
+            }
         }
-
-        // LIMIT n
-        if self.at(TokenKind::Limit) {
-            self.advance();
-            let tok = self.advance();
-            let n: usize = tok
-                .lexeme
-                .parse()
-                .map_err(|_| MenteError::Query(format!("invalid limit value: {}", tok.lexeme)))?;
-            limit = Some(n);
-        }
-
-        // AS OF <timestamp> — point-in-time temporal filter. Added as a ValidAt
-        // filter so it flows through the same pipeline as WHERE clauses.
-        if self.at(TokenKind::As) {
-            self.advance();
-            self.expect(TokenKind::Of)?;
-            let tok = self.advance();
-            let t: i64 = tok.lexeme.parse().map_err(|_| {
-                MenteError::Query(format!("invalid AS OF timestamp: {}", tok.lexeme))
-            })?;
-            let valid_at = Filter {
-                field: Field::ValidAt,
-                op: Operator::Eq,
-                value: Value::Integer(t),
-            };
-            // AS OF must AND with whatever WHERE produced. In the tree case, wrap
-            // it in; otherwise it is just another top-level AND leaf.
+        // AS OF flows through the same pipeline as WHERE and must AND with
+        // whatever that produced: wrapped around a tree, or one more leaf.
+        if let Some(valid_at) = as_of {
             match condition.take() {
                 Some(c) => {
                     condition = Some(Condition::And(vec![c, Condition::Leaf(valid_at)]));
@@ -427,7 +445,11 @@ impl<'a> Parser<'a> {
             TokenKind::StringLit => {
                 // Strip surrounding quotes
                 let inner = tok.lexeme[1..tok.lexeme.len() - 1].to_string();
-                // Check if this looks like a UUID inside quotes
+                // A tag or a text is compared as written, also one that looks
+                // like an id.
+                if matches!(field, Field::Tag | Field::Content) {
+                    return Ok(Value::Text(inner));
+                }
                 if let Ok(uuid) = inner.parse::<MemoryId>() {
                     return Ok(Value::Uuid(uuid.into()));
                 }

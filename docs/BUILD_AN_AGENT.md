@@ -25,9 +25,8 @@ memories as `context`. On the first turn `context` is empty because
 nothing has been learned yet. By turn two it carries the facts, preferences, and
 corrections from earlier in the conversation, and across sessions.
 
-The embedded `process_turn` needs no LLM: it extracts simple facts with rules
-and flags contradictions by embedding similarity. LLM extraction (pulling
-preferences and corrections out of a conversation as separate memories) is a
+The embedded `process_turn` needs no LLM: it stores both sides of the turn and
+links them. LLM extraction (pulling facts, preferences and corrections out of a conversation as separate memories) is a
 layer on top. On **cloud** that is wired up for you. When **self-hosting** you
 set `MENTEDB_LLM_PROVIDER` and `MENTEDB_LLM_API_KEY` and call `ingest` (SDK
 `db.ingest(conversation)`, or `POST /v1/ingest` on the server). There is no

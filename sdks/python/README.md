@@ -62,7 +62,7 @@ with MenteDB("./agent-memory") as db:
     )
 
     # Recall memories with MQL
-    result = db.recall("RECALL tag:deployment LIMIT 5")
+    result = db.recall('RECALL memories WHERE tag = "deployment" LIMIT 5')
     print(result.text)
 
     # Vector similarity search

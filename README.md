@@ -50,17 +50,17 @@ Then install **one** of these, not both:
 |---|---|---|
 | **Install** | `/plugin install mentedb-local@mentedb` | `/plugin install mentedb@mentedb` |
 | **Account** | None | A MenteDB account |
-| **Key** | None | `MENTEDB_API_KEY`, from [app.mentedb.com/connect](https://app.mentedb.com/connect) |
+| **Sign in** | Not needed | Once, with `/mentedb:login` |
 | **Memories are kept** | In `~/.mentedb` on your computer | In MenteDB Cloud, the same on all your devices |
 | **Model that writes the facts** | The Claude account already signed in to Claude Code. It counts toward your normal usage | Included |
 
-For the cloud plugin, set the key in the environment Claude Code runs with:
+For the cloud plugin, sign in once. This opens your browser, where you approve:
 
-```bash
-export MENTEDB_API_KEY=mdb_...
+```
+/mentedb:login
 ```
 
-Start a new session and you are done. The [Claude Code guide](https://mentedb.com/docs/claude-code) says how the two differ and how to move from one to the other.
+On a machine without a person, set `MENTEDB_API_KEY` to a key from [app.mentedb.com/sessions](https://app.mentedb.com/sessions) instead. The [Claude Code guide](https://mentedb.com/docs/claude-code) says how the two differ and how to move from one to the other.
 
 For any other tool, one command sets it up on your own computer:
 

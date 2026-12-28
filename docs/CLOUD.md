@@ -64,10 +64,10 @@ and Node, cloud and self-hosted.
 ## What runs for you
 
 In the background, every few hours, the platform runs the upkeep a self-hoster
-would have to schedule: it distills recent turns into facts, merges near
-duplicates, decays salience, and forgets what has gone cold, and once a day it
-rebuilds your profile from the facts that survive. You do nothing. That is the
-whole point of cloud.
+would have to schedule: it distills recent turns into facts and merges near
+duplicates, and once a day it rebuilds your profile. Memories nobody uses rank
+lower, and your turns are kept. You do nothing. That is the whole point of
+cloud.
 
 ---
 

@@ -137,6 +137,7 @@ REST:
 ```bash
 # Write with provenance (a top level session_id works as a shorthand).
 curl -X POST localhost:6677/v1/memories -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{"agent_id": "...", "memory_type": "semantic", "content": "...",
        "provenance": {"session_id": "conv-7", "source": "chat", "source_ref": "msg-42"}}'
 
@@ -149,6 +150,7 @@ curl localhost:6677/v1/memories/$ID -H "Authorization: Bearer $TOKEN"
 # Filter a listing or a search.
 curl "localhost:6677/v1/memories?session_id=conv-7&source=chat" -H "Authorization: Bearer $TOKEN"
 curl -X POST localhost:6677/v1/search/hybrid -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{"query": "trip plans", "session_id": "conv-7"}'
 ```
 

@@ -21,7 +21,7 @@ pub struct ForgetResult {
     pub audit_log_entry: String,
 }
 
-/// Engine that implements the right-to-deletion (GDPR forget).
+/// Picks what a forget request covers. `MenteDb::erase` removes data for good.
 pub struct ForgetEngine;
 
 impl ForgetEngine {

@@ -4432,6 +4432,18 @@ impl MenteDb {
             (Some(ids), Some(v)) => Some(ids.intersection(v).copied().collect()),
             (ids, v) => ids.or_else(|| v.clone()),
         };
+        // A list shows what was true then, `AS OF` a time, or what is true now.
+        let at = match plan {
+            QueryPlan::VectorSearch {
+                filters, condition, ..
+            }
+            | QueryPlan::TagScan {
+                filters, condition, ..
+            } => as_of(filters, condition.as_ref()),
+            QueryPlan::TemporalScan { filters, .. } => as_of(filters, None),
+            _ => None,
+        }
+        .unwrap_or(now);
         match plan {
             QueryPlan::VectorSearch {
                 query,
@@ -4477,7 +4489,6 @@ impl MenteDb {
                 };
                 let filtered =
                     condition.is_some() || filters.iter().any(|f| f.op != Operator::SimilarTo);
-                let at = as_of(filters, condition.as_ref()).unwrap_or(now);
                 // LIMIT counts results that pass the WHERE clause, so fetch
                 // deeper until enough do, nothing is left, or the limit on
                 // how many memories one query may load is reached.
@@ -4549,7 +4560,7 @@ impl MenteDb {
                         filters,
                         condition.as_ref(),
                         k,
-                        now,
+                        (at, now),
                         false,
                     ) {
                         return Ok(top);
@@ -4571,7 +4582,7 @@ impl MenteDb {
                         filters,
                         condition.as_ref(),
                         stop_at,
-                        now,
+                        (at, now),
                     )
                 } else {
                     // No query to be relevant to: the freshest of the tagged
@@ -4594,13 +4605,14 @@ impl MenteDb {
                             filters,
                             condition.as_ref(),
                             k,
-                            now,
+                            (at, now),
                             true,
                         )
                     {
                         return Ok(top);
                     }
-                    let mut scored = self.load_matching(tagged.as_ref(), &[], None, None, now);
+                    let mut scored =
+                        self.load_matching(tagged.as_ref(), &[], None, None, (at, now));
                     for sm in &mut scored {
                         sm.score = self.decayed_salience_at(&sm.memory, now);
                     }
@@ -4657,13 +4669,13 @@ impl MenteDb {
                 if let Some(ob) = order_by
                     && self.salience_top_k_applies(ob)
                     && let Some(top) =
-                        self.salience_top_k(candidates.as_ref(), filters, None, k, now, false)
+                        self.salience_top_k(candidates.as_ref(), filters, None, k, (at, now), false)
                 {
                     return Ok(top);
                 }
                 let stop_at = if order_by.is_none() { Some(k) } else { None };
                 let mut scored =
-                    self.load_matching(candidates.as_ref(), filters, None, stop_at, now);
+                    self.load_matching(candidates.as_ref(), filters, None, stop_at, (at, now));
                 if let Some(ob) = order_by {
                     self.apply_order_by(&mut scored, ob, now);
                 }
@@ -4732,8 +4744,8 @@ impl MenteDb {
     }
 
     /// Load the memories among `candidates` (every memory when None) that
-    /// satisfy the WHERE clause as of `now`, in page order, stopping after
-    /// `stop_at` matches when given.
+    /// satisfy the WHERE clause as of `now` and were true at `at`, in page
+    /// order, stopping after `stop_at` matches when given.
     ///
     /// Page ids are copied out of the page map before any load, so writers
     /// (which take the page map for writing) never wait on this scan.
@@ -4743,7 +4755,7 @@ impl MenteDb {
         filters: &[Filter],
         condition: Option<&Condition>,
         stop_at: Option<usize>,
-        now: u64,
+        (at, now): (Timestamp, Timestamp),
     ) -> Vec<ScoredMemory> {
         let mut pages: Vec<PageId> = {
             let pm = self.page_map.read();
@@ -4766,7 +4778,7 @@ impl MenteDb {
                 Some(cond) => self.condition_matches(cond, &memory, now),
                 None => filters.iter().all(|f| self.filter_matches(f, &memory, now)),
             };
-            if keep {
+            if keep && self.true_at(&memory, at, now) {
                 out.push(ScoredMemory { memory, score: 1.0 });
             }
         }
@@ -4932,9 +4944,8 @@ impl MenteDb {
     /// same value `compute_decayed_salience` reports (a decay exempt memory
     /// keeps its stored value); the stored base salience is internal and is
     /// never compared. Confidence does not decay and is compared as stored. The
-    /// planner rejects any other operator or value type on these four fields,
-    /// and a plan built around it that still carries one matches nothing.
-    /// Unhandled type, tag, content and time combinations stay permissive.
+    /// planner rejects any other operator or value type, and a plan built
+    /// around it that still carries one matches nothing.
     fn filter_matches(&self, f: &Filter, node: &MemoryNode, now: u64) -> bool {
         // IN: the field matches any element of the list (reusing per-field
         // equality, so `type IN [...]`, `tag IN [...]`, `content IN [...]` all work).
@@ -4991,11 +5002,13 @@ impl MenteDb {
             (Field::Session | Field::Source, _) => false,
             (Field::Salience, v) => Self::score_cmp(self.decayed_salience_at(node, now), f.op, v),
             (Field::Confidence, v) => Self::score_cmp(node.confidence, f.op, v),
-            // AS OF <t>: keep only memories whose validity window contains t.
-            (Field::ValidAt, v) => Self::value_f64(v)
-                .map(|t| node.is_valid_at(t as u64))
-                .unwrap_or(true),
-            _ => true,
+            // AS OF <t>: what was known and true at t.
+            (Field::ValidAt, v) => {
+                Self::value_f64(v).is_some_and(|t| recall::node_active_at(node, t as u64, now))
+            }
+            // The planner refuses these. One that arrives anyway matches
+            // nothing: a filter that is not understood must not open the store.
+            (Field::Type | Field::Tag | Field::Content, _) => false,
         }
     }
 

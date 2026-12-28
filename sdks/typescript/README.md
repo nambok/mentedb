@@ -52,7 +52,7 @@ const id = db.store({
 const hits = db.search(queryEmbedding, 5);
 
 // MQL recall with token budget
-const ctx = db.recall('RECALL similar("deploy key rotation") LIMIT 10');
+const ctx = db.recall('RECALL memories WHERE content ~> "deploy key rotation" LIMIT 10');
 
 // Relate memories
 db.relate(id, otherId, EdgeType.Supersedes);
