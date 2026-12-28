@@ -149,6 +149,7 @@ pub async fn store_memory(
             use_links: None,
             intention: crate::handlers_intentions::parse_intention(&req)?,
             changes: Vec::new(),
+            forgotten: Vec::new(),
         };
     let session_id = node.session_id().map(str::to_string);
     let user_id = node.user_id;
@@ -239,7 +240,7 @@ pub async fn forget_memory(
             .map_err(|_| ApiError::NotFound(format!("memory {id} not found")))?;
         check_owner(&agent, &node)?;
     }
-    db.forget(id).map_err(|e| {
+    db.forget_as_asked(id).map_err(|e| {
         error!("forget failed: {e}");
         ApiError::Internal(format!("forget failed: {e}"))
     })?;
@@ -695,6 +696,7 @@ async fn run_extraction(
             use_links: None,
             intention: None,
             changes: Vec::new(),
+            forgotten: Vec::new(),
         };
         if let Some(renamed) = &memory.renamed {
             renamed.note_on(&mut node);
@@ -1236,7 +1238,7 @@ pub async fn admin_delete_memory(
 ) -> Result<impl IntoResponse, ApiError> {
     crate::auth::admin_authorized(&headers, &state.admin_key)?;
     let id = memory_id_param(&params)?;
-    db.forget(id)
+    db.forget_as_asked(id)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({ "status": "deleted", "id": id.to_string() })))
 }

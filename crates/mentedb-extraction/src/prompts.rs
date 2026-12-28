@@ -216,6 +216,44 @@ pub fn already_known_prompt(known: &[&str]) -> String {
     )
 }
 
+/// What the user asked to have forgotten, for the end of a prompt that draws
+/// facts from a conversation. Empty when there is nothing.
+///
+/// `since` was forgotten after the conversation took place: nothing in it
+/// brings that back. `before` was forgotten earlier: the user may tell it
+/// again, the assistant may not. The two are numbered from one on, `since`
+/// first.
+pub fn forgotten_prompt(since: &[&str], before: &[&str]) -> String {
+    let list = |from: usize, texts: &[&str]| {
+        let lines = texts.iter().enumerate();
+        lines
+            .map(|(i, t)| format!("{}. {t}\n", from + i + 1))
+            .collect::<String>()
+    };
+    let mut out = String::new();
+    if !since.is_empty() {
+        out += &format!(
+            "\n\nSince this was said, the user asked for these to be forgotten:\n{}\
+             Do not write down again what they say, whoever says it here. Every other fact told \
+             here is still wanted, also one told in the same message or about the same people and \
+             things: write it so that it does not give away what was forgotten.",
+            list(0, since)
+        );
+    }
+    if !before.is_empty() {
+        out += &format!(
+            "\n\nThe user asked for these to be forgotten:\n{}\
+             They must not come back by themselves. Leave out what one of them says, any part of \
+             it, and that it was forgotten, when the user asks for that, when the assistant \
+             mentions it, or when it only shows through in something else. When the user speaks of \
+             it again of their own accord as something that is so today, in full or in passing, or \
+             tells how it is now, they decide again: it is a fact like any other.",
+            list(since.len(), before)
+        );
+    }
+    out
+}
+
 /// Returns a verification prompt for the second extraction pass.
 /// Given the first pass results, asks the LLM to find what was missed.
 pub fn extraction_verification_prompt(first_pass_facts: &str) -> String {

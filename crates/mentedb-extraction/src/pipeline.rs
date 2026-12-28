@@ -93,11 +93,22 @@ impl<P: ExtractionProvider> ExtractionPipeline<P> {
         conversation: &str,
         known: &[&str],
     ) -> Result<ExtractionResult, ExtractionError> {
+        self.extract_beside(conversation, known, "").await
+    }
+
+    /// [`Self::extract_knowing`], leaving out what the user asked to have
+    /// forgotten: the text of [`crate::prompts::forgotten_prompt`].
+    pub async fn extract_beside(
+        &self,
+        conversation: &str,
+        known: &[&str],
+        forgotten: &str,
+    ) -> Result<ExtractionResult, ExtractionError> {
         use crate::prompts::{
             already_known_prompt, extraction_system_prompt, extraction_verification_prompt,
         };
 
-        let known = already_known_prompt(known);
+        let known = already_known_prompt(known) + forgotten;
         let system_prompt = format!("{}{known}", extraction_system_prompt());
         let raw_response = self.provider.extract(conversation, &system_prompt).await?;
 
@@ -370,12 +381,25 @@ impl<P: ExtractionProvider> ExtractionPipeline<P> {
         existing_memories: &[MemoryNode],
         embedding_provider: &dyn EmbeddingProvider,
     ) -> Result<ProcessedExtractionResult, ExtractionError> {
+        self.process_beside(conversation, existing_memories, "", embedding_provider)
+            .await
+    }
+
+    /// [`Self::process`], leaving out what the user asked to have forgotten:
+    /// the text of [`crate::prompts::forgotten_prompt`].
+    pub async fn process_beside(
+        &self,
+        conversation: &str,
+        existing_memories: &[MemoryNode],
+        forgotten: &str,
+        embedding_provider: &dyn EmbeddingProvider,
+    ) -> Result<ProcessedExtractionResult, ExtractionError> {
         let known: Vec<&str> = existing_memories
             .iter()
             .filter(|m| !m.is_raw_turn() && !m.is_invalidated())
             .map(|m| m.content.as_str())
             .collect();
-        let full_result = self.extract_knowing(conversation, &known).await?;
+        let full_result = self.extract_beside(conversation, &known, forgotten).await?;
         let all_memories = full_result.memories;
         let entities = full_result.entities;
         let total_extracted = all_memories.len();

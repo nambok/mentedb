@@ -63,6 +63,9 @@ pub fn source_index_key(source: &str) -> String {
     format!("\0source:{source}")
 }
 
+/// Reserved bitmap key of the turns that note something to be left out.
+pub const FORGOTTEN_KEY: &str = "\0forgotten";
+
 /// How the hybrid-search legs (vector, keyword) are fused into one relevance
 /// score in `[0, 1]`.
 #[derive(Debug, Clone)]
@@ -534,6 +537,9 @@ impl IndexManager {
             }
             self.bitmap
                 .add_tag(node.id, &source_index_key(p.source.as_str()));
+        }
+        if !node.forgotten.is_empty() {
+            self.bitmap.add_tag(node.id, FORGOTTEN_KEY);
         }
     }
 

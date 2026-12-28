@@ -349,4 +349,14 @@ async fn the_extractor_is_shown_the_facts_that_are_known_and_only_those() {
     // With nothing known the prompt is what it always was.
     pipeline.process(asked, &[], &embedder).await.unwrap();
     assert!(!kept.0.lock().unwrap().contains("ALREADY IN MEMORY"));
+
+    use mentedb_extraction::prompts::forgotten_prompt;
+    assert_eq!(forgotten_prompt(&[], &[]), "");
+    let left_out = forgotten_prompt(&["The kiln is rented"], &["The cat is called Ada"]);
+    pipeline
+        .process_beside(asked, &[], &left_out, &embedder)
+        .await
+        .unwrap();
+    let prompt = kept.0.lock().unwrap().clone();
+    assert!(prompt.contains("\n1. The kiln is rented\n") && prompt.contains("\n2. The cat is"));
 }

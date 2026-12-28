@@ -307,6 +307,7 @@ impl MemoryService for MemoryServiceImpl {
             use_links: None,
             intention: mentedb::Intention::for_moment_or_time(Some(req.when), req.due, req.expires),
             changes: Vec::new(),
+            forgotten: Vec::new(),
         };
 
         let db = &*self.state.db;
@@ -418,7 +419,7 @@ impl MemoryService for MemoryServiceImpl {
                 "memory belongs to a different agent",
             ));
         }
-        db.forget(id).map_err(|e| {
+        db.forget_as_asked(id).map_err(|e| {
             error!("gRPC forget failed: {e}");
             Status::internal(format!("forget failed: {e}"))
         })?;

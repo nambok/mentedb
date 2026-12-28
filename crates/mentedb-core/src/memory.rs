@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::change::Change;
 use crate::error::{MenteError, MenteResult};
+use crate::forgotten::Forgotten;
 use crate::intention::Intention;
 use crate::passages::Passages;
 use crate::provenance::{Provenance, SourceKind, Speaker, Status};
@@ -133,6 +134,11 @@ pub struct MemoryNode {
     /// memory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
+    /// On a conversation turn: what is no longer to be taken from it, because
+    /// its owner asked to have it forgotten (see [`Forgotten`]). The engine
+    /// writes it; leave it empty when building a memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten: Vec<Forgotten>,
 }
 
 impl MemoryNode {
@@ -174,6 +180,7 @@ impl MemoryNode {
             use_links: None,
             intention: None,
             changes: Vec::new(),
+            forgotten: Vec::new(),
         }
     }
 

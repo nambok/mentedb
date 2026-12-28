@@ -1021,6 +1021,7 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         use_links: None,
         intention: crate::handlers_intentions::parse_intention(req)?,
         changes: Vec::new(),
+        forgotten: Vec::new(),
     })
 }
 

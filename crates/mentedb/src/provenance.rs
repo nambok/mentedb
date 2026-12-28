@@ -138,6 +138,11 @@ impl MenteDb {
                     node.use_links = stored.use_links.clone();
                 }
                 node.changes = changes_since(&stored, node);
+                // The writer may have read it before the request to forget.
+                if stored.forgotten.iter().any(|f| !node.forgotten.contains(f)) {
+                    node.valid_until = stored.valid_until;
+                }
+                node.forgotten = stored.forgotten;
             }
             None => {
                 if node.provenance.is_none() {
