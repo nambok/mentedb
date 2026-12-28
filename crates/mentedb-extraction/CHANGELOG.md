@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.2](https://github.com/nambok/mentedb/compare/mentedb-extraction-v0.55.1...mentedb-extraction-v0.55.2) - 2026-12-28
+
+### Fixed
+
+- a fact that was replaced is closed, not only linked ([#625](https://github.com/nambok/mentedb/pull/625))
+
 ## [0.55.1](https://github.com/nambok/mentedb/compare/mentedb-extraction-v0.55.0...mentedb-extraction-v0.55.1) - 2026-12-27
 
 ### Added
