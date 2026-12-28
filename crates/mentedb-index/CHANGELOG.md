@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.1](https://github.com/nambok/mentedb/compare/mentedb-index-v0.57.0...mentedb-index-v0.57.1) - 2026-12-28
+
+### Other
+
+- the vector indexes take about a third of the memory ([#640](https://github.com/nambok/mentedb/pull/640))
+
 ## [0.57.0](https://github.com/nambok/mentedb/compare/mentedb-index-v0.56.0...mentedb-index-v0.57.0) - 2026-12-28
 
 ### Fixed
