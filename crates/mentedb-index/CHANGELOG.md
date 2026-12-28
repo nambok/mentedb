@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.0](https://github.com/nambok/mentedb/compare/mentedb-index-v0.56.0...mentedb-index-v0.57.0) - 2026-12-28
+
+### Fixed
+
+- saving and opening the indexes hold one at a time in memory ([#634](https://github.com/nambok/mentedb/pull/634))
+
 ## [0.56.0](https://github.com/nambok/mentedb/compare/mentedb-index-v0.55.3...mentedb-index-v0.56.0) - 2026-12-28
 
 ### Added

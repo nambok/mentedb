@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.0](https://github.com/nambok/mentedb/compare/mentedb-v0.56.0...mentedb-v0.57.0) - 2026-12-28
+
+### Other
+
+- an erase overwrites and checks its files several pieces at a time ([#633](https://github.com/nambok/mentedb/pull/633))
+
 ## [0.56.0](https://github.com/nambok/mentedb/compare/mentedb-v0.55.3...mentedb-v0.56.0) - 2026-12-28
 
 ### Added
