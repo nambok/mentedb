@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.2](https://github.com/nambok/mentedb/compare/mentedb-v0.57.1...mentedb-v0.57.2) - 2026-12-28
+
+### Fixed
+
+- a memory merged with its copy is not reported as ended ([#642](https://github.com/nambok/mentedb/pull/642))
+
 ## [0.57.1](https://github.com/nambok/mentedb/compare/mentedb-v0.57.0...mentedb-v0.57.1) - 2026-12-28
 
 ### Other
