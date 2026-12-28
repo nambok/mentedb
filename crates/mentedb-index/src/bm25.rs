@@ -408,18 +408,19 @@ struct Bm25Snapshot {
 impl Bm25Index {
     pub fn save(&self, path: &std::path::Path) -> MenteResult<()> {
         let inner = self.inner.read();
-        let snapshot = Bm25Snapshot {
-            inverted: inner
-                .inverted
-                .iter()
-                .map(|(k, v)| (k.clone(), v.entries.clone()))
-                .collect(),
-            doc_lengths: inner.doc_lengths.iter().map(|(&k, &v)| (k, v)).collect(),
-            doc_count: inner.doc_count,
-            total_length: inner.total_length,
-        };
+        // The fields of `Bm25Snapshot`, borrowed: a copy of every posting
+        // list would be as large as the index.
+        let inverted: Vec<(&String, &Vec<(MemoryId, u32)>)> = inner
+            .inverted
+            .iter()
+            .map(|(k, v)| (k, &v.entries))
+            .collect();
+        let doc_lengths: Vec<(MemoryId, u32)> =
+            inner.doc_lengths.iter().map(|(&k, &v)| (k, v)).collect();
         let data =
-            bincode::serialize(&snapshot).map_err(|e| MenteError::Serialization(e.to_string()))?;
+            bincode::serialize(&(inverted, doc_lengths, inner.doc_count, inner.total_length))
+                .map_err(|e| MenteError::Serialization(e.to_string()))?;
+        drop(inner);
         crate::write_atomic(path, &data)?;
         Ok(())
     }
@@ -482,6 +483,25 @@ impl Default for Bm25Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_holds_the_fields_of_the_snapshot() {
+        let index = Bm25Index::new();
+        index.insert(MemoryId::new(), "a red door");
+        index.insert(MemoryId::new(), "a red gate");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bm25.bin");
+        index.save(&path).unwrap();
+        let read: Bm25Snapshot = bincode::deserialize(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((read.doc_count, read.doc_lengths.len()), (2, 2));
+        let red = read
+            .inverted
+            .iter()
+            .find(|(term, _)| term == "red")
+            .unwrap();
+        assert_eq!(red.1.len(), 2);
+        assert_eq!(read.total_length, index.inner.read().total_length);
+    }
 
     #[test]
     fn test_basic_search() {
