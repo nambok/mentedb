@@ -602,6 +602,7 @@ async fn store_document(
                     situation_vectors: None,
                     use_links: None,
                     intention: None,
+                    changes: Vec::new(),
                 }
             })
             .collect();

@@ -415,12 +415,15 @@ fn one_recall_loads_a_bounded_number_of_memories() {
 #[test]
 fn tag_queries_stop_early_and_return_what_loading_everything_would() {
     let mut rng = Rng(6);
+    // One clock for all, so that equal salience at an equal age is equal at
+    // whatever moment each database is asked.
+    let born = node(UserId::nil(), String::new(), Vec::new()).created_at;
     let nodes: Vec<MemoryNode> = (0..200)
         .map(|i| {
             let mut n = node(UserId::nil(), format!("note {i}"), Vec::new());
             n.tags = vec!["team".into()];
             n.salience = rng.next(10) as f32 / 10.0;
-            n.created_at -= rng.next(40) * 86_400_000_000;
+            n.created_at = born - rng.next(40) * 86_400_000_000;
             n.accessed_at = n.created_at;
             n
         })

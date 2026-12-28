@@ -176,6 +176,8 @@ macro_rules! by_name {
     };
 }
 
+pub(crate) use by_name;
+
 by_name!(Speaker: User = "user", Assistant = "assistant", Other = "other");
 by_name!(Status: Stated = "stated", Planned = "planned", Suggested = "suggested",
     Quoted = "quoted", Rejected = "rejected");

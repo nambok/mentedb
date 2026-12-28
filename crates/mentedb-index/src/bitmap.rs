@@ -96,6 +96,18 @@ impl BitmapIndex {
             .collect()
     }
 
+    /// How many tags that start with `prefix` are on a memory, not counting
+    /// `except`. Stops at `enough`.
+    pub fn count_used(&self, prefix: &str, except: &str, enough: usize) -> usize {
+        let inner = self.inner.read();
+        inner
+            .tag_bitmaps
+            .iter()
+            .filter(|(t, on)| t.starts_with(prefix) && *t != except && !on.is_empty())
+            .take(enough)
+            .count()
+    }
+
     /// Get memory ids that have ALL given tags (intersection).
     pub fn query_tags_and(&self, tags: &[&str]) -> Vec<MemoryId> {
         let inner = self.inner.read();

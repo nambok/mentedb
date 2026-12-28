@@ -42,7 +42,7 @@ use mentedb::injection::InjectionQuery;
 use mentedb::{HybridOptions, MemoryPatch};
 use mentedb_core::MemoryNode;
 use mentedb_core::error::MenteError;
-use mentedb_core::types::{AgentId, MemoryId, UserId};
+use mentedb_core::types::{AgentId, MemoryId};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -555,7 +555,7 @@ pub async fn recall_for_action(
         cfg.action_max_k,
     );
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let user_scope = crate::handlers::scope_user(&db, &req)?;
     let handle = db.handle.clone();
     let nodes = blocking("recall for action", move || {
         handle
@@ -766,7 +766,7 @@ pub async fn batch_search(
         .filter(|s| !s.is_empty())
         .map(String::from);
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let asked = crate::handlers::Asked::parse(req.get("user_id").and_then(|v| v.as_str()))?;
 
     // One embedding for every database: they share the server's embedder.
     let embedding = match (req.get("embedding"), &query_text) {
@@ -806,6 +806,7 @@ pub async fn batch_search(
                 return Ok(Err(format!("database '{lookup}' not found")));
             }
             let handle = dbs.get(&lookup, false)?;
+            let user_scope = asked.scope(&handle);
             let hits = handle
                 .recall_detailed(&mentedb::RecallRequest {
                     query_text: text.as_deref(),

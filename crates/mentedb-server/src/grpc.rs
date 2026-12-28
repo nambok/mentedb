@@ -306,6 +306,7 @@ impl MemoryService for MemoryServiceImpl {
             situation_vectors: None,
             use_links: None,
             intention: mentedb::Intention::for_moment_or_time(Some(req.when), req.due, req.expires),
+            changes: Vec::new(),
         };
 
         let db = &*self.state.db;
@@ -333,7 +334,8 @@ impl MemoryService for MemoryServiceImpl {
 
         let db = &*self.state.db;
         let agent = grpc_scope(&caller)?;
-        let window = db.recall_scoped(&req.query, agent, None).map_err(|e| {
+        let user = grpc_user(db, &req.user_id)?;
+        let window = db.recall_scoped(&req.query, agent, user).map_err(|e| {
             error!("gRPC recall failed: {e}");
             match e {
                 MenteError::Query(msg) => Status::invalid_argument(format!("query error: {msg}")),
@@ -371,6 +373,7 @@ impl MemoryService for MemoryServiceImpl {
         let results = db
             .recall_detailed(&mentedb::RecallRequest {
                 agent: grpc_scope(&caller)?,
+                user: grpc_user(db, &req.user_id)?,
                 order: mentedb::RecallOrder::Similarity,
                 options: mentedb::HybridOptions {
                     provenance: (!filter.is_empty()).then_some(&filter),
@@ -643,6 +646,14 @@ fn grpc_scope(caller: &Option<AuthenticatedAgent>) -> Result<Option<AgentId>, St
     }
 }
 
+/// Whose memories a call reads, as over REST.
+#[allow(clippy::result_large_err)]
+fn grpc_user(db: &mentedb::MenteDb, user_id: &str) -> Result<Option<UserId>, Status> {
+    crate::handlers::Asked::parse(Some(user_id))
+        .map(|asked| asked.scope(db))
+        .map_err(|_| Status::invalid_argument("invalid user_id"))
+}
+
 /// Refuse a memory owned by another agent than the one the token is bound to.
 #[allow(clippy::result_large_err)]
 fn check_grpc_owner(caller: &Option<AuthenticatedAgent>, node: &MemoryNode) -> Result<(), Status> {
@@ -789,6 +800,7 @@ mod tests {
 
         let recall_req = Request::new(pb::RecallRequest {
             query: "RECALL memories LIMIT 100".into(),
+            ..Default::default()
         });
         let resp = svc.recall(recall_req).await.unwrap();
         let inner = resp.into_inner();
@@ -902,6 +914,7 @@ mod tests {
                 k: 5,
                 session_id: "s1".into(),
                 source: String::new(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1320,6 +1333,7 @@ mod tests {
         let r = svc
             .recall(Request::new(pb::RecallRequest {
                 query: "RECALL memories LIMIT 10".into(),
+                ..Default::default()
             }))
             .await;
         assert!(r.is_err());
@@ -1415,7 +1429,12 @@ mod tests {
         let (state, _tmp) = make_test_state();
         let svc = MemoryServiceImpl { state };
         let query = format!("FORGET {}", MemoryId::new());
-        let err = svc.recall(Request::new(pb::RecallRequest { query })).await;
+        let err = svc
+            .recall(Request::new(pb::RecallRequest {
+                query,
+                ..Default::default()
+            }))
+            .await;
         assert_eq!(err.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
     #[tokio::test]
@@ -1445,6 +1464,7 @@ mod tests {
         );
         let mut r = Request::new(pb::RecallRequest {
             query: "RECALL memories LIMIT 10".into(),
+            ..Default::default()
         });
         r.metadata_mut().insert("authorization", with(token(one)));
         assert_eq!(svc.recall(r).await.unwrap().into_inner().memory_count, 1);
@@ -1499,6 +1519,7 @@ mod tests {
         );
         let mut recall = Request::new(pb::RecallRequest {
             query: "RECALL memories LIMIT 1".into(),
+            ..Default::default()
         });
         recall
             .metadata_mut()
@@ -1549,6 +1570,7 @@ mod tests {
         let svc = MemoryServiceImpl { state: s };
         let mut r = Request::new(pb::RecallRequest {
             query: "RECALL memories LIMIT 10".into(),
+            ..Default::default()
         });
         r.metadata_mut()
             .insert("authorization", "Bearer bad.tok".parse().unwrap());

@@ -62,6 +62,7 @@ pub(crate) mod test_helpers {
             situation_vectors: None,
             use_links: None,
             intention: None,
+            changes: Vec::new(),
         }
     }
 }

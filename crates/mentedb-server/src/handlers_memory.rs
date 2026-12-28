@@ -23,7 +23,7 @@ use crate::error::ApiError;
 use crate::handlers::{
     check_body_agent, check_owner, embed_query, memory_id_param, memory_node_to_json,
     parse_attributes, parse_edge_type, parse_embedding, parse_memory_type, parse_optional_uuid,
-    parse_provenance, parse_uuid, provenance_filter,
+    parse_provenance, parse_uuid, provenance_filter, scope_user,
 };
 use crate::state::AppState;
 use mentedb_core::provenance::SourceKind;
@@ -159,7 +159,7 @@ async fn search_hybrid(
         }
     };
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let user_scope = scope_user(&db, &req)?;
     let project = body_str(&req, "project");
     // Per request ranking options: an MMR diversity weight, the built in
     // lexical reranker, and relevance first selection (choose the top k on
@@ -283,7 +283,7 @@ async fn context(
     let message = body_str(&req, "message");
     let in_view = in_view(&req)?;
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let user_scope = scope_user(&db, &req)?;
     // What is in view is not sent again.
     exclude_ids.extend(in_view.iter().map(|v| v.id));
 
@@ -512,6 +512,16 @@ async fn history(
         .map_err(|e| engine_error("history", e))?;
     Ok(Json(json!({
         "memory": memory_node_to_json(&node),
+        "changes": node
+            .changes
+            .iter()
+            .map(|c| json!({
+                "at": c.at,
+                "what": c.what.as_str(),
+                "by": c.by.as_str(),
+                "other": c.other.map(|id| id.to_string()),
+            }))
+            .collect::<Vec<_>>(),
         "history": chain
             .iter()
             .filter(|n| visible(owner, n))
@@ -1010,6 +1020,7 @@ fn parse_node(agent: &Caller, req: &Value, now: u64) -> Result<MemoryNode, ApiEr
         situation_vectors: None,
         use_links: None,
         intention: crate::handlers_intentions::parse_intention(req)?,
+        changes: Vec::new(),
     })
 }
 

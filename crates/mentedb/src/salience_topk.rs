@@ -176,11 +176,13 @@ impl Ord for Visit {
 
 /// The best k matches seen so far, ordered by decayed salience descending,
 /// ties by page ascending: the order the full path's stable sort over a
-/// page ordered scan produces. With `newest_ties` the newer of a tie is first.
+/// page ordered scan produces. With `newest_ties` the newer of a tie is first,
+/// and the page decides between two of the same time.
 struct TopK {
     k: usize,
     newest_ties: bool,
-    items: Vec<(f32, u64, ScoredMemory)>,
+    /// Decayed salience, then what decides a tie, smallest first.
+    items: Vec<(f32, (u64, u64), ScoredMemory)>,
 }
 
 impl TopK {
@@ -203,9 +205,9 @@ impl TopK {
 
     fn offer(&mut self, eff: f32, page: PageId, memory: MemoryNode) {
         let tie = if self.newest_ties {
-            u64::MAX - memory.created_at
+            (u64::MAX - memory.created_at, page.0)
         } else {
-            page.0
+            (0, page.0)
         };
         let pos = self
             .items

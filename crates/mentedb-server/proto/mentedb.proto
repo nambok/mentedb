@@ -161,6 +161,9 @@ message StoreResponse {
 
 message RecallRequest {
     string query = 1;
+    // Whose memories, with the shared ones. "*" is everybody. Empty: only
+    // the shared ones when several users have memories here.
+    string user_id = 2;
 }
 
 message RecallResponse {
@@ -178,6 +181,8 @@ message SearchRequest {
     string session_id = 3;
     // Only memories from this kind of source (empty: any).
     string source = 4;
+    // Whose memories, as in RecallRequest.
+    string user_id = 5;
 }
 
 message SearchResult {

@@ -148,6 +148,7 @@ pub async fn store_memory(
             situation_vectors: None,
             use_links: None,
             intention: crate::handlers_intentions::parse_intention(&req)?,
+            changes: Vec::new(),
         };
     let session_id = node.session_id().map(str::to_string);
     let user_id = node.user_id;
@@ -266,7 +267,7 @@ pub async fn recall_memories(
 
     let agent_scope =
         crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let user_scope = scope_user(&db, &req)?;
     let window = db
         .recall_scoped(query, agent_scope, user_scope)
         .map_err(|e| {
@@ -305,7 +306,7 @@ pub async fn search_similar(
 
     let agent_scope =
         crate::handlers_memory::scope_agent(&agent, parse_optional_uuid(&req, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&req, "user_id")?.map(UserId);
+    let user_scope = scope_user(&db, &req)?;
     let results = db
         .recall_detailed(&mentedb::RecallRequest {
             agent: agent_scope,
@@ -693,6 +694,7 @@ async fn run_extraction(
             situation_vectors: None,
             use_links: None,
             intention: None,
+            changes: Vec::new(),
         };
         if let Some(renamed) = &memory.renamed {
             renamed.note_on(&mut node);
@@ -797,6 +799,46 @@ pub(crate) fn parse_optional_uuid(val: &Value, field: &str) -> Result<Option<Uui
             .map_err(|_| ApiError::BadRequest(format!("invalid UUID for '{field}'"))),
         None => Ok(None),
     }
+}
+
+/// The `user_id` that asks for the memories of every user.
+pub(crate) const EVERYBODY: &str = "*";
+
+/// Whose memories a search asks for.
+#[derive(Clone, Copy)]
+pub(crate) enum Asked {
+    User(UserId),
+    Everybody,
+    /// The request named nobody.
+    Nobody,
+}
+
+impl Asked {
+    pub(crate) fn parse(user_id: Option<&str>) -> Result<Self, ApiError> {
+        match user_id.filter(|s| !s.is_empty()) {
+            None => Ok(Self::Nobody),
+            Some(EVERYBODY) => Ok(Self::Everybody),
+            Some(id) => Uuid::parse_str(id)
+                .map(|id| Self::User(UserId(id)))
+                .map_err(|_| ApiError::BadRequest("invalid UUID for 'user_id'".into())),
+        }
+    }
+
+    /// The users to search in `db`. With several of them in it and none named,
+    /// only what is shared, so that a forgotten `user_id` never puts the
+    /// memories of one user in front of another.
+    pub(crate) fn scope(self, db: &mentedb::MenteDb) -> Option<UserId> {
+        match self {
+            Self::User(user) => Some(user),
+            Self::Everybody => None,
+            Self::Nobody => db.has_several_users().then(UserId::nil),
+        }
+    }
+}
+
+/// [`Asked::scope`] of the `user_id` in a request.
+pub(crate) fn scope_user(db: &mentedb::MenteDb, req: &Value) -> Result<Option<UserId>, ApiError> {
+    Ok(Asked::parse(req.get("user_id").and_then(|v| v.as_str()))?.scope(db))
 }
 
 pub(crate) fn parse_uuid(val: &Value, field: &str) -> Result<Uuid, ApiError> {

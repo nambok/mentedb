@@ -14,6 +14,8 @@
 //! - [`Version`] and [`VersionStore`]: MVCC versioning for conflict detection
 
 pub mod agent;
+/// What happened to a memory after it was stored.
+pub mod change;
 pub mod config;
 pub mod conflict;
 pub mod edge;
@@ -35,6 +37,7 @@ pub mod types;
 pub mod use_links;
 
 pub use agent::{Agent, AgentRegistry};
+pub use change::{Change, ChangeKind, ChangedBy};
 pub use config::MenteConfig;
 pub use conflict::{Conflict, ConflictResolver, ConflictVersion, Resolution};
 pub use edge::MemoryEdge;

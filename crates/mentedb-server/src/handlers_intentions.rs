@@ -10,7 +10,7 @@ use mentedb::IntentionChange;
 use mentedb_core::MemoryNode;
 use mentedb_core::error::MenteError;
 use mentedb_core::intention::{Intention, parse_time};
-use mentedb_core::types::{Timestamp, UserId};
+use mentedb_core::types::Timestamp;
 use serde_json::{Value, json};
 
 use crate::databases::Db;
@@ -87,7 +87,7 @@ async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let ids = json!({ "agent_id": query.get("agent_id"), "user_id": query.get("user_id") });
     let agent_scope = scope_agent(&agent, parse_optional_uuid(&ids, "agent_id")?)?;
-    let user_scope = parse_optional_uuid(&ids, "user_id")?.map(UserId);
+    let user_scope = crate::handlers::scope_user(&db, &ids)?;
     let closed = query.get("closed").is_some_and(|v| v == "true" || v == "1");
     let handle = db.handle.clone();
     let found =

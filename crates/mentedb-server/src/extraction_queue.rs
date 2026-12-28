@@ -131,6 +131,7 @@ async fn process_extraction(req: ExtractionRequest) -> Result<(), String> {
             situation_vectors: None,
             use_links: None,
             intention: None,
+            changes: Vec::new(),
         };
         if let Some(renamed) = &memory.renamed {
             renamed.note_on(&mut node);
