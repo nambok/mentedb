@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.3](https://github.com/nambok/mentedb/compare/mentedb-v0.57.2...mentedb-v0.57.3) - 2026-12-28
+
+### Fixed
+
+- a change closes every copy of the old fact ([#644](https://github.com/nambok/mentedb/pull/644))
+
 ## [0.57.2](https://github.com/nambok/mentedb/compare/mentedb-v0.57.1...mentedb-v0.57.2) - 2026-12-28
 
 ### Fixed
