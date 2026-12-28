@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.2](https://github.com/nambok/mentedb/compare/mentedb-cli-v0.55.1...mentedb-cli-v0.55.2) - 2026-12-28
+
+### Other
+
+- release v0.55.1 ([#623](https://github.com/nambok/mentedb/pull/623))
+
 ## [0.55.1](https://github.com/nambok/mentedb/compare/mentedb-cli-v0.55.0...mentedb-cli-v0.55.1) - 2026-12-27
 
 ### Other

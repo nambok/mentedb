@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.2](https://github.com/nambok/mentedb/compare/mentedb-cognitive-v0.55.1...mentedb-cognitive-v0.55.2) - 2026-12-28
+
+### Fixed
+
+- a fact that was replaced is closed, not only linked ([#625](https://github.com/nambok/mentedb/pull/625))
+
 ## [0.54.3](https://github.com/nambok/mentedb/compare/mentedb-cognitive-v0.54.2...mentedb-cognitive-v0.54.3) - 2026-12-27
 
 ### Added
