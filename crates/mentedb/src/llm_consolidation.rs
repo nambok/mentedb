@@ -457,20 +457,22 @@ impl MenteDb {
             read.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
         let (mut recorded, mut left) = (0, max_checks);
         // A memory that replaced another is compared with more: the same old
-        // fact is often told in several memories. Which ones those are is only
-        // known after the first verdicts, hence a second round.
-        for round in 0..2 {
-            let ids: Vec<MemoryId> = candidate_ids
-                .iter()
-                .copied()
-                .filter(|id| round == 0 || self.replaced_another(*id))
-                .collect();
+        // fact is often told in many memories, and each copy that is closed
+        // leads to the next ones. So it goes on for as long as copies are
+        // found, within `max_checks`.
+        let mut ids = candidate_ids.to_vec();
+        let mut closed: std::collections::HashMap<MemoryId, usize> = Default::default();
+        while left > 0 && !ids.is_empty() {
             let pairs = self.pairs_to_judge(&ids, params, floor, left, &mut seen);
             if pairs.is_empty() {
                 break;
             }
             left -= pairs.len();
             recorded += self.judge_pairs(&pairs, svc).await;
+            ids.retain(|id| {
+                let now = self.replaced_by(*id).len();
+                now > closed.insert(*id, now).unwrap_or(0)
+            });
         }
         Ok(recorded)
     }
@@ -802,15 +804,6 @@ impl MenteDb {
         self.graph().compact();
         self.flush_full()?;
         Ok((contradicts, supersedes))
-    }
-
-    /// Whether this memory took the place of an older one.
-    fn replaced_another(&self, id: MemoryId) -> bool {
-        self.graph()
-            .graph()
-            .outgoing(id)
-            .iter()
-            .any(|(_, e)| e.edge_type == EdgeType::Supersedes)
     }
 
     /// The memories `id` replaced.
@@ -1934,6 +1927,32 @@ mod tests {
         );
         let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(asked, 5, "each pair once");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn a_change_reaches_a_fact_told_many_times() {
+        let (db, path) = open_db("copies");
+        let agent = AgentId(uuid::Uuid::new_v4());
+        for who in [
+            "Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lea",
+            "Mona",
+        ] {
+            let text = format!("{who} was told that the studio opens at 9");
+            store(&db, agent, &text, &["scope:global"]);
+        }
+        let holidays = "The studio is closed on holidays";
+        store(&db, agent, holidays, &["scope:global"]);
+        let new = store(&db, agent, "The studio opens at 8 now", &["scope:global"]);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let judge = ByWords(asked.clone());
+        db.detect_conflicts_with_llm(&[new], judge, &any_pair(), 24)
+            .await
+            .unwrap();
+        assert_eq!(current(&db), [holidays, "The studio opens at 8 now"]);
+        let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(asked, 14, "each pair once");
         drop(db);
         let _ = std::fs::remove_dir_all(&path);
     }

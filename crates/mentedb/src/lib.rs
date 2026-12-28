@@ -2646,7 +2646,8 @@ impl MenteDb {
     /// Invalidate a memory by setting its valid_until timestamp.
     ///
     /// The memory remains in storage for historical queries but is excluded
-    /// from current recall results.
+    /// from current recall results. This is how to retire one that is out of
+    /// date; [`Self::forget`] deletes it.
     pub fn invalidate_memory(&self, id: MemoryId, at: Timestamp) -> MenteResult<()> {
         self.close_memory(id, at, ChangeKind::Ended, ChangedBy::Request, None)
     }
