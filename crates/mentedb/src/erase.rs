@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mentedb_cognitive::trajectory::TrajectoryTracker;
 use mentedb_core::MemoryNode;
@@ -66,6 +68,12 @@ pub struct EraseOptions {
     pub verify_min_content_bytes: usize,
     /// Read size of the verification scan.
     pub verify_chunk_bytes: usize,
+    /// Called once the memories are gone from the records, the indexes and
+    /// the snapshots. What follows (overwriting the replaced files and the
+    /// verification scan) only touches files and takes most of the time on a
+    /// large database: whoever kept writers out until here can let them in.
+    #[serde(skip)]
+    pub on_removed: Option<OnRemoved>,
     /// Test support: stop with an error right after the records are erased,
     /// as a crash there would, leaving the rest to the next open.
     #[doc(hidden)]
@@ -85,8 +93,25 @@ impl Default for EraseOptions {
             text_match_min_bytes: 16,
             verify_min_content_bytes: 16,
             verify_chunk_bytes: 1 << 20,
+            on_removed: None,
             fault_after_records: false,
         }
+    }
+}
+
+/// What [`EraseOptions::on_removed`] calls.
+#[derive(Clone)]
+pub struct OnRemoved(Arc<dyn Fn() + Send + Sync>);
+
+impl OnRemoved {
+    pub fn new(call: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(call))
+    }
+}
+
+impl std::fmt::Debug for OnRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnRemoved")
     }
 }
 
@@ -523,6 +548,9 @@ impl MenteDb {
         steps.wal_scrubbed = true;
         steps.snapshots_rewritten = true;
         steps.legacy_files_removed = finished.legacy_files_removed;
+        if let Some(OnRemoved(call)) = &opts.on_removed {
+            call();
+        }
         steps.replaced_files_zeroed = replaced.zero_replaced();
 
         // From the tag index, not a scan of every memory.
@@ -992,7 +1020,7 @@ impl ReplacedFiles {
     #[cfg(unix)]
     fn zero_replaced(self) -> usize {
         use std::os::unix::fs::MetadataExt;
-        let mut zeroed = 0;
+        let (mut zeroed, mut bytes) = (0, 0);
         for (path, file, ino) in self.open {
             let still_named = std::fs::metadata(&path).is_ok_and(|m| m.ino() == ino);
             let Ok(meta) = file.metadata() else {
@@ -1003,8 +1031,10 @@ impl ReplacedFiles {
             }
             if zero_file(&file, meta.len()).is_ok() {
                 zeroed += 1;
+                bytes += meta.len();
             }
         }
+        info!(files = zeroed, bytes, "overwrote the replaced files");
         zeroed
     }
 
@@ -1014,19 +1044,68 @@ impl ReplacedFiles {
     }
 }
 
+/// Pieces of a file read or written at the same time. On a network file
+/// system each one waits for an answer, so one after the other is slow.
+const SIDE_BY_SIDE: u64 = 8;
+
+/// Run `piece` for every `size` bytes of a file `len` long, several at a time,
+/// with the offset of each. The first error ends it.
+fn in_pieces(
+    len: u64,
+    size: u64,
+    piece: impl Fn(u64) -> std::io::Result<()> + Sync,
+) -> std::io::Result<()> {
+    let next = AtomicU64::new(0);
+    let work = || {
+        loop {
+            let at = next.fetch_add(size, Ordering::Relaxed);
+            if at >= len {
+                return Ok(());
+            }
+            if let Err(e) = piece(at) {
+                next.store(len, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+    };
+    let workers = len.div_ceil(size).min(SIDE_BY_SIDE);
+    if workers <= 1 {
+        return work();
+    }
+    std::thread::scope(|s| {
+        let running: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        running
+            .into_iter()
+            .try_for_each(|w| w.join().expect("a piece does not panic"))
+    })
+}
+
+#[cfg(unix)]
+fn write_at(file: &std::fs::File, bytes: &[u8], at: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
+}
+
+#[cfg(windows)]
+fn write_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(file, bytes, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
 /// Overwrite `len` bytes of `file` from the start with zeros and fsync.
 fn zero_file(file: &std::fs::File, len: u64) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut f = file;
-    f.seek(SeekFrom::Start(0))?;
-    let chunk = vec![0u8; (len as usize).min(1 << 20)];
-    let mut done = 0u64;
-    while done < len {
-        let n = ((len - done) as usize).min(chunk.len());
-        f.write_all(&chunk[..n])?;
-        done += n as u64;
-    }
-    f.sync_data()
+    const PIECE: u64 = 1 << 20;
+    let zeros = vec![0u8; len.min(PIECE) as usize];
+    in_pieces(len, PIECE, |at| {
+        write_at(file, &zeros[..(len - at).min(PIECE) as usize], at)
+    })?;
+    file.sync_data()
 }
 
 /// Overwrite and delete the `.v1` files a format migration kept; returns
@@ -1215,36 +1294,76 @@ fn scan_directory(
     v
 }
 
-/// Indexes of the needles found in the file, and the bytes read. Reads in
-/// chunks that overlap by `overlap` bytes so a match across two reads is
-/// still seen.
+/// Indexes of the needles found in the file, and the bytes read. Each piece
+/// is read `overlap` bytes further than it is long, so a match across two of
+/// them is still seen.
 fn scan_file(
     path: &Path,
     needles: &[Needle],
     overlap: usize,
     chunk: usize,
 ) -> std::io::Result<(u64, HashSet<usize>)> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut found = HashSet::new();
-    let mut buf: Vec<u8> = Vec::with_capacity(chunk.max(1) + overlap);
-    let mut read = vec![0u8; chunk.max(1)];
-    let mut total = 0u64;
-    loop {
-        let n = f.read(&mut read)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        buf.extend_from_slice(&read[..n]);
+    use std::io::{Read, Seek, SeekFrom};
+    let len = std::fs::metadata(path)?.len();
+    let size = chunk.max(1) as u64;
+    let total = AtomicU64::new(0);
+    let found = parking_lot::Mutex::new(HashSet::new());
+    in_pieces(len, size, |at| {
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::Start(at))?;
+        let mut buf = Vec::new();
+        f.take(size + overlap as u64).read_to_end(&mut buf)?;
+        total.fetch_add((buf.len() as u64).min(size), Ordering::Relaxed);
         for (i, needle) in needles.iter().enumerate() {
-            if !found.contains(&i) && needle.finder.find(&buf).is_some() {
-                found.insert(i);
+            if !found.lock().contains(&i) && needle.finder.find(&buf).is_some() {
+                found.lock().insert(i);
             }
         }
-        if buf.len() > overlap {
-            buf.drain(..buf.len() - overlap);
-        }
+        Ok(())
+    })?;
+    Ok((total.into_inner(), found.into_inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_byte_of_a_file_is_overwritten_and_a_match_across_pieces_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old");
+        // Longer than all the pieces worked on at once, and not a multiple.
+        let len = 11 * (1 << 20) + 17;
+        let mut bytes = vec![7u8; len];
+        let word = b"across the edge";
+        let edge = 3 * (1 << 20);
+        bytes[edge - 5..edge - 5 + word.len()].copy_from_slice(word);
+        bytes[len - 4..].copy_from_slice(b"last");
+        std::fs::write(&path, &bytes).unwrap();
+        let needle = |text: &[u8]| Needle {
+            memory: MemoryId::new(),
+            kind: "content",
+            finder: memchr::memmem::Finder::new(text).into_owned(),
+        };
+        let needles = [needle(word), needle(b"last"), needle(b"not there")];
+        let (read, found) = scan_file(&path, &needles, word.len() - 1, 1 << 20).unwrap();
+        assert_eq!(read, len as u64);
+        assert_eq!(found, HashSet::from([0, 1]));
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        zero_file(&file, len as u64).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), len);
+        assert!(after.iter().all(|b| *b == 0));
     }
-    Ok((total, found))
+
+    #[test]
+    fn an_error_in_one_piece_is_not_lost() {
+        let failed = in_pieces(100, 10, |at| match at {
+            40 => Err(std::io::ErrorKind::Other.into()),
+            _ => Ok(()),
+        });
+        assert!(failed.is_err());
+        assert!(in_pieces(0, 10, |_| Err(std::io::ErrorKind::Other.into())).is_ok());
+    }
 }
