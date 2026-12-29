@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.4](https://github.com/nambok/mentedb/compare/mentedb-cli-v0.57.3...mentedb-cli-v0.57.4) - 2026-12-29
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.55.2](https://github.com/nambok/mentedb/compare/mentedb-cli-v0.55.1...mentedb-cli-v0.55.2) - 2026-12-28
 
 ### Other
