@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.4](https://github.com/nambok/mentedb/compare/mentedb-v0.57.3...mentedb-v0.57.4) - 2026-12-28
+
+### Fixed
+
+- a memory with an end to come can be replaced before it ([#646](https://github.com/nambok/mentedb/pull/646))
+
 ## [0.57.3](https://github.com/nambok/mentedb/compare/mentedb-v0.57.2...mentedb-v0.57.3) - 2026-12-28
 
 ### Fixed
